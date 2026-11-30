@@ -7,6 +7,7 @@
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// CN-CLIP ViT-B/16 ONNX 模型版本标识（写入 embeddings.model_version）。
 pub const CLIP_MODEL_VERSION: &str = "cn-clip-vit-b16-onnx-v1";
@@ -62,6 +63,34 @@ pub const ORT_DLL_SIZE: u64 = 16_119_840;
 pub const ORT_PROVIDERS_SHA256: &str =
     "f123ce89224771bfeaf60a21cec31672985b731c312541da82bafaf38933f02c";
 pub const ORT_PROVIDERS_SIZE: u64 = 22_040;
+
+// ===== 阶段 4：人脸检测与识别（YuNet + SFace）=====
+
+/// 人脸引擎版本标识（写入 faces.model_version）。
+/// 换模型或换对齐模板时此值变更，旧特征需重跑。
+pub const FACE_ENGINE_VERSION: &str = "yunet-sface-onnx-v1";
+
+/// 人脸模型来源仓库（opencv_zoo，Apache-2.0，权重可商用）。
+///
+/// 关键选型理由：InsightFace（SCRFD/ArcFace）的预训练权重带**非商业**限制，
+/// 与本项目「宽松许可证代码可直接使用」的红线冲突，故排除；
+/// opencv_zoo 的 YuNet + SFace 全链路为 Apache-2.0。
+pub const FACE_MODEL_REPO: &str = "opencv/opencv_zoo@main/models";
+
+/// YuNet 人脸检测模型：232,589 字节。
+///
+/// 哈希双来源交叉验证：HuggingFace 官方镜像 `opencv/opencv_zoo` 的 LFS oid
+/// 与 GitHub 仓库 `opencv/opencv_zoo` 的 LFS 指针逐字节一致。
+pub const FACE_DET_SHA256: &str =
+    "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
+pub const FACE_DET_SIZE: u64 = 232_589;
+
+/// SFace 人脸识别模型（MobileFaceNet + SFace loss）：38,696,353 字节。
+///
+/// 哈希双来源交叉验证同上（两个上游镜像 LFS oid 一致）。
+pub const FACE_REC_SHA256: &str =
+    "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
+pub const FACE_REC_SIZE: u64 = 38_696_353;
 
 ///  Expected file metadata for verification.
 #[derive(Debug, Clone)]
@@ -121,6 +150,24 @@ pub fn ort_providers_expected() -> ExpectedFile {
         name: "onnxruntime_providers_shared.dll",
         sha256: ORT_PROVIDERS_SHA256,
         size: ORT_PROVIDERS_SIZE,
+    }
+}
+
+/// YuNet 人脸检测模型。
+pub fn face_det_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "face_detection_yunet_2023mar.onnx",
+        sha256: FACE_DET_SHA256,
+        size: FACE_DET_SIZE,
+    }
+}
+
+/// SFace 人脸识别模型。
+pub fn face_rec_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "face_recognition_sface_2021dec.onnx",
+        sha256: FACE_REC_SHA256,
+        size: FACE_REC_SIZE,
     }
 }
 
@@ -204,6 +251,17 @@ pub fn ocr_models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("ppocr-v5")
 }
 
+/// 定位人脸模型目录：优先 LUMINA_FACE_MODELS_DIR，否则用 data_dir/models/face。
+/// 与 CLIP/OCR 模型目录分开，便于独立下载与版本管理。
+pub fn face_models_dir(data_dir: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("LUMINA_FACE_MODELS_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    data_dir.join("models").join("face")
+}
+
 /// 定位 onnxruntime.dll：优先显式环境变量，其次模型目录下的 onnxruntime.dll。
 ///
 /// 注意：进程内 ort 的动态库加载是全局单例（ort::load_dynamic::G_ORT_LIB），
@@ -223,12 +281,21 @@ pub fn onnxruntime_dll(data_dir: &Path) -> PathBuf {
     models_dir(data_dir).join("onnxruntime.dll")
 }
 
-/// 构建应用级共享的 ort Environment（纯 CPU）。
+/// 进程级共享的 ort Environment（纯 CPU）。
 ///
-/// 进程内 ort 的动态库加载是全局单例（`ort::load_dynamic::G_ORT_LIB`），
-/// 因此 CLIP 与 OCR 必须共用同一个 Environment，否则会加载两份 DLL。
-/// 本函数做幂等初始化：DLL 缺失时给出明确错误。
+/// **为什么必须是进程级单例**：ort 的动态库加载是全局单例
+/// （`ort::load_dynamic::G_ORT_LIB`），且 `EnvironmentBuilder::build()`
+/// 在同一进程内**只允许成功一次** —— 第二次会报
+/// `only one environment is allowed per process`。
+/// CLIP / OCR / 人脸三个引擎必须共用同一个 Environment 与同一份 onnxruntime.dll。
+///
+/// 本函数做**幂等初始化**：首次调用构建并缓存，后续调用直接克隆复用
+/// （`Environment` 内部是 `Arc`，克隆是廉价且安全的）。
+/// DLL 缺失的报错**不缓存** —— 便于用户补齐模型后重试（且不同 data_dir 的
+/// DLL 定位结果可能不同）。
 pub fn build_ort_environment(data_dir: &Path) -> Result<ort::environment::Environment, String> {
+    static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+
     let dll = onnxruntime_dll(data_dir);
     if !dll.is_file() {
         return Err(format!(
@@ -236,12 +303,18 @@ pub fn build_ort_environment(data_dir: &Path) -> Result<ort::environment::Enviro
             dll.display()
         ));
     }
-    // 纯 CPU：显式空 EP 列表，不启用任何加速后端。
-    ort::init_from(&dll)
-        .map_err(|e| format!("加载 onnxruntime.dll 失败: {}", e))?
-        .with_execution_providers([])
-        .build()
-        .map_err(|e| format!("创建 ONNX 环境失败: {}", e))
+    let built = ORT_ENV.get_or_init(|| {
+        // 纯 CPU：显式空 EP 列表，不启用任何加速后端。
+        ort::init_from(&dll)
+            .map_err(|e| format!("加载 onnxruntime.dll 失败: {}", e))?
+            .with_execution_providers([])
+            .build()
+            .map_err(|e| format!("创建 ONNX 环境失败: {}", e))
+    });
+    match built {
+        Ok(env) => Ok(env.clone()),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 /// 汇总模型状态（不校验哈希，只查文件存在，用于快速显示；真正加载前再做完整校验）。

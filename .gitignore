@@ -30,6 +30,10 @@ onnxruntime*.dll
 # 临时工作目录（调研下载、诊断产物）
 .work/
 
+# 阶段 4 人脸 E2E 测试素材：真人肖像，不入仓库
+# 用 scripts/download-face-fixtures.sh 重建（含 SHA256 校验）
+src-tauri/tests/fixtures/faces/
+
 # ========== 本机配置 ==========
 .env
 .env.local

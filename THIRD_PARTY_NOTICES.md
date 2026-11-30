@@ -78,6 +78,33 @@ Lumina 遵循「宽松许可证代码可直接使用、Copyleft 只借鉴思路�
 - **关闭方向分类（cls）**：照片中的文字多为正向，MVP 保持 det+rec 最小链路，省一次推理。需要时可开启 `PipelineConfig::full()` 并补下 cls 模型。
 - **中文分词用 bigram 而非 FTS5 内置分词器**：SQLite FTS5 的 `unicode61` 把连续中文当作一个整词（"本地照片管理" 是一个词），导致中文子串检索完全失效；换 `trigram` 亦无效（需 SQLite ≥ 3.34 且单字查不到）。定稿方案为自建 bigram 索引：入库时切二元组写入 `ocr_fts`，查询时同样切分并以 `AND` 连接。详见 `src-tauri/src/ocr_store.rs` 模块文档。
 
+## 阶段 4：人脸聚类（2026-12-01 引入）
+
+### 代码依赖：无新增 crate
+
+阶段 4 **未引入任何新的 Rust crate**。人脸检测与识别的解码数学依据 OpenCV 官方实现（Apache-2.0）自行实现，依赖清单与阶段 3 完全一致。
+
+> 候选评估记录：`rusty_scrfd` / `rustface` / `insight-face-rs` / `face_id` 均需 C++/OpenCV 构建依赖，或与本项目锁定的 `ort 2.0.0-rc.15` 存在版本冲突风险，故全部排除。
+
+### AI 模型与运行时（可抛弃衍生品，不提交 git）
+
+| 资源 | 来源 | 许可证 | 大小 | SHA256（加载前强制校验） |
+|------|------|--------|------|------------------------|
+| face_detection_yunet_2023mar.onnx | `opencv/opencv_zoo` @ HuggingFace 官方镜像 | Apache-2.0 | 232,589 | `8f2383e4...2552fa4` |
+| face_recognition_sface_2021dec.onnx | 同上 | Apache-2.0 | 38,696,353 | `0ba9fbfa...87c34e79` |
+
+**哈希来源（双来源交叉验证）**：HuggingFace 官方镜像 `opencv/opencv_zoo` 的 LFS oid，与 GitHub 仓库 `opencv/opencv_zoo` 中的 LFS 指针**逐字节一致**，且与我方下载到的文件一致。加载前由 `FaceEngine::load()` 强制校验，不符拒绝加载。
+
+### 阶段 4 选型说明
+
+- **YuNet + SFace 而非 InsightFace（SCRFD/ArcFace）**：InsightFace 的预训练权重带**非商业使用限制**，与项目「宽松许可证代码可直接使用」的红线冲突，故排除。YuNet/SFace 来自 `opencv/opencv_zoo`（Apache-2.0，**权重可商用**），且是 digiKam 8.6+ 的同款组合。
+- **自行实现解码数学而非引入 OpenCV 绑定**：`rusty_scrfd` 等封装需要 OpenCV C++ 构建链，会破坏「纯 Rust、无 C++ 依赖」的构建前提。YuNet 的 12 个输出张量解码、ArcFace 五点相似变换对齐（最小二乘正交 Procrustes）依据 OpenCV 官方 `face_detect.cpp` / `face_recognize.cpp` 自行实现，均为算法思路与数学公式的独立实现。
+- **预处理值域 [0,255]（两个模型都是）**：YuNet 与 SFace 的 ONNX 导出脚本已把归一化折进模型首层，输入应为**未归一化的 0~255**。这与 OpenCV `blobFromImage` 默认 `scale=1/255` **相反**，是本阶段最关键的坑（详见 STATUS.md 阶段 4 已知坑）。
+- **聚类阈值 0.42 而非官方「同一人」阈值 0.363**：SFace 官方 `_threshold_cosine` = 0.363 判定的是「是不是同一个人」；聚类要求更严格（避免把不同人并到一起），故取 0.42。实测同一人余弦 0.72~0.96、异人 0.01~0.25，0.42 落在两者之间的安全区。
+- **增量 DBSCAN 只借鉴思路**：参考 Immich 的核心点机制 + Top-K 近似邻域搜索 + 分步调优（Seed 15 → Mid 10 → Dense 3），**未拷贝其 AGPL-3.0 代码**。
+- **FIQA 指标自行设计**：清晰度用拉普拉斯响应方差（经典对焦度），噪声用 3×3 中值滤波残差中位数（对纹理鲁棒）。digiKam 的 FIQA 实现只借鉴思路，未引入其 GPL-2.0 代码。
+- **测试素材不入 git**：`scripts/download-face-fixtures.sh` 从 `ageitgey/face_recognition`（MIT 许可）与 `opencv/opencv`（Apache-2.0）的 `samples/data` 下载真实人脸照片，含 SHA256 校验。真人肖像不进入仓库。
+
 ## 选型说明
 
 - **kamadak-exif 而非 exif**：用户全局 crates.io 镜像（rsproxy）同步的 `exif` 仅 0.0.1，`kamadak-exif`（API 兼容的活跃 fork）0.6.2 完整可用。两者许可证相同。
@@ -90,3 +117,14 @@ Lumina 遵循「宽松许可证代码可直接使用、Copyleft 只借鉴思路�
 
 以下项目只借鉴架构/算法思路，**未引入任何代码**，符合红线 4：
 Lap (GPL-3.0)、digiKam (GPL-2.0)、Immich (AGPL-3.0)、PhotoPrism (AGPL-3.0)、Ente (AGPL-3.0)、imgdd (GPL-3.0)。
+
+## 明确未引入（权重授权不兼容）
+
+以下项目的**代码**许可证宽松，但其**预训练权重**带非商业使用限制，与项目「可直接使用且可商用」的红线冲突，故排除：
+
+| 项目 | 权重授权 | 排除理由 |
+|------|---------|---------|
+| InsightFace（SCRFD / ArcFace / buffalo_l 等） | 非商业研究用途 | 权重不可商用；本项目定位为可分发的本地照片工具 |
+| 各类「ArcFace ONNX 转换版」个人仓库 | 多数继承原非商业授权 | 同上，且来源不可追溯 |
+
+替代方案：`opencv/opencv_zoo` 的 YuNet（检测）+ SFace（识别），Apache-2.0，权重可商用。

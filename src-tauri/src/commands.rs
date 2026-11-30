@@ -30,6 +30,16 @@ pub struct AppState {
     pub ocr: Mutex<Option<OcrEngine>>,
     /// 最近一次 OCR 加载错误（供前端展示）。
     pub ocr_error: Mutex<Option<String>>,
+    /// 人脸引擎：None=未加载；Some=已加载。用 Mutex 保护（推理需 &mut）。
+    pub face: Mutex<Option<crate::face::FaceEngine>>,
+    /// 最近一次人脸模型加载错误（供前端展示）。
+    pub face_error: Mutex<Option<String>>,
+    /// 人脸识别是否已启用（隐私开关，默认关闭）。
+    ///
+    /// 红线（AGENTS.md 第 5 条 + 用户明确要求）：
+    /// **启用隐私功能必须二次确认**。未启用时所有涉及人脸的命令一律拒绝执行，
+    /// 且不得留下任何 face 数据。
+    pub face_enabled: Mutex<bool>,
 }
 
 /// 初始化状态：打开库 + 跑迁移
@@ -47,6 +57,10 @@ pub fn init_state(data_dir: PathBuf) -> Result<AppState, String> {
         ort_env: Mutex::new(None),
         ocr: Mutex::new(None),
         ocr_error: Mutex::new(None),
+        face: Mutex::new(None),
+        face_error: Mutex::new(None),
+        // 隐私功能默认关闭：必须由用户在应用内二次确认后才启用。
+        face_enabled: Mutex::new(false),
     })
 }
 
@@ -651,4 +665,414 @@ pub fn get_ocr_text(state: State<'_, AppState>, photo_id: String) -> Result<serd
         })),
         None => Err("该照片暂无 OCR 文本".to_string()),
     }
+}
+
+// ===== 阶段 4：人脸聚类 =====
+
+/// 人脸识别隐私开关的当前状态。
+///
+/// 关键约束（AGENTS.md 红线第 5 条 + 用户明确要求）：
+/// **启用人脸识别属于启用隐私功能，必须二次确认。**
+/// - 默认关闭（`init_state` 里置 false）。
+/// - 前端必须先弹出确认弹窗（明确告知会做什么、存什么），用户确认后才调
+///   `set_face_enabled(true)`。
+/// - 关闭时：引擎卸载、**清空全部人脸数据**（faces / persons / face_person），
+///   并置 `is_locked` 的人工修正记录也一并清除（属于同一份隐私数据）。
+#[tauri::command]
+pub fn get_face_enabled(state: State<'_, AppState>) -> serde_json::Value {
+    let enabled = state.face_enabled.lock().map(|g| *g).unwrap_or(false);
+    serde_json::json!({ "enabled": enabled })
+}
+
+/// 设置人脸识别启用状态。
+///
+/// **两个方向都必须二次确认**（用户红线：隐私信息启用、数据丢失操作都需二次确认）：
+/// - 启用（`enabled=true`）：属于启用隐私功能，需确认弹窗告知会做什么、存什么。
+/// - 关闭（`enabled=false`）：会**清空全部人脸数据**（faces / persons / face_person），
+///   属于数据丢失操作，同样必须确认。
+///
+/// 因此 `confirm` 无论启用还是关闭都必须为 true —— 这是服务端兜底：
+/// 即使前端漏了弹窗，服务端也不会默认开启，也不会静默删除数据。
+#[tauri::command]
+pub fn set_face_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+    confirm: bool,
+) -> Result<serde_json::Value, String> {
+    if !confirm {
+        return Err(if enabled {
+            "启用人脸识别需要二次确认（confirm=true）".to_string()
+        } else {
+            "关闭人脸识别会删除全部人脸数据，需要二次确认（confirm=true）".to_string()
+        });
+    }
+
+    if enabled {
+        let mut guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        *guard = true;
+        return Ok(serde_json::json!({ "enabled": true }));
+    }
+
+    // —— 关闭：清空全部人脸数据并卸载引擎 ——
+    // 顺序：先清数据，再关开关，最后卸载引擎。
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启事务失败: {}", e))?;
+    tx.execute("DELETE FROM face_person", [])
+        .map_err(|e| format!("清除人脸归属失败: {}", e))?;
+    tx.execute("DELETE FROM faces", [])
+        .map_err(|e| format!("清除人脸记录失败: {}", e))?;
+    tx.execute("DELETE FROM persons", [])
+        .map_err(|e| format!("清除人物簇失败: {}", e))?;
+    tx.commit()
+        .map_err(|e| format!("提交清除失败: {}", e))?;
+    drop(conn);
+
+    {
+        let mut guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        *guard = false;
+    }
+    if let Ok(mut guard) = state.face.lock() {
+        *guard = None;
+    }
+    Ok(serde_json::json!({ "enabled": false, "dataCleared": true }))
+}
+
+/// 人脸模型状态（供前端显示"是否需要下载人脸模型"）。
+#[tauri::command]
+pub fn face_status(state: State<'_, AppState>) -> serde_json::Value {
+    let status = crate::face::status(&state.data_dir);
+    let loaded = state.face.lock().map(|g| g.is_some()).unwrap_or(false);
+    let error = state.face_error.lock().ok().and_then(|g| g.clone());
+    let enabled = state.face_enabled.lock().map(|g| *g).unwrap_or(false);
+    let (face_count, person_count, unassigned) = state
+        .conn
+        .lock()
+        .ok()
+        .and_then(|conn| {
+            let fc = crate::face_store::count_faces(
+                &conn,
+                crate::model_registry::FACE_ENGINE_VERSION,
+            )
+            .ok()?;
+            let pc = crate::face_store::count_persons(&conn).ok()?;
+            let ua = crate::face_store::count_unassigned_faces(
+                &conn,
+                crate::model_registry::FACE_ENGINE_VERSION,
+            )
+            .ok()?;
+            Some((fc, pc, ua))
+        })
+        .unwrap_or((0, 0, 0));
+    serde_json::json!({
+        "version": status.version,
+        "detReady": status.det_ready,
+        "recReady": status.rec_ready,
+        "ready": status.ready,
+        "loaded": loaded,
+        "enabled": enabled,
+        "error": error,
+        "message": status.message,
+        "faceCount": face_count,
+        "personCount": person_count,
+        "unassignedCount": unassigned,
+        "cosineThreshold": crate::face::FACE_COSINE_THRESHOLD,
+    })
+}
+
+/// 加载人脸模型（含 SHA256 校验，红线）。返回加载结果与耗时。
+#[tauri::command]
+pub fn load_face_model(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    // 未启用则拒绝（隐私红线）
+    {
+        let guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        if !*guard {
+            return Err("人脸识别未启用，请先在设置中确认启用".to_string());
+        }
+    }
+    {
+        let guard = state.face.lock().map_err(|e| e.to_string())?;
+        if guard.is_some() {
+            return Ok(serde_json::json!({ "loaded": true, "cached": true }));
+        }
+    }
+    let start = std::time::Instant::now();
+    // 复用共享 ort 环境（与 CLIP/OCR 共用同一份 onnxruntime.dll）
+    let env = ensure_ort_env(&state)?;
+    match crate::face::FaceEngine::load(&state.data_dir, &env) {
+        Ok(engine) => {
+            if let Ok(mut guard) = state.face.lock() {
+                *guard = Some(engine);
+            }
+            if let Ok(mut err) = state.face_error.lock() {
+                *err = None;
+            }
+            Ok(serde_json::json!({
+                "loaded": true,
+                "cached": false,
+                "ms": start.elapsed().as_millis(),
+            }))
+        }
+        Err(e) => {
+            if let Ok(mut err) = state.face_error.lock() {
+                *err = Some(e.clone());
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 批量人脸识别：对尚未识别的照片检测人脸、提取特征、评估质量并入库。
+///
+/// 返回 {processed, faces, skipped, rejected, failed}，通过 Tauri event 推送进度。
+/// 低质量人脸（FIQA 判定）只记录质量分但不参与聚类。
+#[tauri::command]
+pub fn face_photos(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    // 隐私红线：未启用则拒绝执行
+    {
+        let guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        if !*guard {
+            return Err("人脸识别未启用，请先在设置中确认启用".to_string());
+        }
+    }
+    {
+        let guard = state.face.lock().map_err(|e| e.to_string())?;
+        if guard.is_none() {
+            return Err("人脸模型未加载，请先调用 load_face_model".to_string());
+        }
+    }
+
+    let engine_version = crate::model_registry::FACE_ENGINE_VERSION;
+
+    // 读取待处理照片（跳过已有 face 记录的照片）
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, f.path FROM photos p \
+             JOIN files f ON f.id = p.primary_file_id \
+             LEFT JOIN faces fa ON fa.photo_id = p.id AND fa.model_version = ?1 \
+             WHERE fa.id IS NULL ORDER BY p.taken_at DESC",
+        )
+        .map_err(|e| format!("查询待处理照片失败: {}", e))?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([engine_version], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("读取照片失败: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+    drop(conn);
+
+    let limit = limit.unwrap_or(rows.len());
+    let total = rows.len().min(limit);
+    let mut processed = 0usize;
+    let mut face_count = 0usize;
+    let mut rejected = 0usize;
+    let mut failed = 0usize;
+
+    for (idx, (photo_id, path)) in rows.into_iter().take(limit).enumerate() {
+        let _ = app.emit(
+            "face-progress",
+            serde_json::json!({ "done": idx, "total": total, "photoId": photo_id }),
+        );
+
+        // 推理（引擎加锁，独占 ONNX 会话）
+        let detections = {
+            let mut guard = state.face.lock().map_err(|e| e.to_string())?;
+            let engine = guard.as_mut().ok_or("人脸模型未加载")?;
+            let img = match image::open(&path) {
+                Ok(i) => i,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            let dets = match engine.detect_image(&img) {
+                Ok(d) => d,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            // 提取每张脸的特征
+            let mut out = Vec::with_capacity(dets.len());
+            for d in &dets {
+                match engine.embed(&img, &d.landmarks) {
+                    Ok(v) => out.push((d.clone(), v)),
+                    Err(_) => continue,
+                }
+            }
+            out
+        };
+
+        // 质量评估 + 入库
+        {
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            let img = match image::open(&path) {
+                Ok(i) => i,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            for (d, vector) in detections {
+                let side = d.w.min(d.h);
+                let (gray, gw, gh) = crate::face_quality::crop_gray(
+                    &img,
+                    (
+                        d.x.max(0.0) as u32,
+                        d.y.max(0.0) as u32,
+                        d.w as u32,
+                        d.h as u32,
+                    ),
+                );
+                let q = crate::face_quality::evaluate(&gray, gw, gh, side);
+                let record = crate::face_store::FaceRecord {
+                    face_id: ulid::Ulid::new().to_string(),
+                    photo_id: photo_id.clone(),
+                    bbox_x: d.x,
+                    bbox_y: d.y,
+                    bbox_w: d.w,
+                    bbox_h: d.h,
+                    quality: Some(q.quality),
+                    blur_score: Some(q.blur_score),
+                    noise_score: Some(q.noise_score),
+                    quality_rejected: q.rejected,
+                    model_version: engine_version.to_string(),
+                    vector,
+                    is_excluded: false,
+                    assigned_round: 0,
+                };
+                if crate::face_store::upsert_face(&conn, &record).is_ok() {
+                    face_count += 1;
+                    if q.rejected {
+                        rejected += 1;
+                    }
+                }
+            }
+        }
+        processed += 1;
+    }
+
+    let _ = app.emit(
+        "face-progress",
+        serde_json::json!({ "done": total, "total": total, "finished": true }),
+    );
+
+    Ok(serde_json::json!({
+        "processed": processed,
+        "faces": face_count,
+        "rejected": rejected,
+        "failed": failed,
+        "total": total,
+    }))
+}
+
+/// 执行一轮人脸聚类（增量 DBSCAN）。
+///
+/// `round` 取 "seed" | "mid" | "dense"，对应 ADR-005 的分步调优：
+/// 先用高阈值（minFaces 15）建种子簇，再降到 10、3 挂接低密度人脸。
+///
+/// 真正的聚类与落库逻辑在 `face_cluster::run_round`，
+/// 命令层只做隐私开关校验与参数转换 —— E2E 测试跑的是同一份代码。
+#[tauri::command]
+pub fn cluster_faces(
+    state: State<'_, AppState>,
+    round: Option<String>,
+) -> Result<serde_json::Value, String> {
+    {
+        let guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        if !*guard {
+            return Err("人脸识别未启用，请先在设置中确认启用".to_string());
+        }
+    }
+
+    let round_kind = match round.as_deref() {
+        None | Some("seed") => crate::face_cluster::ClusterRound::Seed,
+        Some("mid") => crate::face_cluster::ClusterRound::Mid,
+        Some("dense") => crate::face_cluster::ClusterRound::Dense,
+        Some(other) => return Err(format!("未知的聚类轮次: {}", other)),
+    };
+
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let stats = crate::face_cluster::run_round(&conn, round_kind)?;
+    Ok(serde_json::to_value(stats).map_err(|e| format!("序列化聚类结果失败: {}", e))?)
+}
+
+/// 列出人物簇及其成员（前端人物相册用）。
+///
+/// 返回 `{persons, unassigned, faceTotal}`：
+/// - `persons`：人物簇，含人脸粒度成员（可逐脸改名归属 / 排除）
+/// - `unassigned`：尚未归入任何簇的人脸，供人工归类
+#[tauri::command]
+pub fn list_persons(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    {
+        let guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        if !*guard {
+            return Err("人脸识别未启用，请先在设置中确认启用".to_string());
+        }
+    }
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let album =
+        crate::face_store::load_face_album(&conn, crate::model_registry::FACE_ENGINE_VERSION)?;
+    Ok(serde_json::to_value(album).map_err(|e| format!("序列化人物簇失败: {}", e))?)
+}
+
+/// 设置人物簇名称（人工修正）。
+#[tauri::command]
+pub fn set_person_name(
+    state: State<'_, AppState>,
+    person_id: String,
+    display_name: Option<String>,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::face_store::set_person_name(&conn, &person_id, display_name.as_deref())
+}
+
+/// 锁定 / 解锁人物簇。
+///
+/// 锁定后重整聚类时该簇的成员关系**冻结**，绝不自动改动（ADR-005）。
+#[tauri::command]
+pub fn set_person_locked(
+    state: State<'_, AppState>,
+    person_id: String,
+    locked: bool,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::face_store::set_person_locked(&conn, &person_id, locked)
+}
+
+/// 人工修正：把一张人脸改到指定人物簇（覆盖算法结果）。
+#[tauri::command]
+pub fn reassign_face(
+    state: State<'_, AppState>,
+    face_id: String,
+    person_id: String,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::face_store::reassign_face(&conn, &face_id, &person_id, Some(1.0))
+}
+
+/// 人工修正：把一张人脸移出人物簇（回到"未分配"待确认区）。
+#[tauri::command]
+pub fn unassign_face(state: State<'_, AppState>, face_id: String) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::face_store::unassign_face(&conn, &face_id)
+}
+
+/// 排除 / 恢复一张人脸（误检，如画作、雕像）。
+#[tauri::command]
+pub fn set_face_excluded(
+    state: State<'_, AppState>,
+    face_id: String,
+    excluded: bool,
+) -> Result<(), String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::face_store::set_face_excluded(&conn, &face_id, excluded)
 }

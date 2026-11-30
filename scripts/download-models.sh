@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# 下载 Lumina 语义检索与 OCR 检索所需的模型与运行时（可抛弃衍生品，不提交 git）。
+# 下载 Lumina 语义检索、OCR 检索与人脸聚类所需的模型与运行时（可抛弃衍生品，不提交 git）。
 # 每个文件下载后强制校验 SHA256 —— 项目红线：不加载来源不明/哈希不符的权重。
 #
 # 用法：bash scripts/download-models.sh
 # 输出目录：
 #   models/cn-clip-b16/  语义检索模型（CN-CLIP ViT-B/16）
 #   models/ppocr-v5/     OCR 模型（PP-OCRv5 mobile det+rec+dict）+ ONNX Runtime 1.24.4
-# 环境变量覆盖：LUMINA_MODELS_DIR（CLIP 目录）、LUMINA_OCR_MODELS_DIR（OCR 目录）
+#   models/face/         人脸模型（YuNet 检测 + SFace 识别）
+# 环境变量覆盖：LUMINA_MODELS_DIR（CLIP 目录）、LUMINA_OCR_MODELS_DIR（OCR 目录）、
+#               LUMINA_FACE_MODELS_DIR（人脸目录）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${LUMINA_MODELS_DIR:-$ROOT/models/cn-clip-b16}"
 OCR_DEST="${LUMINA_OCR_MODELS_DIR:-$ROOT/models/ppocr-v5}"
+FACE_DEST="${LUMINA_FACE_MODELS_DIR:-$ROOT/models/face}"
 
-mkdir -p "$DEST" "$OCR_DEST"
+mkdir -p "$DEST" "$OCR_DEST" "$FACE_DEST"
 
 download() {
   # $1=目标文件 $2=URL $3=期望SHA256 $4=期望字节数 $5=描述
@@ -119,7 +122,24 @@ for n in ['onnxruntime/capi/onnxruntime.dll', 'onnxruntime/capi/onnxruntime_prov
   echo "✓ onnxruntime.dll 提取并校验通过"
 fi
 
+# ===== 阶段 4：YuNet 人脸检测 + SFace 人脸识别（OpenCV 官方模型库，Apache-2.0）=====
+# 来源：HuggingFace 官方镜像 opencv/opencv_zoo（与 GitHub 仓库 LFS 指针逐字节一致）。
+# 选型理由：InsightFace 的 SCRFD/ArcFace 权重带非商业限制，与项目「宽松许可证可直接使用」
+# 红线冲突，故排除；YuNet/SFace 是 digiKam 8.6+ 同款组合，权重可商用。
+FACE_BASE="https://huggingface.co/opencv/opencv_zoo/resolve/main/models"
+
+download "$FACE_DEST/face_detection_yunet_2023mar.onnx" \
+  "$FACE_BASE/face_detection_yunet_2023mar.onnx" \
+  "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4" \
+  "232589" "face_detection_yunet_2023mar.onnx"
+
+download "$FACE_DEST/face_recognition_sface_2021dec.onnx" \
+  "$FACE_BASE/face_recognition_sface_2021dec.onnx" \
+  "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79" \
+  "38696353" "face_recognition_sface_2021dec.onnx"
+
 echo ""
 echo "全部就绪："
 echo "  语义检索: $DEST"
 echo "  OCR 检索:  $OCR_DEST"
+echo "  人脸聚类:  $FACE_DEST"

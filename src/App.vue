@@ -3,6 +3,7 @@ import { ref, onMounted, computed } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
+import FaceAlbum from "./components/FaceAlbum.vue";
 
 interface Photo {
   id: string;
@@ -56,8 +57,9 @@ const thumbUrls = ref<Record<string, string>>({});
 const activeYear = ref<string>("全部");
 const expandedExcludes = ref(false);
 
-// 搜索模式：semantic = 语义搜图（CN-CLIP），text = 图片内文字检索（OCR + FTS5）
-const searchMode = ref<"semantic" | "text">("semantic");
+// 搜索模式：semantic = 语义搜图（CN-CLIP），text = 图片内文字检索（OCR + FTS5），
+// face = 人物相册（人脸聚类，阶段 4）
+const searchMode = ref<"semantic" | "text" | "face">("semantic");
 
 // 语义搜索状态
 const searchQuery = ref("");
@@ -83,6 +85,8 @@ const years = computed(() => {
 });
 
 const visiblePhotos = computed(() => {
+  // 人物相册模式：主区域交给 FaceAlbum 组件渲染
+  if (searchMode.value === "face") return [];
   // 搜索模式：按相似度顺序展示命中的照片
   if (searchHits.value !== null) {
     const byId = new Map(photos.value.map((p) => [p.id, p]));
@@ -197,7 +201,7 @@ async function loadThumbs(ids: string[]) {
 }
 
 // 切换搜索模式时清空上一模式的命中，避免混显
-function switchMode(mode: "semantic" | "text") {
+function switchMode(mode: "semantic" | "text" | "face") {
   if (searchMode.value === mode) return;
   searchMode.value = mode;
   searchHits.value = null;
@@ -440,8 +444,13 @@ onMounted(async () => {
             @click="switchMode('text')"
             title="搜索图片里出现的文字（OCR + 全文索引）"
           >文字检索</button>
+          <button
+            :class="['mode-btn', { active: searchMode === 'face' }]"
+            @click="switchMode('face')"
+            title="人物相册：按人脸把同一个人的照片聚在一起（默认关闭，需二次确认启用）"
+          >人物相册</button>
         </div>
-        <div class="search-input-wrap">
+        <div v-if="searchMode !== 'face'" class="search-input-wrap">
           <span class="search-icon">⌕</span>
           <input
             v-model="searchQuery"
@@ -454,8 +463,8 @@ onMounted(async () => {
           />
           <button v-if="searchQuery" class="search-clear" @click="clearSearch" title="清除搜索">✕</button>
         </div>
-        <button class="search-btn" :disabled="searching" @click="doSearch">{{ searching ? "搜索中…" : "搜索" }}</button>
-        <div class="model-actions">
+        <button v-if="searchMode !== 'face'" class="search-btn" :disabled="searching" @click="doSearch">{{ searching ? "搜索中…" : "搜索" }}</button>
+        <div v-if="searchMode !== 'face'" class="model-actions">
           <template v-if="searchMode === 'semantic'">
             <button
               v-if="!modelStatus?.loaded"
@@ -497,39 +506,44 @@ onMounted(async () => {
         ⓘ {{ ocrStatus.message }} —— OCR 模型为可选下载资源，放入 models/ppocr-v5 后即可启用文字检索。
       </div>
 
-      <header class="topbar">
+      <header v-if="searchMode !== 'face'" class="topbar">
         <div class="year-rail">
           <button v-for="y in years" :key="y" :class="['year-btn', { active: activeYear === y }]" @click="activeYear = y">{{ y }}</button>
         </div>
         <span class="count">{{ visiblePhotos.length }} 张</span>
       </header>
 
-      <div v-if="message" class="message">{{ message }}</div>
+      <div v-if="message && searchMode !== 'face'" class="message">{{ message }}</div>
       <div v-if="scanning && progress.root" class="progress">当前目录：{{ progress.root }} · 已遍历 {{ progress.scanned }} · 新入库 {{ progress.indexed }}</div>
 
-      <div v-if="visiblePhotos.length === 0" class="empty-state">
-        <div class="empty-icon">▦</div>
-        <p>{{ (searchHits !== null || textHits !== null) ? "没有匹配的照片" : "还没有照片" }}</p>
-        <span v-if="searchHits !== null || textHits !== null">
-          {{ searchMode === 'semantic' ? '换个描述试试，或先点「生成索引」向量化照片' : '换个文字试试，或先点「识别文字」建立全文索引' }}
-        </span>
-        <span v-else>添加目录并扫描后，照片会显示在这里</span>
-      </div>
+      <!-- 人物相册模式：阶段 4 人脸聚类 -->
+      <FaceAlbum v-if="searchMode === 'face'" />
 
-      <div v-else class="grid">
-        <div v-for="photo in visiblePhotos" :key="photo.id" class="card" :title="photo.filePath">
-          <div class="thumb-wrap">
-            <img v-if="thumbUrls[photo.id]" :src="thumbUrls[photo.id]" :alt="photo.name" loading="lazy" />
-            <div v-else class="thumb-placeholder">{{ photo.width }}×{{ photo.height }}</div>
-          </div>
-          <div class="card-meta">
-            <span class="card-name">{{ photo.name || '未命名' }}</span>
-            <span class="card-date">{{ formatDate(photo.takenAt) }}</span>
-          </div>
-          <!-- 文字检索命中：显示高亮片段 -->
-          <div v-if="hitSnippet(photo.id)" class="card-hit" v-html="hitSnippet(photo.id)"></div>
+      <template v-else>
+        <div v-if="visiblePhotos.length === 0" class="empty-state">
+          <div class="empty-icon">▦</div>
+          <p>{{ (searchHits !== null || textHits !== null) ? "没有匹配的照片" : "还没有照片" }}</p>
+          <span v-if="searchHits !== null || textHits !== null">
+            {{ searchMode === 'semantic' ? '换个描述试试，或先点「生成索引」向量化照片' : '换个文字试试，或先点「识别文字」建立全文索引' }}
+          </span>
+          <span v-else>添加目录并扫描后，照片会显示在这里</span>
         </div>
-      </div>
+
+        <div v-else class="grid">
+          <div v-for="photo in visiblePhotos" :key="photo.id" class="card" :title="photo.filePath">
+            <div class="thumb-wrap">
+              <img v-if="thumbUrls[photo.id]" :src="thumbUrls[photo.id]" :alt="photo.name" loading="lazy" />
+              <div v-else class="thumb-placeholder">{{ photo.width }}×{{ photo.height }}</div>
+            </div>
+            <div class="card-meta">
+              <span class="card-name">{{ photo.name || '未命名' }}</span>
+              <span class="card-date">{{ formatDate(photo.takenAt) }}</span>
+            </div>
+            <!-- 文字检索命中：显示高亮片段 -->
+            <div v-if="hitSnippet(photo.id)" class="card-hit" v-html="hitSnippet(photo.id)"></div>
+          </div>
+        </div>
+      </template>
     </main>
   </div>
 </template>

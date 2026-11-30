@@ -1,0 +1,17 @@
+-- 0003 增量迁移：记录 FIQA 的低质量判定结果
+--
+-- 背景（阶段 4 实测发现）：
+--   faces 表原本只存 quality / blur_score / noise_score 三个分值，
+--   「这张脸是否被判为低质量」这个**结论**没有落库，只能在写入瞬间由调用方判断。
+--   于是聚类阶段只能用 `quality > 0` 作为过滤条件 —— 而模糊/噪声过重的脸
+--   其 quality 分仍为正，会照常参与聚类，污染人物簇。
+--
+-- 解决：把判定结论持久化为 quality_rejected（1=低质量，不参与聚类）。
+--   过小的人脸原本就是 quality=0，同样被标为 1，语义统一。
+--
+-- 实现约束：
+--   - SQLite 的 ALTER TABLE ADD COLUMN 不支持 IF NOT EXISTS，
+--     故幂等由 db.rs 的列存在性检查保证（见 run_migrations）。
+--   - 绝不能用「重建表」的方式：face_person.face_id 对 faces(id) 有
+--     ON DELETE CASCADE 外键，DROP TABLE faces 会连带删掉全部人工/自动归属记录。
+ALTER TABLE faces ADD COLUMN quality_rejected INTEGER NOT NULL DEFAULT 0;

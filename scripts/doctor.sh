@@ -82,6 +82,34 @@ else
   bad "models/ppocr-v5 缺失（运行 bash scripts/download-models.sh）"
 fi
 
+# 阶段 4：人脸模型（YuNet 检测 + SFace 识别）
+if [ -d models/face ]; then
+  ok "models/face 存在"
+  [ -f models/face/face_detection_yunet_2023mar.onnx ] && ok "YuNet 人脸检测模型" || bad "YuNet 人脸检测模型缺失"
+  [ -f models/face/face_recognition_sface_2021dec.onnx ] && ok "SFace 人脸识别模型" || bad "SFace 人脸识别模型缺失"
+else
+  bad "models/face 缺失（运行 bash scripts/download-models.sh）"
+fi
+
+# 人脸模型 SHA256 必须与 registry 登记值一致（红线：不加载哈希不符的权重）
+if command -v sha256sum >/dev/null 2>&1 && [ -f models/face/face_detection_yunet_2023mar.onnx ]; then
+  DET_SHA=$(sha256sum models/face/face_detection_yunet_2023mar.onnx | cut -d' ' -f1)
+  [ "$DET_SHA" = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4" ] \
+    && ok "YuNet 模型 SHA256 校验通过" || bad "YuNet 模型 SHA256 不符"
+  REC_SHA=$(sha256sum models/face/face_recognition_sface_2021dec.onnx | cut -d' ' -f1)
+  [ "$REC_SHA" = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79" ] \
+    && ok "SFace 模型 SHA256 校验通过" || bad "SFace 模型 SHA256 不符"
+fi
+
+# 阶段 4 E2E 测试素材（可选，缺失则跳过 E2E）
+if [ -d src-tauri/tests/fixtures/faces ]; then
+  ok "人脸 E2E 素材目录存在"
+  [ "$(ls -1 src-tauri/tests/fixtures/faces | wc -l | tr -d ' ')" -ge 14 ] \
+    && ok "人脸 E2E 素材齐全（14 个）" || bad "人脸 E2E 素材不足（运行 bash scripts/download-face-fixtures.sh）"
+else
+  bad "人脸 E2E 素材缺失（运行 bash scripts/download-face-fixtures.sh）"
+fi
+
 echo ""
 echo "==================================="
 echo "通过 $PASS 项，失败 $FAIL 项"

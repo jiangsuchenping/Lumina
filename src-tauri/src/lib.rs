@@ -5,6 +5,10 @@ pub mod clip;
 pub mod commands;
 pub mod db;
 pub mod exif_reader;
+pub mod face;
+pub mod face_cluster;
+pub mod face_quality;
+pub mod face_store;
 pub mod hash;
 pub mod model_registry;
 pub mod ocr;
@@ -46,6 +50,18 @@ pub fn run() {
             commands::load_ocr_model,
             commands::ocr_photos,
             commands::search_text_in_image,
+            commands::get_face_enabled,
+            commands::set_face_enabled,
+            commands::face_status,
+            commands::load_face_model,
+            commands::face_photos,
+            commands::cluster_faces,
+            commands::list_persons,
+            commands::set_person_name,
+            commands::set_person_locked,
+            commands::reassign_face,
+            commands::unassign_face,
+            commands::set_face_excluded,
         ])
         .run(tauri::generate_context!())
         .expect("Lumina 启动失败");
