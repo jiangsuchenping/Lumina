@@ -15,23 +15,23 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import ConfirmDialog from "./ConfirmDialog.vue";
 
 interface FaceMember {
-  face_id: string;
-  photo_id: string;
+  faceId: string;
+  photoId: string;
   quality: number | null;
-  blur_score: number | null;
-  noise_score: number | null;
-  is_excluded: boolean;
+  blurScore: number | null;
+  noiseScore: number | null;
+  isExcluded: boolean;
   source: string;
 }
 
 interface PersonCluster {
-  person_id: string;
-  display_name: string | null;
-  is_locked: boolean;
-  is_hidden: boolean;
-  face_count: number;
-  cover_photo_id: string | null;
-  member_photo_ids: string[];
+  personId: string;
+  displayName: string | null;
+  isLocked: boolean;
+  isHidden: boolean;
+  faceCount: number;
+  coverPhotoId: string | null;
+  memberPhotoIds: string[];
   members: FaceMember[];
 }
 
@@ -108,7 +108,7 @@ async function refreshAlbum() {
     album.value = await invoke<FaceAlbumData>("list_persons");
     // 预取封面缩略图
     for (const p of album.value.persons) {
-      if (p.cover_photo_id) await loadThumb(p.cover_photo_id);
+      if (p.coverPhotoId) await loadThumb(p.coverPhotoId);
     }
   } catch (e) {
     message.value = `读取人物簇失败：${e}`;
@@ -277,7 +277,7 @@ async function rename(person: PersonCluster, ev: Event) {
   const value = (ev.target as HTMLInputElement).value.trim();
   try {
     await invoke("set_person_name", {
-      personId: person.person_id,
+      personId: person.personId,
       displayName: value.length ? value : null,
     });
     message.value = value.length ? `已重命名为「${value}」` : "已清除名称";
@@ -291,10 +291,10 @@ async function rename(person: PersonCluster, ev: Event) {
 async function toggleLock(person: PersonCluster) {
   try {
     await invoke("set_person_locked", {
-      personId: person.person_id,
-      locked: !person.is_locked,
+      personId: person.personId,
+      locked: !person.isLocked,
     });
-    message.value = person.is_locked
+    message.value = person.isLocked
       ? "已解锁：下次重整聚类时该簇成员可能被调整"
       : "已锁定：重整聚类时该簇成员关系将被冻结";
     await refreshAlbum();
@@ -305,7 +305,7 @@ async function toggleLock(person: PersonCluster) {
 
 async function excludeFace(member: FaceMember) {
   try {
-    await invoke("set_face_excluded", { faceId: member.face_id, excluded: true });
+    await invoke("set_face_excluded", { faceId: member.faceId, excluded: true });
     message.value = "已排除该人脸（不再参与聚类，可重新识别恢复）";
     await refreshAlbum();
   } catch (e) {
@@ -315,7 +315,7 @@ async function excludeFace(member: FaceMember) {
 
 async function restoreFace(member: FaceMember) {
   try {
-    await invoke("set_face_excluded", { faceId: member.face_id, excluded: false });
+    await invoke("set_face_excluded", { faceId: member.faceId, excluded: false });
     message.value = "已恢复该人脸";
     await refreshAlbum();
   } catch (e) {
@@ -325,7 +325,7 @@ async function restoreFace(member: FaceMember) {
 
 async function moveFace(member: FaceMember, personId: string) {
   try {
-    await invoke("reassign_face", { faceId: member.face_id, personId });
+    await invoke("reassign_face", { faceId: member.faceId, personId });
     message.value = "已改归属（人工修正，重整聚类时不会被自动改动）";
     reassignTarget.value = null;
     await refreshAlbum();
@@ -336,7 +336,7 @@ async function moveFace(member: FaceMember, personId: string) {
 
 async function removeFromCluster(member: FaceMember) {
   try {
-    await invoke("unassign_face", { faceId: member.face_id });
+    await invoke("unassign_face", { faceId: member.faceId });
     message.value = "已从人物簇移出，回到待确认区";
     reassignTarget.value = null;
     await refreshAlbum();
@@ -347,20 +347,20 @@ async function removeFromCluster(member: FaceMember) {
 
 function openReassign(member: FaceMember) {
   reassignTarget.value = member;
-  loadThumb(member.photo_id);
+  loadThumb(member.photoId);
 }
 
 async function toggleExpand(person: PersonCluster) {
-  if (expandedId.value === person.person_id) {
+  if (expandedId.value === person.personId) {
     expandedId.value = null;
     return;
   }
-  expandedId.value = person.person_id;
-  for (const pid of person.member_photo_ids) await loadThumb(pid);
+  expandedId.value = person.personId;
+  for (const pid of person.memberPhotoIds) await loadThumb(pid);
 }
 
 function personLabel(person: PersonCluster): string {
-  return person.display_name || `人物 ${person.person_id.slice(-6)}`;
+  return person.displayName || `人物 ${person.personId.slice(-6)}`;
 }
 </script>
 
@@ -441,35 +441,35 @@ function personLabel(person: PersonCluster): string {
       </div>
 
       <div v-else class="person-grid">
-        <article v-for="person in persons" :key="person.person_id" class="person-card">
+        <article v-for="person in persons" :key="person.personId" class="person-card">
           <div class="person-cover" @click="toggleExpand(person)">
-            <img v-if="person.cover_photo_id && thumbUrls[person.cover_photo_id]"
-                 :src="thumbUrls[person.cover_photo_id]" alt="" />
+            <img v-if="person.coverPhotoId && thumbUrls[person.coverPhotoId]"
+                 :src="thumbUrls[person.coverPhotoId]" alt="" />
             <div v-else class="cover-placeholder">👤</div>
-            <span class="person-count">{{ person.face_count }}</span>
-            <span v-if="person.is_locked" class="lock-badge" title="已锁定：重整聚类时不改动">🔒</span>
+            <span class="person-count">{{ person.faceCount }}</span>
+            <span v-if="person.isLocked" class="lock-badge" title="已锁定：重整聚类时不改动">🔒</span>
           </div>
 
           <div class="person-row">
             <input
               class="person-name"
-              :value="person.display_name || ''"
-              :placeholder="`人物 ${person.person_id.slice(-6)}`"
+              :value="person.displayName || ''"
+              :placeholder="`人物 ${person.personId.slice(-6)}`"
               @change="rename(person, $event)"
               @click.stop
             />
             <button
               class="lock-btn"
-              :class="{ on: person.is_locked }"
-              :title="person.is_locked ? '已锁定，点击解锁' : '锁定：重整聚类时不改动该簇'"
+              :class="{ on: person.isLocked }"
+              :title="person.isLocked ? '已锁定，点击解锁' : '锁定：重整聚类时不改动该簇'"
               @click="toggleLock(person)"
-            >{{ person.is_locked ? "🔒" : "🔓" }}</button>
+            >{{ person.isLocked ? "🔒" : "🔓" }}</button>
           </div>
 
           <!-- 成员明细：人脸粒度 -->
-          <div v-if="expandedId === person.person_id" class="member-list">
-            <div v-for="m in person.members" :key="m.face_id" class="member">
-              <img v-if="thumbUrls[m.photo_id]" :src="thumbUrls[m.photo_id]" class="member-thumb"
+          <div v-if="expandedId === person.personId" class="member-list">
+            <div v-for="m in person.members" :key="m.faceId" class="member">
+              <img v-if="thumbUrls[m.photoId]" :src="thumbUrls[m.photoId]" class="member-thumb"
                    @click="openReassign(m)" />
               <div v-else class="member-thumb placeholder" @click="openReassign(m)">?</div>
               <div class="member-tools">
@@ -491,8 +491,8 @@ function personLabel(person: PersonCluster): string {
         <h3>待确认人脸 <span class="badge">{{ unassigned.length }}</span></h3>
         <p class="hint">这些脸还没有归入任何人物簇。可以手动归类，或排除误检（画作、雕像等）。</p>
         <div class="unassigned-grid">
-          <div v-for="m in unassigned" :key="m.face_id" class="member">
-            <img v-if="thumbUrls[m.photo_id]" :src="thumbUrls[m.photo_id]" class="member-thumb"
+          <div v-for="m in unassigned" :key="m.faceId" class="member">
+            <img v-if="thumbUrls[m.photoId]" :src="thumbUrls[m.photoId]" class="member-thumb"
                  @click="openReassign(m)" />
             <div v-else class="member-thumb placeholder" @click="openReassign(m)">?</div>
             <div class="member-tools">
@@ -529,7 +529,7 @@ function personLabel(person: PersonCluster): string {
     <div v-if="reassignTarget" class="reassign-backdrop" @click.self="reassignTarget = null">
       <div class="reassign-panel" role="dialog" aria-modal="true">
         <div class="reassign-head">
-          <img v-if="thumbUrls[reassignTarget.photo_id]" :src="thumbUrls[reassignTarget.photo_id]" alt="" />
+          <img v-if="thumbUrls[reassignTarget.photoId]" :src="thumbUrls[reassignTarget.photoId]" alt="" />
           <div>
             <strong>改归属</strong>
             <span>把这张人脸归入哪个人物簇？</span>
@@ -540,13 +540,13 @@ function personLabel(person: PersonCluster): string {
         <div class="reassign-list">
           <button
             v-for="p in persons"
-            :key="p.person_id"
+            :key="p.personId"
             class="reassign-item"
-            @click="moveFace(reassignTarget!, p.person_id)"
+            @click="moveFace(reassignTarget!, p.personId)"
           >
-            <img v-if="p.cover_photo_id && thumbUrls[p.cover_photo_id]" :src="thumbUrls[p.cover_photo_id]" alt="" />
+            <img v-if="p.coverPhotoId && thumbUrls[p.coverPhotoId]" :src="thumbUrls[p.coverPhotoId]" alt="" />
             <span>{{ personLabel(p) }}</span>
-            <small>{{ p.face_count }} 张</small>
+            <small>{{ p.faceCount }} 张</small>
           </button>
           <div v-if="!persons.length" class="reassign-empty">还没有人物簇，请先执行聚类</div>
           <button

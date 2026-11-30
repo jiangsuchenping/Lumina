@@ -60,6 +60,7 @@ pub struct FacePersonRecord {
 /// 这里保留**人脸粒度**：`face_id` 是「改归属 / 排除」的最小操作单元
 /// —— 一张照片可能有多张脸，只按 photo_id 操作会误伤同图的其他脸。
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FaceMember {
     pub face_id: String,
     pub photo_id: String,
@@ -74,6 +75,7 @@ pub struct FaceMember {
 
 /// 人物簇及其成员（供前端展示）。
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PersonWithMembers {
     pub person_id: String,
     pub display_name: Option<String>,
@@ -88,6 +90,7 @@ pub struct PersonWithMembers {
 
 /// 人物簇列表 + 未分配人脸（前端人物相册一次性取全）。
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FaceAlbum {
     pub persons: Vec<PersonWithMembers>,
     /// 未归入任何人物簇的人脸（供人工归类）。
@@ -748,9 +751,67 @@ mod tests {
         assert_eq!(album.unassigned[0].source, "none");
     }
 
+    /// 前后端字段契约：`list_persons` 命令的 JSON 结构被前端
+    /// `src/components/FaceAlbum.vue` 直接消费。**改这里必须同步改前端**，
+    /// 否则前端会静默拿到 undefined（vue-tsc 检查不到，运行时才发现）。
     #[test]
-    fn album_ignores_other_model_versions() {
+    fn album_json_contract_matches_frontend_expectation() {
         let conn = setup();
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, created_at, updated_at) \
+             VALUES ('p1','h1','t','t')",
+            [],
+        )
+        .unwrap();
+        upsert_face(&conn, &sample_face("f1", "p1")).unwrap();
+        create_person(&conn, "person-1", Some("奥巴马"), &[1.0, 0.0], Some("p1")).unwrap();
+        assign_face_to_person(&conn, "f1", "person-1", Some(0.9), "auto").unwrap();
+
+        let v = serde_json::to_value(load_face_album(&conn, "v1").unwrap()).unwrap();
+
+        // 顶层字段
+        for key in ["persons", "unassigned", "faceTotal"] {
+            assert!(
+                v.get(key).is_some(),
+                "顶层缺少字段 {}（前端 FaceAlbum.vue 依赖）",
+                key
+            );
+        }
+
+        // 人物簇字段（camelCase，与前端 FaceAlbum.vue 的 TS 接口一致）
+        let p = &v["persons"][0];
+        for key in [
+            "personId",
+            "displayName",
+            "isLocked",
+            "isHidden",
+            "faceCount",
+            "coverPhotoId",
+            "memberPhotoIds",
+            "members",
+        ] {
+            assert!(p.get(key).is_some(), "人物簇缺少字段 {}", key);
+        }
+        assert_eq!(p["displayName"], "奥巴马");
+
+        // 人脸成员字段
+        let m = &p["members"][0];
+        for key in [
+            "faceId",
+            "photoId",
+            "quality",
+            "blurScore",
+            "noiseScore",
+            "isExcluded",
+            "source",
+        ] {
+            assert!(m.get(key).is_some(), "人脸成员缺少字段 {}", key);
+        }
+        assert_eq!(m["source"], "auto");
+    }
+
+    #[test]
+    fn album_ignores_other_model_versions() {        let conn = setup();
         conn.execute("INSERT INTO photos (id) VALUES ('p1')", []).unwrap();
         let mut other = sample_face("f-old", "p1");
         other.model_version = "v0".to_string();

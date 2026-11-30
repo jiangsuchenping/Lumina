@@ -169,4 +169,5 @@
 - **scanner 按 content_hash 去重**：想造"同一人但不同文件"的新照片，**复制文件不行**（哈希相同，不会被索引），必须改内容（如缩放 95%）—— 阶段 4 E2E 就是这么造变体照片的。
 - **InsightFace 权重不可商用**：SCRFD/ArcFace 预训练权重带非商业限制，与项目红线冲突。已选 `opencv/opencv_zoo` 的 YuNet + SFace（Apache-2.0，权重可商用），是 digiKam 8.6+ 同款组合。详见 `THIRD_PARTY_NOTICES.md`。
 - **聚类阈值 0.42 ≠ 官方「同一人」阈值 0.363**：SFace 官方 0.363 判"是不是同一个人"，聚类要求更严（避免把不同人并到一起）。实测同一人 0.72~0.96、异人 0.01~0.25，0.42 落在安全区。
+- **前后端字段契约要用测试钉死**：Tauri 返回的 JSON 字段名与前端 TS 接口不一致时，**vue-tsc 查不出来**（前端接口是手写泛型，没有运行时校验），只会在用户点按钮时静默拿到 `undefined`。阶段 4 就踩到过：`faceTotal` 被 serde 序列化成 `face_total`，前端读 `faceTotal` → 聚类人数显示不出来。**修法**：后端结构体统一加 `#[serde(rename_all = "camelCase")]`（与项目其他命令一致），并在 Rust 侧加契约测试断言 JSON 的键名齐全（`face_store::tests::album_json_contract_matches_frontend_expectation`）。改后端结构体时**必须同步改前端并跑契约测试**。
 - **人脸 E2E 素材用真实照片，肖像不入 git**：`scripts/download-face-fixtures.sh` 从 `ageitgey/face_recognition`（MIT）与 `opencv/opencv` samples/data（Apache-2.0）下载 14 张真实人脸照片，含 SHA256 校验，目录已 gitignore。
