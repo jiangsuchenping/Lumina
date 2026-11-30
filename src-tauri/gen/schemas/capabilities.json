@@ -1,1 +1,1 @@
-{"main-capability":{"identifier":"main-capability","description":"主窗口基础权限","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"main-capability":{"identifier":"main-capability","description":"主窗口基础权限 + 原生目录选择对话框","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}

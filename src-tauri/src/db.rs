@@ -6,7 +6,9 @@ use std::path::Path;
 
 /// 0001 初始迁移：25 张业务表 + FTS5 影子表（与 migrations/0001_init.sql 同源）
 pub const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
-const SCHEMA_VERSION: u32 = 1;
+/// 0002 增量迁移：扫描排除目录表
+pub const MIGRATION_0002: &str = include_str!("../../migrations/0002_scan_excludes.sql");
+const SCHEMA_VERSION: u32 = 2;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -33,7 +35,14 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     if current >= SCHEMA_VERSION {
         return Ok(());
     }
-    conn.execute_batch(MIGRATION_0001)?;
+    // 递进式迁移：老库(user_version=1)只补 0002，新库两张都跑。
+    // 每张 SQL 都幂等（IF NOT EXISTS / INSERT OR IGNORE），中断后重跑安全。
+    if current < 1 {
+        conn.execute_batch(MIGRATION_0001)?;
+    }
+    if current < 2 {
+        conn.execute_batch(MIGRATION_0002)?;
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -61,6 +70,35 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migration_0002_upgrade_from_v1_keeps_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_0001).unwrap();
+        conn.pragma_update(None, "user_version", 1u32).unwrap();
+        conn.execute(
+            "INSERT INTO scan_roots (id, path, created_at) VALUES ('r1','/photos','t')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap(); // v1 → v2 增量升级
+
+        let path: String = conn
+            .query_row("SELECT path FROM scan_roots WHERE id='r1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(path, "/photos", "升级不得破坏已有数据");
+        let has_excludes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='scan_excludes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_excludes, 1, "应补建 scan_excludes 表");
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 2);
     }
 
     #[test]

@@ -21,6 +21,8 @@ Lumina 遵循「宽松许可证代码可直接使用、Copyleft 只借鉴思路�
 | base64 | 0.22 | MIT / Apache-2.0 | 缩略图 data URL 编码 | 源码依赖 |
 | vue | 3.5 | MIT | 前端框架 | 源码依赖 |
 | @tauri-apps/api | 2.x | MIT / Apache-2.0 | 前端 IPC | 源码依赖 |
+| tauri-plugin-dialog | 2.x | MIT / Apache-2.0 | 原生目录选择对话框 | 源码依赖 |
+| @tauri-apps/plugin-dialog | 2.x | MIT / Apache-2.0 | 前端调用原生目录对话框 | 源码依赖 |
 | vite / vue-tsc / typescript | — | MIT | 构建工具 | 开发依赖 |
 
 ## 选型说明

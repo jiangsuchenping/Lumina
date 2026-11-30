@@ -26,6 +26,18 @@ pub fn scan_root<'a>(
     engine: &dyn Thumbnailer,
     on_progress: Option<&'a dyn Fn(usize, usize, usize)>,
 ) -> (usize, usize, usize) {
+    scan_root_with_excludes(conn, root, thumb_dir, engine, &[], on_progress)
+}
+
+/// 带排除目录的扫描。excludes 中的路径（及子路径）整棵子树跳过。
+pub fn scan_root_with_excludes<'a>(
+    conn: &Connection,
+    root: &Path,
+    thumb_dir: &Path,
+    engine: &dyn Thumbnailer,
+    excludes: &[String],
+    on_progress: Option<&'a dyn Fn(usize, usize, usize)>,
+) -> (usize, usize, usize) {
     let mut added = 0usize;
     let mut skipped = 0usize;
     let mut errors = 0usize;
@@ -33,16 +45,25 @@ pub fn scan_root<'a>(
 
     std::fs::create_dir_all(thumb_dir).ok();
 
+    // 缩略图目录若落在扫描根目录下必须排除，否则扫描过程中生成的缩略图会被自索引。
+    // 用完整路径而非目录名匹配，避免误伤用户同名的普通目录。
+    let mut effective_excludes: Vec<String> = excludes.to_vec();
+    effective_excludes.push(thumb_dir.to_string_lossy().to_string());
+
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // 跳过隐藏目录与缩略图缓存目录，避免自索引
+            // 跳过隐藏目录与已知缓存目录名
             if e.depth() > 0 {
                 let name = e.file_name().to_string_lossy();
                 if name.starts_with('.') || name == "node_modules" || name == "lumina-thumbs" {
                     return false;
                 }
+            }
+            // 用户排除目录 + 缩略图目录：命中即整棵子树跳过
+            if is_excluded(e.path(), &effective_excludes) {
+                return false;
             }
             true
         });
@@ -264,6 +285,50 @@ pub fn stats(conn: &Connection) -> serde_json::Value {
     serde_json::json!({ "photos": photos, "files": files, "thumbnails": thumbs, "roots": roots })
 }
 
+/// 路径规范化为可比较的字符串：统一分隔符、Windows 下忽略大小写。
+/// 不做 canonicalize（排除目录可能已不存在，且符号链接不跟随）。
+fn normalize_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let compressed: String = {
+        let mut last = '\0';
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            if ch == '/' && last == '/' { continue; }
+            out.push(ch);
+            last = ch;
+        }
+        out.trim_end_matches('/').to_string()
+    };
+    if cfg!(windows) { compressed.to_lowercase() } else { compressed }
+}
+
+/// 判断 path 是否落在任一排除目录内（等于或为其子路径）。
+/// 组件边界判断，避免 /photos/2024 误伤 /photos/202405。
+pub fn is_excluded(path: &Path, excludes: &[String]) -> bool {
+    if excludes.is_empty() {
+        return false;
+    }
+    let target = normalize_for_compare(path);
+    excludes.iter().any(|ex| {
+        let base = normalize_for_compare(Path::new(ex));
+        if base.is_empty() {
+            return false;
+        }
+        target == base || target.starts_with(&format!("{}/", base))
+    })
+}
+
+/// 从数据库读取全部排除目录路径
+pub fn list_excludes(conn: &Connection) -> Vec<String> {
+    let mut stmt = match conn.prepare("SELECT path FROM scan_excludes ORDER BY path") {
+        Ok(s) => s,
+        Err(_) => return vec![],
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+}
+
 fn is_image(path: &Path) -> bool {
     extension(path).map(|e| IMAGE_EXTS.contains(&e.to_lowercase().as_str())).unwrap_or(false)
 }
@@ -333,6 +398,53 @@ mod tests {
         assert!(list[0].get("id").is_some());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn excludes_skip_subtree_without_prefix_false_positive() {
+        // 路径边界：排除 2024 不应误伤 202405
+        assert!(is_excluded(Path::new("D:/photos/2024/a.jpg"), &["D:/photos/2024".into()]));
+        assert!(is_excluded(Path::new("D:\\photos\\2024\\sub\\a.jpg"), &["D:/photos/2024".into()]));
+        assert!(!is_excluded(Path::new("D:/photos/202405/a.jpg"), &["D:/photos/2024".into()]));
+        assert!(!is_excluded(Path::new("D:/photos/2023/a.jpg"), &["D:/photos/2024".into()]));
+        assert!(!is_excluded(Path::new("D:/photos/a.jpg"), &[]));
+    }
+
+    #[test]
+    fn scan_respects_excluded_directories() {
+        let dir = fixture_dir();
+        let keep = dir.join("keep");
+        let skip = dir.join("skip");
+        let thumbs = dir.join("thumbs");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&skip).unwrap();
+        DynamicImage::new_rgb8(30, 30).save(keep.join("a.png")).unwrap();
+        DynamicImage::new_rgb8(40, 40).save(keep.join("b.png")).unwrap();
+        DynamicImage::new_rgb8(50, 50).save(skip.join("c.png")).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let excludes = vec![skip.to_string_lossy().to_string()];
+        let engine = RustThumbnailer;
+        let (added, _, errors) =
+            scan_root_with_excludes(&conn, &dir, &thumbs, &engine, &excludes, None);
+
+        assert_eq!(errors, 0);
+        assert_eq!(added, 2, "排除目录里的照片不应入库");
+        assert_eq!(stats(&conn)["photos"], 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn list_excludes_reads_from_db() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO scan_excludes (id, path, created_at) VALUES ('e1','/tmp/ex','t')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(list_excludes(&conn), vec!["/tmp/ex".to_string()]);
     }
 
     #[test]

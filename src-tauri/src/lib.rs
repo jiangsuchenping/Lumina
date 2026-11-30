@@ -13,6 +13,7 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().expect("无法定位应用数据目录");
             let state = commands::init_state(data_dir)?;
@@ -21,10 +22,16 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::add_scan_root,
+            commands::remove_scan_root,
+            commands::set_root_enabled,
             commands::scan_directory,
+            commands::scan_all,
             commands::list_photos,
             commands::get_stats,
             commands::list_roots,
+            commands::add_scan_exclude,
+            commands::list_excludes,
+            commands::remove_scan_exclude,
             commands::read_thumbnail,
         ])
         .run(tauri::generate_context!())
