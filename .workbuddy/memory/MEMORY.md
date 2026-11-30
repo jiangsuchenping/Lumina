@@ -34,6 +34,15 @@
 3. **产品有疑问先埋点看事件时序**，不要靠截图猜。阶段 4 的临时埋点直接拿到 `GATE BUTTON clicked → open=true → CONFIRM BUTTON CLICKED → applyEnable() → open=false`，一次说清。
 4. **实机验证前必须重新 `cargo build`**：`cargo test` 只编译 test profile，`target/debug/lumina.exe` 还是旧的。
 
+## 模型文件存哪里（反复被问，已定稿）
+
+- **应用运行时读的是 `%APPDATA%\com.lumina.photo\models\`**（`model_registry::models_dir` 用 `data_dir` 定位；Tauri `app_data_dir` 在 Windows = `%APPDATA%\<identifier>` = `com.lumina.photo`）。**不是**仓库 `C:\Git\Lumina\models\`。
+- 仓库 `models/`（CLIP 734M / OCR 36M / 人脸 38M，共 808M）被 `.gitignore` 忽略，是「已下载待归位」的落脚地，不是应用读取位置。
+- **已就位**：三子目录已拷到 `%APPDATA%\com.lumina.photo\models\{cn-clip-b16,ppocr-v5,face}`，直接双击 release exe 即可，**无需设任何 `LUMINA_*` 环境变量**。
+- `LUMINA_MODELS_DIR` / `LUMINA_OCR_MODELS_DIR` / `LUMINA_FACE_MODELS_DIR` 是官方覆盖入口（团队共享盘等场景用），但每次启动要 set，不如放 APPDATA 省心。
+- **前端「加载模型」≠ 报错**：`ready`（文件齐全）与 `loaded`（已加载进内存）是两个状态。文件在 APPDATA 后冷启动 `ready=true` 黄条消失，但按钮仍显示「加载模型」（因 `loaded=false`），**点一次**真正载入内存后即变「生成索引」+ 绿点。OCR / 人脸同理。
+- 定位"应用实际读了哪个模型路径"的可靠手段：临时在 `commands.rs::model_status` 里把 `status.vision_path/dll_path` 等写到 `data_dir/.model_dbg.txt`，跑一次读它，再删调试代码（`data_dir` 即真实落点，可顺带确认）。
+
 ## 项目红线
 
 - 原图**永不移动 / 重命名 / 删除**；索引是可随时重建的衍生数据。
