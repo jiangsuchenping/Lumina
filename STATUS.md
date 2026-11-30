@@ -42,6 +42,7 @@
 | 各工具入口文件 | `AGENTS.md` + 5 个专属入口 | 6 个全部 TRACKABLE |
 | 技能分发 | 3 处 junction → `.ai/skills` | 实测可读，技能已被环境加载 |
 | 工程骨架 | Tauri 2 + Vue 3 + Rust workspace | cargo check/test 通过，npm build 通过 |
+| **GUI 实机启动** | `target/debug/lumina.exe` | **2026-11-30 实测：窗口标题 Lumina、进程响应中、WebView2 已渲染、运行时 DB 25 表 user_version=1** |
 | 迁移脚本 | `migrations/0001_init.sql` | 25 张表，7 项单测通过，SHA256 已记录 |
 | 跨平台同步 | `.ps1`（Windows）+ `.sh`（Mac/Linux） | 双平台实测，安全冲突分支验证通过 |
 | 开工自检 | `scripts/doctor.sh` | 26 项全通过 |
