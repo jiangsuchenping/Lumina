@@ -4,7 +4,7 @@
 > 每次完成一个阶段或做出重要决策，必须更新本文件。权威进度以本文件为准，不靠聊天记录。
 > **注意**：`CLAUDE.md` 通过 `@AGENTS.md` 导入，内容在会话启动时加载一次。会话中途若本文件被更新，需重开会话才能拿到最新进度。
 
-**最后更新**：2026-12-01 16:20
+**最后更新**：2026-11-30 16:52
 
 ---
 
@@ -64,6 +64,8 @@
 | **阶段 4 前端** | `src/components/FaceAlbum.vue` | 人物相册视图：人物簇卡片 / 改名 / 锁定 / 改归属 / 排除 / 待确认区 |
 | **阶段 4 全链路** | `tests/face_pipeline_e2e.rs` | 扫描→检测→入库→聚类→人工修正→重整；**锁定簇不破坏已实测**（未锁定挂接 1 张，锁定后挂接 0 张） |
 | **阶段 4 模型分发** | `scripts/download-models.sh` + `download-face-fixtures.sh` | 人脸模型 SHA256 强校验 + E2E 素材自动下载（14 个，肖像不入 git） |
+| **阶段 4 实机取证** | `scripts/capture_window.py` | DPI-aware 抓窗 + 颜色段分析；**人物相册面板、启用/停用二次确认弹窗均已在真机逐帧取证** |
+| **阶段 4 依赖对齐** | `package.json` | `@tauri-apps/api` 钉 `~2.12.5` 对齐 Rust `tauri 2.12.7`（原先 `^2.13.0` 与 crate major.minor 不符，CLI 拒绝启动） |
 
 ## 未完成 / 下一步（⬜）
 
@@ -171,3 +173,8 @@
 - **聚类阈值 0.42 ≠ 官方「同一人」阈值 0.363**：SFace 官方 0.363 判"是不是同一个人"，聚类要求更严（避免把不同人并到一起）。实测同一人 0.72~0.96、异人 0.01~0.25，0.42 落在安全区。
 - **前后端字段契约要用测试钉死**：Tauri 返回的 JSON 字段名与前端 TS 接口不一致时，**vue-tsc 查不出来**（前端接口是手写泛型，没有运行时校验），只会在用户点按钮时静默拿到 `undefined`。阶段 4 就踩到过：`faceTotal` 被 serde 序列化成 `face_total`，前端读 `faceTotal` → 聚类人数显示不出来。**修法**：后端结构体统一加 `#[serde(rename_all = "camelCase")]`（与项目其他命令一致），并在 Rust 侧加契约测试断言 JSON 的键名齐全（`face_store::tests::album_json_contract_matches_frontend_expectation`）。改后端结构体时**必须同步改前端并跑契约测试**。
 - **人脸 E2E 素材用真实照片，肖像不入 git**：`scripts/download-face-fixtures.sh` 从 `ageitgey/face_recognition`（MIT）与 `opencv/opencv` samples/data（Apache-2.0）下载 14 张真实人脸照片，含 SHA256 校验，目录已 gitignore。
+- **⚠️ 抓图必须 DPI-aware，否则会把「截图被裁」误判成「页面溢出」**：从 **DPI-unaware** 进程（多数 Python 脚本）调 `GetWindowRect`/`CreateCompatibleBitmap` 拿到的是**虚拟化逻辑坐标**，而 `PrintWindow` 画的是**物理像素** → 位图比内容小 1/dpr（125% 缩放下小 20%），截图右侧被齐刷刷切掉一条。阶段 4 据此误判「人物相册面板横向溢出」，差点去改 CSS —— 实为脚本自身问题，布局本来就正常。**判据**：截图里侧栏 CSS 宽 300px 实测 374px（≈dpr 1.25）即为踩坑。已固化 `scripts/capture_window.py`（脚本第一件事就是 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`），**实机取证一律用它**。
+- **实机点击的屏幕坐标必须「当帧重算」**：窗口位置/客户区尺寸会变（重启后 origin 从 (192,153) 变 (64,64)）。用旧 origin + 新截图坐标换算，会把点击落到别的元素上 —— 阶段 4 曾因此「误以为点一次就启用了人脸识别」。**纪律**：截图 → 读 origin → 换算 → 点击，四步必须在同一轮里完成；origin 与截图不同源就不要点。
+- **二次确认红线已在真机逐条验过（阶段 4 收尾）**：临时埋点实测事件时序 = `GATE BUTTON clicked → open=true → CONFIRM BUTTON CLICKED → applyEnable() → open=false`；点「取消」只有 `open=false`，**不触发 applyEnable、不改任何状态**；Esc / 点遮罩同样视为未确认。服务端 `set_face_enabled` 的 `confirm=true` 是第二道保险（`confirm=false` 直接报错）。**这是红线的验收证据，不要因为"看起来多余"就删掉前端弹窗。**
+- **启用/停用状态不跨进程持久化**：重启应用后 `enabled` 回到 false（重新走二次确认），符合"每次启用都要确认"的红线语义。
+- **`@tauri-apps/api` 的 npm 版本必须与 Rust `tauri` crate 同 major.minor**：CLI 会校验并报 "Found version mismatched Tauri packages"，应用直接起不来。本项目 Rust 侧锁 `tauri 2.12.7`，故 npm 侧钉 `~2.12.5`（npm 上 2.12.x 只到 2.12.5，下一个就是 2.13.0）。**想把 Rust 升到 2.13.0 需连带升 `tauri-plugin-dialog`** —— 它把 `tauri-utils` 锁在 `~2.10.4`，与 `tauri 2.13.0` 要求的 `~2.11.0` 冲突，属跨阶段依赖变更，勿顺手改。
