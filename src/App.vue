@@ -106,23 +106,29 @@ const visiblePhotos = computed(() => {
 
 const enabledCount = computed(() => roots.value.filter((r) => r.enabled).length);
 
-// 批量并发加载缩略图：每批 8 张，避免 IPC 堆积；对所有可见卡片都尝试加载，
-// 缺失的（生成失败）静默跳过，卡片显示「暂无缩略图」占位。
-async function loadAllThumbs(list: Photo[]) {
+// 批量并发加载缩略图（按 id）：每批 8 张，避免 IPC 堆积；缺失的（生成失败）静默跳过。
+// 直接按 id invoke，不依赖 photos.value 是否已加载 —— 搜索命中的 id 可能超出
+// list_photos 的 limit 范围，按 id 加载才稳。
+async function loadThumbsByIds(ids: string[]) {
   const batch = 8;
-  for (let i = 0; i < list.length; i += batch) {
-    const chunk = list.slice(i, i + batch);
+  for (let i = 0; i < ids.length; i += batch) {
+    const chunk = ids.slice(i, i + batch);
     await Promise.all(
-      chunk.map(async (p) => {
-        if (thumbUrls.value[p.id]) return;
+      chunk.map(async (id) => {
+        if (thumbUrls.value[id]) return;
         try {
-          thumbUrls.value[p.id] = await invoke<string>("read_thumbnail", { photoId: p.id });
+          thumbUrls.value[id] = await invoke<string>("read_thumbnail", { photoId: id });
         } catch {
           /* 缩略图缺失：保留占位 */
         }
       })
     );
   }
+}
+
+// 批量并发加载缩略图（按照片列表）：复用上面的按-id 批并发核心。
+async function loadAllThumbs(list: Photo[]) {
+  await loadThumbsByIds(list.map((p) => p.id));
 }
 
 async function refresh() {
@@ -207,14 +213,9 @@ async function doSearch() {
   }
 }
 
-// 批量加载缩略图（搜索命中项）
-async function loadThumbs(ids: string[]) {
-  for (const id of ids.slice(0, 60)) {
-    if (thumbUrls.value[id]) continue;
-    try {
-      thumbUrls.value[id] = await invoke<string>("read_thumbnail", { photoId: id });
-    } catch { /* 缩略图缺失 */ }
-  }
+// 批量并发加载搜索命中项的缩略图（复用按-id 批并发核心，最多 60 张）
+function loadThumbs(ids: string[]) {
+  return loadThumbsByIds(ids.slice(0, 60));
 }
 
 // 切换搜索模式时清空上一模式的命中，避免混显
