@@ -1,0 +1,32 @@
+# ========== AI 资产：只提交 .ai/ 单一源，分发目录是生成物 ==========
+# 这三个是 junction，指向工作树内的 .ai/skills（未被忽略），技能发现实测正常。
+.workbuddy/skills/
+.claude/skills/
+.agents/skills/
+
+# 每日日志含临时信息，不提交；提炼后的长期知识提交
+.workbuddy/memory/*
+!.workbuddy/memory/MEMORY.md
+
+# ========== Rust / Tauri 构建产物 ==========
+target/
+node_modules/
+dist/
+*.log
+
+# ========== 本地数据：索引、模型、缩略图、测试库 ==========
+# 索引是纯衍生数据，任何机器都可重建，不进仓库
+*.db
+*.db-wal
+*.db-shm
+data/index/
+data/thumbs/
+data/models/
+*.onnx
+
+# ========== 本机配置 ==========
+.env
+.env.local
+*.local.toml
+.DS_Store
+Thumbs.db

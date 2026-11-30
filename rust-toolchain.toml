@@ -1,0 +1,7 @@
+# Lumina 项目专用 Rust 工具链
+# Tauri 2.13+ 要求 rustc >= 1.92，本机 1.95 已满足
+# 项目级锁定，不影响全局默认 toolchain
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

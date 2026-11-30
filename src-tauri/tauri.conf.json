@@ -1,0 +1,31 @@
+{
+  "$schema": "./gen/schemas/desktop-schema.json",
+  "productName": "Lumina",
+  "version": "0.1.0",
+  "identifier": "com.lumina.photo",
+  "build": {
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../dist",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Lumina",
+        "width": 1280,
+        "height": 800,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false
+  },
+  "plugins": {}
+}
