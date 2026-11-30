@@ -75,11 +75,14 @@ const ocrStatus = ref<OcrStatus | null>(null);
 const ocrRunning = ref(false);
 const ocrProgress = ref({ processed: 0, failed: 0, current: 0, total: 0 });
 
-// 按年份分组，作为年份尺导航
+// 按年份分组，作为年份尺导航。只接受形如 "YYYY-…" 且前 4 位为数字的合法时间戳，
+// 跳过 EXIF 脏数据（如 '"2026-03-0T 11:14:3'），避免年份 tab 出现 '"202' 这类残值。
 const years = computed(() => {
   const set = new Set<string>();
   for (const p of photos.value) {
-    if (p.takenAt) set.add(p.takenAt.slice(0, 4));
+    if (!p.takenAt) continue;
+    const y = p.takenAt.slice(0, 4);
+    if (/^\d{4}$/.test(y)) set.add(y);
   }
   return ["全部", ...Array.from(set).sort((a, b) => b.localeCompare(a))];
 });
@@ -103,18 +106,32 @@ const visiblePhotos = computed(() => {
 
 const enabledCount = computed(() => roots.value.filter((r) => r.enabled).length);
 
+// 批量并发加载缩略图：每批 8 张，避免 IPC 堆积；对所有可见卡片都尝试加载，
+// 缺失的（生成失败）静默跳过，卡片显示「暂无缩略图」占位。
+async function loadAllThumbs(list: Photo[]) {
+  const batch = 8;
+  for (let i = 0; i < list.length; i += batch) {
+    const chunk = list.slice(i, i + batch);
+    await Promise.all(
+      chunk.map(async (p) => {
+        if (thumbUrls.value[p.id]) return;
+        try {
+          thumbUrls.value[p.id] = await invoke<string>("read_thumbnail", { photoId: p.id });
+        } catch {
+          /* 缩略图缺失：保留占位 */
+        }
+      })
+    );
+  }
+}
+
 async function refresh() {
   try {
     photos.value = await invoke<Photo[]>("list_photos", { limit: 2000, offset: 0 });
     roots.value = await invoke<Root[]>("list_roots");
     excludes.value = await invoke<Exclude[]>("list_excludes");
     stats.value = await invoke<Stats>("get_stats");
-    for (const p of photos.value.slice(0, 80)) {
-      if (thumbUrls.value[p.id]) continue;
-      try {
-        thumbUrls.value[p.id] = await invoke<string>("read_thumbnail", { photoId: p.id });
-      } catch { /* 缩略图缺失显示占位 */ }
-    }
+    await loadAllThumbs(photos.value);
   } catch (e) {
     message.value = `加载失败: ${e}`;
   }
@@ -532,8 +549,12 @@ onMounted(async () => {
         <div v-else class="grid">
           <div v-for="photo in visiblePhotos" :key="photo.id" class="card" :title="photo.filePath">
             <div class="thumb-wrap">
-              <img v-if="thumbUrls[photo.id]" :src="thumbUrls[photo.id]" :alt="photo.name" loading="lazy" />
-              <div v-else class="thumb-placeholder">{{ photo.width }}×{{ photo.height }}</div>
+              <img
+                v-if="thumbUrls[photo.id]"
+                :src="thumbUrls[photo.id]"
+                :alt="photo.name"
+              />
+              <div v-else class="thumb-placeholder">{{ photo.width ? `${photo.width}×${photo.height}` : "暂无缩略图" }}</div>
             </div>
             <div class="card-meta">
               <span class="card-name">{{ photo.name || '未命名' }}</span>
@@ -661,8 +682,9 @@ body { margin: 0; }
 .empty-state span { font-size: 13px; }
 
 .grid {
-  flex: 1; overflow-y: auto; padding: 20px 24px;
+  flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  grid-auto-rows: min-content;
   gap: 12px; align-content: start;
 }
 .card {
@@ -671,7 +693,7 @@ body { margin: 0; }
 }
 .card:hover { transform: translateY(-2px); box-shadow: 0 4px 16px rgba(0,0,0,0.08); }
 .thumb-wrap {
-  aspect-ratio: 4 / 3; background: #eef0f4;
+  height: 120px; background: #eef0f4;
   display: grid; place-items: center; overflow: hidden;
 }
 .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }

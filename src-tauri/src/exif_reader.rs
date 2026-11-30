@@ -122,10 +122,30 @@ fn gps_value(exif: &Exif, is_lat: bool) -> Option<f64> {
     Some(value)
 }
 
-/// "2024:01:15 10:30:00" → "2024-01-15T10:30:00"（SQLite 友好 ISO 8601）
+/// "2024:01:15 10:30:00" → "2024-01-15T10:30:00"（SQLite 友好 ISO 8601）。
+///
+/// 严格校验：EXIF DateTimeOriginal 标准形如 `YYYY:MM:DD HH:MM:SS`。
+/// 任何带引号、残缺日期、非数字的脏值（如 `'"2026-03-0T 11:14:3'`）一律拒绝，
+/// 返回 None，避免脏时间戳入库污染前端年份导航。
 fn normalize_datetime(s: &str) -> Option<String> {
     let s = s.trim();
     if s.len() < 19 {
+        return None;
+    }
+    // EXIF 标准形：YYYY:MM:DD HH:MM:SS（固定 19 字符，定长无时区）
+    let ok_shape = s.len() == 19
+        && s.as_bytes()[4] == b':'
+        && s.as_bytes()[7] == b':'
+        && s.as_bytes()[10] == b' '
+        && s.as_bytes()[13] == b':'
+        && s.as_bytes()[16] == b':'
+        && s[0..4].chars().all(|c| c.is_ascii_digit())
+        && s[5..7].chars().all(|c| c.is_ascii_digit())
+        && s[8..10].chars().all(|c| c.is_ascii_digit())
+        && s[11..13].chars().all(|c| c.is_ascii_digit())
+        && s[14..16].chars().all(|c| c.is_ascii_digit())
+        && s[17..19].chars().all(|c| c.is_ascii_digit());
+    if !ok_shape {
         return None;
     }
     let date = &s[0..10].replace(':', "-");
@@ -144,5 +164,16 @@ mod tests {
             Some("2024-01-15T10:30:00".into())
         );
         assert_eq!(normalize_datetime("bad"), None);
+    }
+
+    #[test]
+    fn datetime_rejects_dirty_values() {
+        // 带引号 + 残缺日期的脏值（实机取证发现的真实坏例）
+        assert_eq!(normalize_datetime("\"2026-03-0T 11:14:3"), None);
+        assert_eq!(normalize_datetime("'2024:01:15 10:30:00'"), None);
+        // 含时区后缀（非常规定长）也拒绝
+        assert_eq!(normalize_datetime("2024:01:15 10:30:00+08:00"), None);
+        // 非数字月份
+        assert_eq!(normalize_datetime("2024:XX:15 10:30:00"), None);
     }
 }
