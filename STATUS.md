@@ -178,3 +178,14 @@
 - **二次确认红线已在真机逐条验过（阶段 4 收尾）**：临时埋点实测事件时序 = `GATE BUTTON clicked → open=true → CONFIRM BUTTON CLICKED → applyEnable() → open=false`；点「取消」只有 `open=false`，**不触发 applyEnable、不改任何状态**；Esc / 点遮罩同样视为未确认。服务端 `set_face_enabled` 的 `confirm=true` 是第二道保险（`confirm=false` 直接报错）。**这是红线的验收证据，不要因为"看起来多余"就删掉前端弹窗。**
 - **启用/停用状态不跨进程持久化**：重启应用后 `enabled` 回到 false（重新走二次确认），符合"每次启用都要确认"的红线语义。
 - **`@tauri-apps/api` 的 npm 版本必须与 Rust `tauri` crate 同 major.minor**：CLI 会校验并报 "Found version mismatched Tauri packages"，应用直接起不来。本项目 Rust 侧锁 `tauri 2.12.7`，故 npm 侧钉 `~2.12.5`（npm 上 2.12.x 只到 2.12.5，下一个就是 2.13.0）。**想把 Rust 升到 2.13.0 需连带升 `tauri-plugin-dialog`** —— 它把 `tauri-utils` 锁在 `~2.10.4`，与 `tauri 2.13.0` 要求的 `~2.11.0` 冲突，属跨阶段依赖变更，勿顺手改。
+
+### 阶段 4 收尾 / 实机缩略图排查（本轮新增）
+
+> 背景：实机双击 release exe → 添加目录扫描后，主区域缩略图**全空白**且混有「异常信息」；DPI-aware 抓图取证后定位出两个互相独立、且单测/build 都查不出来的真 bug。
+
+- **⚠️ Tauri CSP 默认不放行 `data:` 图片协议，base64 缩略图会被 WebView2 拦成裂图**：`read_thumbnail` 返回的是 `data:image/jpeg;base64,...`，但 `tauri.conf.json` 的 `csp` 原来是 `default-src 'self'`（**不含 `data:`**），`<img src="data:...">` 被 WebView2 直接拦截 → `naturalWidth=0` → 卡片渲染成占位灰底，266 张全白。**修法**：`img-src 'self' data: blob:`。**判据/对照**：Edge 里同 CSP 下 `data:` 图片显示为裂图 icon，即 CSP 拦截。教训：Tauri 的 `default-src` 只兜底同源资源，`data:`/`blob:`/`ipc:` 这类协议必须逐条显式放行。
+- **⚠️ `flex:1` + `overflow-y:auto` 的 grid 容器，行轨道会塌缩成 1~2px**：`.grid` 只有 `grid-template-columns` 没有 `grid-auto-rows`，`flex:1` 子项 + `overflow-y:auto` + `align-content:start` 下，266 张卡片被挤进可视高度 → **每行高 ≈ 2px** → `.card overflow:hidden` 把 120px 高的图片裁成一条缝（DOM 里图片其实都在，`naturalWidth` 也正常，就是被 CSS 裁掉）。**修法**：`.grid` 加 `grid-auto-rows: min-content; min-height: 0`。**诊断证据**：`card0=174x2 wrap0=172x120`（卡片 2px 但内部 120px，溢出被裁）。
+- **`aspect-ratio` 在 `display:grid; place-items:center` + 子元素 `height:100%` 下会塌成 0**：原 `.thumb-wrap` 用 `aspect-ratio:4/3`，在 Chromium 下父级 `height:100%` 解析为 0。改为**固定 `height:120px`** 最稳。
+- **EXIF 时间戳脏数据会污染前端年份导航**：个别文件 EXIF `DateTimeOriginal` 取出来是 `'"2026-03-0T 11:14:3'`（带引号 + 残缺日期），`normalize_datetime` 原本只查长度 ≥19 就放行 → 脏值原样入库，前端 `slice(0,4)` 取到 `"202` 显示在年份 tab 上。**修法双保险**：① `exif_reader::normalize_datetime` 严格校验 EXIF 定长形 `YYYY:MM:DD HH:MM:SS`（逐字符数字校验 + 定长 19，拒带引号/残缺/带时区），非法返回 `None` 走 `now_iso()` 兜底；② 前端 `years` computed 只收前 4 位为纯数字的年份。历史脏行已用临时脚本清掉并按 scanner 语义（EXIF 命中→ISO，否则→UTC now）回填，脏值归 0。
+- **实机验证前必须重新 `cargo build`**：`cargo test` 只编译 test profile，`target/debug/lumina.exe` 是旧的；实机看效果前先 `npm run tauri build` 出 release exe 并 `taskkill lumina.exe` 释放文件锁（否则报 "failed to remove file / 拒绝访问"）。
+- **release exe 双击报「localhost 拒绝连接」= 没嵌前端**：`cargo build`（无论 debug/release）在 `tauri.conf.json` 同时有 `devUrl` 与 `frontendDist` 时**优先连 `devUrl`（localhost:5173）**；只有 `npm run tauri build`（内部临时把 devUrl 置空再编译）才强制嵌入 `frontendDist`。要双击即跑的 exe 必须走 `npm run tauri build` → `src-tauri/target/release/lumina.exe`。
