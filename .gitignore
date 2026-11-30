@@ -22,7 +22,11 @@ dist/
 data/index/
 data/thumbs/
 data/models/
+# 语义检索模型与运行时（均可从 scripts/download-models.sh 重建，不提交）
+models/
 *.onnx
+*.dll
+onnxruntime*.dll
 
 # ========== 本机配置 ==========
 .env

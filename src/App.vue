@@ -21,6 +21,18 @@ interface Root {
 }
 interface Exclude { id: string; path: string; }
 interface Stats { photos: number; files: number; thumbnails: number; roots: number; }
+interface SearchHit { photoId: string; score: number; }
+interface ModelStatus {
+  version: string;
+  visionReady: boolean;
+  textReady: boolean;
+  vocabReady: boolean;
+  dllReady: boolean;
+  ready: boolean;
+  loaded: boolean;
+  error: string | null;
+  message: string;
+}
 
 const photos = ref<Photo[]>([]);
 const roots = ref<Root[]>([]);
@@ -33,6 +45,14 @@ const thumbUrls = ref<Record<string, string>>({});
 const activeYear = ref<string>("全部");
 const expandedExcludes = ref(false);
 
+// 语义搜索状态
+const searchQuery = ref("");
+const searchHits = ref<SearchHit[] | null>(null); // null = 未搜索，显示普通浏览
+const searching = ref(false);
+const modelStatus = ref<ModelStatus | null>(null);
+const embedding = ref(false);
+const embedProgress = ref({ processed: 0, failed: 0, current: 0, total: 0 });
+
 // 按年份分组，作为年份尺导航
 const years = computed(() => {
   const set = new Set<string>();
@@ -43,6 +63,11 @@ const years = computed(() => {
 });
 
 const visiblePhotos = computed(() => {
+  // 搜索模式：按相似度顺序展示命中的照片
+  if (searchHits.value !== null) {
+    const byId = new Map(photos.value.map((p) => [p.id, p]));
+    return searchHits.value.map((h) => byId.get(h.photoId)).filter((p): p is Photo => !!p);
+  }
   if (activeYear.value === "全部") return photos.value;
   return photos.value.filter((p) => p.takenAt.startsWith(activeYear.value));
 });
@@ -64,6 +89,77 @@ async function refresh() {
   } catch (e) {
     message.value = `加载失败: ${e}`;
   }
+}
+
+// 加载模型就绪状态
+async function refreshModelStatus() {
+  try {
+    modelStatus.value = await invoke<ModelStatus>("model_status");
+  } catch {
+    modelStatus.value = null;
+  }
+}
+
+// 加载 CLIP 模型（含 SHA256 校验），首次使用触发
+async function loadModel() {
+  message.value = "正在加载 CN-CLIP 模型（首次约需数秒）...";
+  try {
+    const r = await invoke<{ loaded: boolean; cached?: boolean; ms?: number }>("load_model");
+    message.value = `模型已加载${r.cached ? "（缓存）" : ""}，耗时 ${r.ms}ms`;
+    await refreshModelStatus();
+  } catch (e) {
+    message.value = `模型加载失败: ${e}`;
+  }
+}
+
+// 对已扫描照片批量向量化
+async function embedAll() {
+  if (!modelStatus.value?.loaded) {
+    message.value = "请先加载模型";
+    return;
+  }
+  embedding.value = true;
+  message.value = "正在生成向量...";
+  try {
+    const r = await invoke<{ processed: number; failed: number; total: number; vectorized: number }>("embed_photos", {});
+    message.value = `向量化完成：本次处理 ${r.processed} 张，失败 ${r.failed} 张，累计 ${r.vectorized} 张`;
+  } catch (e) {
+    message.value = `向量化失败: ${e}`;
+  } finally {
+    embedding.value = false;
+  }
+}
+
+// 自然语言搜图
+async function doSearch() {
+  const q = searchQuery.value.trim();
+  if (!q) {
+    searchHits.value = null;
+    return;
+  }
+  searching.value = true;
+  message.value = `搜索「${q}」...`;
+  try {
+    const hits = await invoke<SearchHit[]>("search_text", { query: q, topK: 40 });
+    searchHits.value = hits;
+    message.value = hits.length ? `找到 ${hits.length} 张相关照片` : "没有匹配的照片";
+    // 加载命中结果的缩略图
+    for (const h of hits.slice(0, 60)) {
+      if (thumbUrls.value[h.photoId]) continue;
+      try {
+        thumbUrls.value[h.photoId] = await invoke<string>("read_thumbnail", { photoId: h.photoId });
+      } catch { /* 缩略图缺失 */ }
+    }
+  } catch (e) {
+    message.value = `搜索失败: ${e}`;
+  } finally {
+    searching.value = false;
+  }
+}
+
+function clearSearch() {
+  searchQuery.value = "";
+  searchHits.value = null;
 }
 
 // 点击添加 → 弹出系统原生目录选择框（Windows Search 风格）
@@ -162,6 +258,7 @@ onMounted(async () => {
     progress.value = { ...progress.value, ...event.payload };
   });
   await refresh();
+  await refreshModelStatus();
   if (roots.value.length === 0) {
     message.value = "点「添加目录」选择本地照片文件夹，然后扫描。Lumina 只读原图，不会移动或修改。";
   }
@@ -231,6 +328,41 @@ onMounted(async () => {
     </aside>
 
     <main class="main">
+      <!-- 语义搜索区 -->
+      <section class="search-bar">
+        <div class="search-input-wrap">
+          <span class="search-icon">⌕</span>
+          <input
+            v-model="searchQuery"
+            class="search-input"
+            type="text"
+            placeholder="用中文描述照片，如「海边日落」「穿红裙子的女孩」…"
+            @keyup.enter="doSearch"
+          />
+          <button v-if="searchQuery" class="search-clear" @click="clearSearch" title="清除搜索">✕</button>
+        </div>
+        <button class="search-btn" :disabled="searching" @click="doSearch">{{ searching ? "搜索中…" : "搜图" }}</button>
+        <div class="model-actions">
+          <button
+            v-if="!modelStatus?.loaded"
+            class="model-btn"
+            :disabled="!modelStatus?.ready"
+            @click="loadModel"
+            :title="modelStatus?.message || '模型未就绪'"
+          >加载模型</button>
+          <button
+            v-else
+            class="model-btn"
+            :disabled="embedding"
+            @click="embedAll"
+          >{{ embedding ? "向量化中…" : "生成索引" }}</button>
+          <span v-if="modelStatus" class="model-dot" :class="modelStatus.loaded ? 'ok' : 'off'" :title="modelStatus.message"></span>
+        </div>
+      </section>
+      <div v-if="modelStatus && !modelStatus.ready && !modelStatus.error" class="model-hint">
+        ⓘ {{ modelStatus.message }} —— 模型文件为可选下载资源，放入 models/cn-clip-b16 后即可启用语义搜图。
+      </div>
+
       <header class="topbar">
         <div class="year-rail">
           <button v-for="y in years" :key="y" :class="['year-btn', { active: activeYear === y }]" @click="activeYear = y">{{ y }}</button>
@@ -243,8 +375,8 @@ onMounted(async () => {
 
       <div v-if="visiblePhotos.length === 0" class="empty-state">
         <div class="empty-icon">▦</div>
-        <p>还没有照片</p>
-        <span>添加目录并扫描后，照片会显示在这里</span>
+        <p>{{ searchHits !== null ? "没有匹配的照片" : "还没有照片" }}</p>
+        <span>{{ searchHits !== null ? "换个描述试试，或先点「生成索引」向量化照片" : "添加目录并扫描后，照片会显示在这里" }}</span>
       </div>
 
       <div v-else class="grid">
@@ -396,4 +528,42 @@ body { margin: 0; }
   font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .card-date { font-size: 11px; color: #aab0bd; }
+
+/* 语义搜索区 */
+.search-bar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 14px 24px 10px; border-bottom: 1px solid #e8eaef;
+}
+.search-input-wrap {
+  flex: 1; display: flex; align-items: center; gap: 8px;
+  background: #fff; border: 1px solid #d8dce5; border-radius: 20px;
+  padding: 7px 14px; transition: border-color 0.15s;
+}
+.search-input-wrap:focus-within { border-color: #4b7bec; }
+.search-icon { font-size: 18px; color: #8a93a5; line-height: 1; }
+.search-input {
+  flex: 1; border: none; outline: none; font-size: 13px;
+  color: #1f2430; background: transparent;
+}
+.search-input::placeholder { color: #aab0bd; }
+.search-clear {
+  border: none; background: transparent; color: #8a93a5;
+  cursor: pointer; font-size: 13px; padding: 2px 4px;
+}
+.search-btn, .model-btn {
+  border: none; border-radius: 18px; padding: 8px 18px;
+  font-size: 13px; cursor: pointer; white-space: nowrap;
+  transition: opacity 0.15s;
+}
+.search-btn { background: #4b7bec; color: #fff; }
+.model-btn { background: #eef1f7; color: #4b5568; border: 1px solid #d8dce5; }
+.search-btn:disabled, .model-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.model-actions { display: flex; align-items: center; gap: 8px; }
+.model-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.model-dot.ok { background: #2ecc71; }
+.model-dot.off { background: #c8ccd5; }
+.model-hint {
+  padding: 8px 24px; font-size: 12px; color: #8a6d1f;
+  background: #fdf6e3; border-bottom: 1px solid #f0e6c8;
+}
 </style>

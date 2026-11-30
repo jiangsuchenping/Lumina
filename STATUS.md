@@ -4,7 +4,7 @@
 > 每次完成一个阶段或做出重要决策，必须更新本文件。权威进度以本文件为准，不靠聊天记录。
 > **注意**：`CLAUDE.md` 通过 `@AGENTS.md` 导入，内容在会话启动时加载一次。会话中途若本文件被更新，需重开会话才能拿到最新进度。
 
-**最后更新**：2026-11-30 12:28
+**最后更新**：2026-11-30 12:58
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## 一句话现状
 
-**阶段 0（数据模型）和阶段 1（扫描与浏览）已完成并实测通过，产品核心链路可跑：添加目录 → 扫描 → 缩略图网格浏览。下一步是阶段 2：CN-CLIP 语义检索。**
+**阶段 0~2 已完成并实测通过。产品核心链路：添加目录 → 扫描 → 缩略图网格浏览 → 中文自然语言搜图。阶段 2 用真实 CN-CLIP ONNX 模型端到端验证通过（"红色"查询命中红图 Top-1）。下一步是阶段 3：OCR 检索。**
 
 ## 已完成（✅）
 
@@ -61,8 +61,8 @@
 |------|------|---------|
 | **0. 数据模型** | 迁移脚本 + 单测 + Rust 工程骨架 + 跨平台同步 + 自检 | ✅ 完成（commit 5dfa165，已推送） |
 | **1. 扫描与浏览** | 目录扫描 + EXIF + 缩略图 + 网格/年份尺 | ✅ 完成（9 单测 + 前端构建通过；缩略图用纯 Rust image crate，trait 预留 libvips） |
-| **2. 语义检索** | CN-CLIP ONNX + USearch + 搜索 UI | ⬜ **下一步就做这个** |
-| 3. OCR 检索 | RapidOCR + FTS5 + 高亮 | ⬜ 未开始 |
+| **2. 语义检索** | CN-CLIP ONNX + USearch + 搜索 UI | ✅ 完成（真实模型 E2E：中文"红/蓝"查询 Top-1 命中；25 单测 + 2 E2E 通过） |
+| **3. OCR 检索** | RapidOCR + FTS5 + 高亮 | ⬜ **下一步就做这个** |
 | 4. 人脸聚类 | FIQA + 增量 DBSCAN + 人工修正 | ⬜ 未开始 |
 | 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | ⬜ 未开始 |
 | 6. 去重与归档 | 感知哈希 + 规则归档 + 二次确认 + 撤销 | ⬜ 未开始 |
@@ -89,17 +89,16 @@
 5. 确认当前阶段，**只推进当前阶段**，不要跳阶段。
 6. 做完按上面的「状态更新协议」更新本文件。
 
-## 阶段 2 的具体起点（给下一个接手的同事）
+## 阶段 3 的具体起点（给下一个接手的同事）
 
-- **输入**：方案文档第 10 章阶段 2 + 第 4 章借鉴清单 + ADR-002。
+- **输入**：方案文档第 10 章阶段 3 + 第 4 章借鉴清单。
 - **要做**：
-  1. 下载 CN-CLIP ViT-B/16 ONNX（视觉 330MB + 文本 391MB，opset 18），加载前校验 SHA256（红线）。
-  2. 接入 `ort` crate（ONNX Runtime，MIT）进程内推理，默认 CPU；建 `model_registry` 记录版本。
-  3. `VectorStore` trait 落地：小库暴力扫描对照 + USearch（Apache-2.0）主实现。
-  4. 扫描流程里追加向量化任务，写入 `embeddings` 表（带 model_version）。
-  5. Tauri 命令 `search_text(query)` + 前端搜索框，Top-K 结果回填网格。
-- **验收**：中文自然语言搜图 Top-10 命中率可用；端到端 P95 ≤ 1.5s（10 万张基线）；`cargo test` / `npm run build` / `doctor.sh` 全过。
-- **约束**：先分析后编码；改动最小化；交付必实测；新增依赖先走 `.ai/prompts/02-引入依赖核查.md`；CN-CLIP 用现成 ONNX 不自行导出；模型加载前 SHA256 校验；默认纯 CPU。
+  1. 引入 RapidOCR（Apache-2.0，代码+模型），ONNX 推理复用阶段 2 的 ort 运行时。
+  2. OCR 结果写入 `ocr_docs` 表 + `ocr_fts`（FTS5 外部内容表，已建好），engine_version 标记版本。
+  3. Tauri 命令 `ocr_photos` + `search_text_in_image`，前端展示高亮命中。
+  4. 注意：RapidOCR 的字典/字体资源不在 Apache-2.0 覆盖范围，需单独核对（见 `.ai/prompts/02`）。
+- **验收**：中文截图文字可搜；FTS5 命中率高亮正确；`cargo test` / `npm run build` / `doctor.sh` 全过。
+- **约束**：先分析后编码；改动最小化；交付必实测；新增依赖先走 `.ai/prompts/02-引入依赖核查.md`；默认纯 CPU。
 
 ## 已知坑（避免重复踩）
 
@@ -115,3 +114,8 @@
 - **缩略图自索引**：扫描根目录下若有缩略图目录，生成中的缩略图会被再次索引。`scan_root_with_excludes` 已把 `thumb_dir` 完整路径注入临时排除列表（不能只按目录名 `lumina-thumbs` 匹配）。
 - **实机验证必须重新 build**：`cargo test` 只编译 test profile，不会更新 `target/debug/lumina.exe`。验证 GUI 前必须先 `cargo build`，否则跑的是旧二进制（曾因此误判迁移未生效）。
 - **Tauri dialog**：目录选择走前端 `open({ directory: true })` + `dialog:allow-open` 权限，不要在 Rust 命令里用 blocking dialog（主线程陷阱）。
+- **CN-CLIP tokenizer 三件套缺一不可**：从 vocab.txt 手工构建必须同时配 `BertNormalizer`（中文按字切分）+ `BertPreTokenizer`（按空白/中文分词）+ `BertProcessing`（加 [CLS]/[SEP]）。（用 WordPiece::from_file）。缺 PreTokenizer 时整串变 [UNK]，中文检索完全失效——曾因此 E2E 失败，靠诊断输出 unk 数定位。attention_mask 也必须取 tokenizer 返回值，不能用全 1。
+- **ort 依赖坑**：ort 1.x 全被 yanked，只能用 2.0.0-rc.15（MSRV 1.92）。默认 `download-binaries` 从 GitHub 下载，本环境不可达 → 用 `load-dynamic` feature + `ort::init_from(dll)` 运行时加载。需显式开 `api-19` feature（对应 ORT 1.19 DLL）+ `ndarray` feature。
+- **onnxruntime.dll 来源**：PyPI onnxruntime 1.19.0 wheel（11MB，清华镜像）里有独立 `onnxruntime.dll`（1.16 的没有，只有 pyd）。提取后 SHA256=`7b3e0eaf...`。`scripts/download-models.sh` 一键重建全部模型+DLL，含哈希校验。
+- **模型文件不提交**：`models/` 已 gitignore（755MB 衍生品）。新同事 clone 后跑 `bash scripts/download-models.sh` 再启用语义搜图。
+- **E2E 实测开关**：`tests/clip_e2e.rs` 默认跳过；设 `LUMINA_E2E=1` + `LUMINA_MODELS_DIR` 才跑真实模型推理。这是语义检索验收的唯一可信证据。

@@ -1,12 +1,15 @@
 //! Lumina 应用入口：注册 Tauri 命令与共享状态。
 //! 默认不联网、不移动原图；索引库在 app_data_dir，纯衍生可重建。
 
+pub mod clip;
 pub mod commands;
 pub mod db;
 pub mod exif_reader;
 pub mod hash;
+pub mod model_registry;
 pub mod scanner;
 pub mod thumbnail;
+pub mod vector_store;
 
 use tauri::Manager;
 
@@ -33,6 +36,10 @@ pub fn run() {
             commands::list_excludes,
             commands::remove_scan_exclude,
             commands::read_thumbnail,
+            commands::model_status,
+            commands::load_model,
+            commands::embed_photos,
+            commands::search_text,
         ])
         .run(tauri::generate_context!())
         .expect("Lumina 启动失败");

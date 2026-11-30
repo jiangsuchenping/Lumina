@@ -40,3 +40,19 @@ thiserror = "2"
 ulid = "1"
 # 缩略图以 data URL 传给前端
 base64 = "0.22"
+
+# ===== 阶段 2：语义检索（全部宽松许可证，见 THIRD_PARTY_NOTICES.md）=====
+# ONNX Runtime 绑定：MIT/Apache-2.0
+# 注意：ort 1.x 全部被 yanked，只能用 2.0.0-rc.15（MSRV 1.92，本机 1.95 满足）。
+# load-dynamic 而非默认 download-binaries：构建期不下载 GitHub 二进制，
+# 运行时由应用指定 onnxruntime.dll 路径（规避国内 GitHub 不可达）。
+# api-19 对应 ORT 1.19 DLL（onnxruntime.dll 从 1.19.0 wheel 提取）；
+# ndarray 让 TensorRef::from_array_view 接受 &Array；half 支持 FP16。
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "half", "ndarray", "api-19"] }
+# ndarray 与 ort 2.0 内部对齐（0.17）
+ndarray = "0.17"
+# 向量检索 HNSW + i8 量化：Apache-2.0（依赖 cxx，需 MSVC C++ 编译器）
+usearch = "2.26"
+# BERT tokenizer（读 vocab.txt 手工构建 WordPiece）：Apache-2.0
+# 只启用 fancy-regex（纯 Rust），避开 onig/esaxx 的 C++ 编译依赖
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
