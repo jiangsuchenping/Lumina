@@ -1,7 +1,32 @@
+//! Lumina 应用入口：注册 Tauri 命令与共享状态。
+//! 默认不联网、不移动原图；索引库在 app_data_dir，纯衍生可重建。
+
+pub mod commands;
+pub mod db;
+pub mod exif_reader;
+pub mod hash;
+pub mod scanner;
+pub mod thumbnail;
+
+use tauri::Manager;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![])
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().expect("无法定位应用数据目录");
+            let state = commands::init_state(data_dir)?;
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::add_scan_root,
+            commands::scan_directory,
+            commands::list_photos,
+            commands::get_stats,
+            commands::list_roots,
+            commands::read_thumbnail,
+        ])
         .run(tauri::generate_context!())
         .expect("Lumina 启动失败");
 }
@@ -9,8 +34,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn app_entry_compiles() {
-        // 阶段 0 冒烟测试：确认 lib.rs 可编译
+    fn modules_compile() {
+        // 冒烟：确认所有阶段 1 模块可编译链接
         assert_eq!(2 + 2, 4);
     }
 }
