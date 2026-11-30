@@ -27,6 +27,42 @@ pub const TEXT_SIZE: u64 = 409_585_120;
 pub const VOCAB_SHA256: &str = "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c";
 pub const VOCAB_SIZE: u64 = 109_540;
 
+// ===== 阶段 3：OCR（PP-OCRv5 mobile）=====
+
+/// OCR 引擎版本标识（写入 ocr_docs.engine_version）。
+/// 换模型/换字典时此值变更，旧记录需重跑 OCR。
+pub const OCR_ENGINE_VERSION: &str = "ppocrv5-mobile-onnx-v1";
+
+/// OCR 模型来源仓库（ModelScope: RapidAI/RapidOCR v3.9.0）。
+pub const OCR_MODEL_REPO: &str = "RapidAI/RapidOCR@modelscope:v3.9.0/onnx/PP-OCRv5";
+
+/// 文本检测模型（DBNet）：4,819,576 字节。
+pub const OCR_DET_SHA256: &str =
+    "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae";
+pub const OCR_DET_SIZE: u64 = 4_819_576;
+
+/// 文本识别模型（CRNN/SVTR）：16,631,306 字节。
+pub const OCR_REC_SHA256: &str =
+    "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5";
+pub const OCR_REC_SIZE: u64 = 16_631_306;
+
+/// OCR 字典（PP-OCRv5，18383 个字符）：74,012 字节。
+pub const OCR_DICT_SHA256: &str =
+    "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b";
+pub const OCR_DICT_SIZE: u64 = 74_012;
+
+/// onnxruntime.dll（1.24.4 CPU 版，Microsoft 官方 wheel 提取）：16,119,840 字节。
+/// 版本要求：rapidocr-core 锁定 ort 2.0.0-rc.15 + api-24，运行时须支持 ORT API v24，
+/// 因此 1.19.0 不满足，必须用 1.24.x。
+pub const ORT_DLL_SHA256: &str =
+    "ef720fc44a4ea48626bfe1ebd29642de20222d7f104a509ea305d9f3cb3b7850";
+pub const ORT_DLL_SIZE: u64 = 16_119_840;
+
+/// onnxruntime_providers_shared.dll（1.24.4）：22,040 字节。
+pub const ORT_PROVIDERS_SHA256: &str =
+    "f123ce89224771bfeaf60a21cec31672985b731c312541da82bafaf38933f02c";
+pub const ORT_PROVIDERS_SIZE: u64 = 22_040;
+
 ///  Expected file metadata for verification.
 #[derive(Debug, Clone)]
 pub struct ExpectedFile {
@@ -43,13 +79,60 @@ pub fn text_expected() -> ExpectedFile {
     ExpectedFile { name: "cn_clip_text.onnx", sha256: TEXT_SHA256, size: TEXT_SIZE }
 }
 
+/// OCR 文本检测模型（DBNet）。
+pub fn ocr_det_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "ch_PP-OCRv5_det_mobile.onnx",
+        sha256: OCR_DET_SHA256,
+        size: OCR_DET_SIZE,
+    }
+}
+
+/// OCR 文本识别模型（CRNN/SVTR）。
+pub fn ocr_rec_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "ch_PP-OCRv5_rec_mobile.onnx",
+        sha256: OCR_REC_SHA256,
+        size: OCR_REC_SIZE,
+    }
+}
+
+/// OCR 字典（PP-OCRv5）。
+pub fn ocr_dict_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "ppocrv5_dict.txt",
+        sha256: OCR_DICT_SHA256,
+        size: OCR_DICT_SIZE,
+    }
+}
+
+/// onnxruntime.dll（1.24.4 CPU）。rapidocr-core 要求 ORT API v24。
+pub fn ort_dll_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "onnxruntime.dll",
+        sha256: ORT_DLL_SHA256,
+        size: ORT_DLL_SIZE,
+    }
+}
+
+/// onnxruntime_providers_shared.dll（1.24.4）。
+pub fn ort_providers_expected() -> ExpectedFile {
+    ExpectedFile {
+        name: "onnxruntime_providers_shared.dll",
+        sha256: ORT_PROVIDERS_SHA256,
+        size: ORT_PROVIDERS_SIZE,
+    }
+}
+
 /// 计算文件 SHA256（流式，避免整文件入内存）。
 pub fn file_sha256(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)
         .map_err(|e| format!("无法打开 {} 进行校验: {}", path.display(), e))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 1024 * 1024];
+    // 缓冲区必须放堆上：1MB 的栈数组在 debug 构建下会撑爆线程栈
+    // （Windows 默认栈 1MB，实测触发 STATUS_STACK_OVERFLOW）。
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf).map_err(|e| format!("读取失败: {}", e))?;
         if n == 0 {
@@ -110,14 +193,55 @@ pub fn models_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("models").join("cn-clip-b16")
 }
 
+/// 定位 OCR 模型目录：优先 LUMINA_OCR_MODELS_DIR，否则用 data_dir/models/ppocr-v5。
+/// 与 CLIP 模型目录分开，便于独立下载与版本管理。
+pub fn ocr_models_dir(data_dir: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("LUMINA_OCR_MODELS_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    data_dir.join("models").join("ppocr-v5")
+}
+
 /// 定位 onnxruntime.dll：优先显式环境变量，其次模型目录下的 onnxruntime.dll。
+///
+/// 注意：进程内 ort 的动态库加载是全局单例（ort::load_dynamic::G_ORT_LIB），
+/// 因此 CLIP 与 OCR 必须共用**同一份** DLL，版本也必须一致
+/// （rapidocr-core 要求 ORT API v24 → onnxruntime 1.24.x）。
 pub fn onnxruntime_dll(data_dir: &Path) -> PathBuf {
     if let Ok(p) = std::env::var("LUMINA_ORT_DLL") {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
     }
+    // 优先用 OCR 目录下的（1.24.x），回退到 CLIP 目录。
+    let ocr = ocr_models_dir(data_dir).join("onnxruntime.dll");
+    if ocr.is_file() {
+        return ocr;
+    }
     models_dir(data_dir).join("onnxruntime.dll")
+}
+
+/// 构建应用级共享的 ort Environment（纯 CPU）。
+///
+/// 进程内 ort 的动态库加载是全局单例（`ort::load_dynamic::G_ORT_LIB`），
+/// 因此 CLIP 与 OCR 必须共用同一个 Environment，否则会加载两份 DLL。
+/// 本函数做幂等初始化：DLL 缺失时给出明确错误。
+pub fn build_ort_environment(data_dir: &Path) -> Result<ort::environment::Environment, String> {
+    let dll = onnxruntime_dll(data_dir);
+    if !dll.is_file() {
+        return Err(format!(
+            "ONNX Runtime 动态库缺失: {}（onnxruntime 1.24.4 CPU 版，请运行 scripts/download-models.sh）",
+            dll.display()
+        ));
+    }
+    // 纯 CPU：显式空 EP 列表，不启用任何加速后端。
+    ort::init_from(&dll)
+        .map_err(|e| format!("加载 onnxruntime.dll 失败: {}", e))?
+        .with_execution_providers([])
+        .build()
+        .map_err(|e| format!("创建 ONNX 环境失败: {}", e))
 }
 
 /// 汇总模型状态（不校验哈希，只查文件存在，用于快速显示；真正加载前再做完整校验）。

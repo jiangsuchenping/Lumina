@@ -46,9 +46,11 @@ base64 = "0.22"
 # 注意：ort 1.x 全部被 yanked，只能用 2.0.0-rc.15（MSRV 1.92，本机 1.95 满足）。
 # load-dynamic 而非默认 download-binaries：构建期不下载 GitHub 二进制，
 # 运行时由应用指定 onnxruntime.dll 路径（规避国内 GitHub 不可达）。
-# api-19 对应 ORT 1.19 DLL（onnxruntime.dll 从 1.19.0 wheel 提取）；
+# api-24：rapidocr-core（阶段 3）锁定 ort 的 api-24 特性，ort-sys 的 api-XX 是
+# 累加式（api-24 蕴含 api-23…api-17），最终请求 ORT API v24，
+# 故运行时 DLL 必须是 onnxruntime 1.24.x（1.19.0 不满足）。
 # ndarray 让 TensorRef::from_array_view 接受 &Array；half 支持 FP16。
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "half", "ndarray", "api-19"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "half", "ndarray", "api-24"] }
 # ndarray 与 ort 2.0 内部对齐（0.17）
 ndarray = "0.17"
 # 向量检索 HNSW + i8 量化：Apache-2.0（依赖 cxx，需 MSVC C++ 编译器）
@@ -56,3 +58,13 @@ usearch = "2.26"
 # BERT tokenizer（读 vocab.txt 手工构建 WordPiece）：Apache-2.0
 # 只启用 fancy-regex（纯 Rust），避开 onig/esaxx 的 C++ 编译依赖
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+
+# ===== 阶段 3：OCR 检索（PP-OCRv5 mobile，全部宽松许可证）=====
+# rapidocr-core：Apache-2.0，Rust 版 RapidOCR 流水线（det -> rec）。
+# 选它而非 paddle-ocr-rs 的原因：它把 ort 精确锁定在 `=2.0.0-rc.15`，
+# 与本项目阶段 2 的 ort 依赖**同一版本**，不会产生双版本共存；
+# paddle-ocr-rs 要求 ndarray ^0.16，与本项目的 0.17 类型不兼容。
+# default-features = false：关闭 model-download（模型由本项目的
+# scripts/download-models.sh 统一下载并做 SHA256 校验）与 download-binaries
+# （构建期不联网），改用 load-dynamic 复用应用已加载的 onnxruntime.dll。
+rapidocr-core = { version = "0.3.1", default-features = false, features = ["load-dynamic"] }

@@ -7,6 +7,8 @@ pub mod db;
 pub mod exif_reader;
 pub mod hash;
 pub mod model_registry;
+pub mod ocr;
+pub mod ocr_store;
 pub mod scanner;
 pub mod thumbnail;
 pub mod vector_store;
@@ -40,6 +42,10 @@ pub fn run() {
             commands::load_model,
             commands::embed_photos,
             commands::search_text,
+            commands::ocr_status,
+            commands::load_ocr_model,
+            commands::ocr_photos,
+            commands::search_text_in_image,
         ])
         .run(tauri::generate_context!())
         .expect("Lumina 启动失败");

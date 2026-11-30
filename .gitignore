@@ -27,6 +27,8 @@ models/
 *.onnx
 *.dll
 onnxruntime*.dll
+# 临时工作目录（调研下载、诊断产物）
+.work/
 
 # ========== 本机配置 ==========
 .env

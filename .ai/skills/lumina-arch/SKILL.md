@@ -68,7 +68,15 @@ V2 可选：导出加密索引包（含向量、人脸簇、标签）在另一�
 
 ### ADR-007 OCR 引擎
 主力 **RapidOCR + PP-OCRv5 mobile**（代码与模型权重 Apache-2.0，约 20MB，CPU 可跑）。
-注意：字典 `dict_url` 与字体资源不在 Apache 覆盖范围内，使用前单独核对。
+
+**阶段 3 落地结论（2026-11-30 实测）**：
+- Rust 侧用 `rapidocr-core` 0.3.1（Apache-2.0），它把 `ort` 精确锁定 `=2.0.0-rc.15`，与本项目阶段 2 的 ort 依赖同版本，零冲突。**不要用 `paddle-ocr-rs`**：它要求 `ndarray ^0.16`，与本项目 0.17 类型不兼容。
+- `rapidocr-core` 强制 `ort` 的 `api-24` 特性 → onnxruntime DLL **必须 ≥ 1.24.x**（1.19.0 只支持 API v19）。
+- ort 动态库加载是**进程级全局单例**，CLIP 与 OCR 必须共用同一个 `Environment`。
+- 字典 `ppocrv5_dict.txt` 已核对：源自 PaddleOCR 官方 `ppocr_keys_v1.txt`，随 PaddleOCR 以 Apache-2.0 发布，**在 Apache-2.0 覆盖范围内**。不使用任何字体文件。
+- **中文全文检索不能直接用 FTS5 `unicode61`**：它把连续中文当一个整词，子串查询全部失效。定稿方案为**自建 bigram 索引**（见 `src-tauri/src/ocr_store.rs`）。
+- 方向分类（cls）MVP 默认关闭（照片文字多为正向，省一次推理）。
+
 安全要求：模型文件加载前校验 SHA256，防止本地文件被替换。
 表格/版面分析（PP-StructureV3）作为远期可选。
 
@@ -145,6 +153,14 @@ JPEG 快路径用 libjpeg-turbo；RAW 用 LibRaw；HEIC 用 libheif；视频用 
 | 增量单图索引 | ≤ 3 s | 2000×1500 JPEG |
 | 缩略图浏览 | ≥ 30 fps | 10 万张网格视图 |
 | 峰值 RSS | ≤ 1.5 GB | 10 万张索引完成（i8 量化） |
+
+## 6.1 工程铁律（踩过坑，务必遵守）
+
+1. **大缓冲区一律放堆上**。`[0u8; 1024*1024]` 这类栈数组在 Windows 上会触发 `STATUS_STACK_OVERFLOW`（默认线程栈 1MB，debug 构建更早爆）。用 `vec![]`。
+2. **进程内只能有一个 ort Environment**。`EnvironmentBuilder::build()` 会拒绝第二个。所有模型共享同一个 env 与同一份 `onnxruntime.dll`。
+3. **模型 DLL 版本必须满足 `ort` 的 api 特性**。`ort-sys` 的 api-XX 是累加式的（api-24 蕴含 api-17…api-23），最终请求 ORT API v24 → 运行时必须 ≥ 1.24.x。
+4. **SQLite FTS5 外部内容表要手工维护索引**，且中文检索必须自建 bigram 索引（`unicode61` 对中文无效）。
+5. **模型哈希要做双来源交叉验证**：下载脚本的 SHA256 应与上游 crate/仓库内置常量逐字节一致。
 
 ## 7. 高风险项速查
 

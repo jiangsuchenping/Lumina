@@ -31,7 +31,9 @@ fn e2e_clip_image_text_semantic_search() {
     }
 
     let dir = data_dir();
-    let mut model = ClipModel::load(&dir).expect("加载模型失败（哈希/运行时）");
+    // 复用应用级共享的 ort 环境（与 OCR 共用同一份 onnxruntime.dll）
+    let env = model_registry::build_ort_environment(&dir).expect("构建 ONNX 环境失败");
+    let mut model = ClipModel::load(&dir, &env).expect("加载模型失败（哈希/运行时）");
 
     // 造测试图：红、蓝、绿纯色（image crate 编码为 PNG）
     let tmp = std::env::temp_dir().join(format!("lumina-e2e-{}", ulid::Ulid::new()));

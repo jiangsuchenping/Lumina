@@ -19,7 +19,6 @@ use tokenizers::pre_tokenizers::bert::BertPreTokenizer;
 use tokenizers::processors::bert::BertProcessing;
 use tokenizers::tokenizer::{PaddingParams, PaddingStrategy, TruncationParams, TruncationStrategy};
 use tokenizers::Tokenizer;
-
 /// CLIP 图像归一化的均值/标准差（OpenAI CLIP 标准值）。
 const CLIP_MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
 const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
@@ -38,12 +37,14 @@ pub struct ClipModel {
 
 impl ClipModel {
     /// 加载并校验模型。任一文件哈希不符即返回错误（红线）。
-    pub fn load(data_dir: &Path) -> Result<Self, String> {
+    ///
+    /// `env` 是应用级共享的 ort Environment —— 与 OCR 共用同一份 onnxruntime.dll，
+    /// 避免进程内加载两版 DLL（ort 的动态库加载是全局单例）。
+    pub fn load(data_dir: &Path, env: &ort::environment::Environment) -> Result<Self, String> {
         let dir = model_registry::models_dir(data_dir);
         let vision_path = dir.join("cn_clip_vision.onnx");
         let text_path = dir.join("cn_clip_text.onnx");
         let vocab_path = dir.join("vocab.txt");
-        let dll_path = model_registry::onnxruntime_dll(data_dir);
 
         // —— 红线：加载前校验所有文件的 SHA256 ——
         model_registry::verify_file(&vision_path, &model_registry::vision_expected())?;
@@ -54,25 +55,12 @@ impl ClipModel {
             size: model_registry::VOCAB_SIZE,
         };
         model_registry::verify_file(&vocab_path, &vocab_expected)?;
-        if !dll_path.is_file() {
-            return Err(format!(
-                "ONNX Runtime 动态库缺失: {}（onnxruntime 1.16.0 CPU 版）",
-                dll_path.display()
-            ));
-        }
 
-        // 初始化 ort 环境（全局只加载一次动态库；重复调用返回已有环境）。
-        let env = ort::init_from(&dll_path)
-            .map_err(|e| format!("加载 onnxruntime.dll 失败: {}", e))?
-            .with_execution_providers([]) // 纯 CPU：显式空 EP 列表
-            .build()
-            .map_err(|e| format!("创建 ONNX 环境失败: {}", e))?;
-
-        let vision = Session::builder(&env)
+        let vision = Session::builder(env)
             .map_err(|e| format!("创建视觉会话失败: {}", e))?
             .commit_from_file(&vision_path)
             .map_err(|e| format!("加载视觉模型失败: {}", e))?;
-        let text = Session::builder(&env)
+        let text = Session::builder(env)
             .map_err(|e| format!("创建文本会话失败: {}", e))?
             .commit_from_file(&text_path)
             .map_err(|e| format!("加载文本模型失败: {}", e))?;

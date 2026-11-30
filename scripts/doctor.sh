@@ -62,6 +62,26 @@ for cmd in cargo rustc node npm python; do
   command -v "$cmd" >/dev/null 2>&1 && ok "$cmd 已安装" || bad "$cmd 缺失"
 done
 
+head1 "7. 模型资源（可选，缺失不影响编译）"
+if [ -d models/cn-clip-b16 ]; then
+  ok "models/cn-clip-b16 存在"
+  [ -f models/cn-clip-b16/cn_clip_vision.onnx ] && ok "CN-CLIP 视觉模型" || bad "CN-CLIP 视觉模型缺失"
+  [ -f models/cn-clip-b16/cn_clip_text.onnx ] && ok "CN-CLIP 文本模型" || bad "CN-CLIP 文本模型缺失"
+  [ -f models/cn-clip-b16/vocab.txt ] && ok "vocab.txt" || bad "vocab.txt 缺失"
+else
+  bad "models/cn-clip-b16 缺失（运行 bash scripts/download-models.sh）"
+fi
+
+if [ -d models/ppocr-v5 ]; then
+  ok "models/ppocr-v5 存在"
+  [ -f models/ppocr-v5/ch_PP-OCRv5_det_mobile.onnx ] && ok "PP-OCRv5 检测模型" || bad "PP-OCRv5 检测模型缺失"
+  [ -f models/ppocr-v5/ch_PP-OCRv5_rec_mobile.onnx ] && ok "PP-OCRv5 识别模型" || bad "PP-OCRv5 识别模型缺失"
+  [ -f models/ppocr-v5/ppocrv5_dict.txt ] && ok "OCR 字典" || bad "OCR 字典缺失"
+  [ -f models/ppocr-v5/onnxruntime.dll ] && ok "onnxruntime.dll (1.24.x)" || bad "onnxruntime.dll 缺失"
+else
+  bad "models/ppocr-v5 缺失（运行 bash scripts/download-models.sh）"
+fi
+
 echo ""
 echo "==================================="
 echo "通过 $PASS 项，失败 $FAIL 项"

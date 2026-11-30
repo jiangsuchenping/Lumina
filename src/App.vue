@@ -33,6 +33,17 @@ interface ModelStatus {
   error: string | null;
   message: string;
 }
+interface OcrStatus {
+  version: string;
+  detReady: boolean;
+  recReady: boolean;
+  dictReady: boolean;
+  ready: boolean;
+  loaded: boolean;
+  error: string | null;
+  message: string;
+}
+interface TextHit { photoId: string; text: string; snippet: string; score: number; }
 
 const photos = ref<Photo[]>([]);
 const roots = ref<Root[]>([]);
@@ -45,6 +56,9 @@ const thumbUrls = ref<Record<string, string>>({});
 const activeYear = ref<string>("全部");
 const expandedExcludes = ref(false);
 
+// 搜索模式：semantic = 语义搜图（CN-CLIP），text = 图片内文字检索（OCR + FTS5）
+const searchMode = ref<"semantic" | "text">("semantic");
+
 // 语义搜索状态
 const searchQuery = ref("");
 const searchHits = ref<SearchHit[] | null>(null); // null = 未搜索，显示普通浏览
@@ -52,6 +66,12 @@ const searching = ref(false);
 const modelStatus = ref<ModelStatus | null>(null);
 const embedding = ref(false);
 const embedProgress = ref({ processed: 0, failed: 0, current: 0, total: 0 });
+
+// OCR 检索状态
+const textHits = ref<TextHit[] | null>(null);
+const ocrStatus = ref<OcrStatus | null>(null);
+const ocrRunning = ref(false);
+const ocrProgress = ref({ processed: 0, failed: 0, current: 0, total: 0 });
 
 // 按年份分组，作为年份尺导航
 const years = computed(() => {
@@ -67,6 +87,11 @@ const visiblePhotos = computed(() => {
   if (searchHits.value !== null) {
     const byId = new Map(photos.value.map((p) => [p.id, p]));
     return searchHits.value.map((h) => byId.get(h.photoId)).filter((p): p is Photo => !!p);
+  }
+  // 文字检索模式：按 FTS5 相关度展示命中的照片
+  if (textHits.value !== null) {
+    const byId = new Map(photos.value.map((p) => [p.id, p]));
+    return textHits.value.map((h) => byId.get(h.photoId)).filter((p): p is Photo => !!p);
   }
   if (activeYear.value === "全部") return photos.value;
   return photos.value.filter((p) => p.takenAt.startsWith(activeYear.value));
@@ -130,25 +155,29 @@ async function embedAll() {
   }
 }
 
-// 自然语言搜图
+// 自然语言搜图（CN-CLIP 语义）
 async function doSearch() {
   const q = searchQuery.value.trim();
   if (!q) {
-    searchHits.value = null;
+    clearSearch();
     return;
   }
   searching.value = true;
   message.value = `搜索「${q}」...`;
   try {
-    const hits = await invoke<SearchHit[]>("search_text", { query: q, topK: 40 });
-    searchHits.value = hits;
-    message.value = hits.length ? `找到 ${hits.length} 张相关照片` : "没有匹配的照片";
-    // 加载命中结果的缩略图
-    for (const h of hits.slice(0, 60)) {
-      if (thumbUrls.value[h.photoId]) continue;
-      try {
-        thumbUrls.value[h.photoId] = await invoke<string>("read_thumbnail", { photoId: h.photoId });
-      } catch { /* 缩略图缺失 */ }
+    if (searchMode.value === "text") {
+      // 图片内文字检索（OCR + FTS5 全文索引）
+      const hits = await invoke<TextHit[]>("search_text_in_image", { query: q, limit: 60 });
+      textHits.value = hits;
+      searchHits.value = null;
+      message.value = hits.length ? `找到 ${hits.length} 张含该文字的照片` : "没有找到包含该文字的照片";
+      await loadThumbs(hits.map((h) => h.photoId));
+    } else {
+      const hits = await invoke<SearchHit[]>("search_text", { query: q, topK: 40 });
+      searchHits.value = hits;
+      textHits.value = null;
+      message.value = hits.length ? `找到 ${hits.length} 张相关照片` : "没有匹配的照片";
+      await loadThumbs(hits.map((h) => h.photoId));
     }
   } catch (e) {
     message.value = `搜索失败: ${e}`;
@@ -157,9 +186,75 @@ async function doSearch() {
   }
 }
 
+// 批量加载缩略图（搜索命中项）
+async function loadThumbs(ids: string[]) {
+  for (const id of ids.slice(0, 60)) {
+    if (thumbUrls.value[id]) continue;
+    try {
+      thumbUrls.value[id] = await invoke<string>("read_thumbnail", { photoId: id });
+    } catch { /* 缩略图缺失 */ }
+  }
+}
+
+// 切换搜索模式时清空上一模式的命中，避免混显
+function switchMode(mode: "semantic" | "text") {
+  if (searchMode.value === mode) return;
+  searchMode.value = mode;
+  searchHits.value = null;
+  textHits.value = null;
+  message.value = "";
+}
+
+// 加载 OCR 模型状态
+async function refreshOcrStatus() {
+  try {
+    ocrStatus.value = await invoke<OcrStatus>("ocr_status");
+  } catch {
+    ocrStatus.value = null;
+  }
+}
+
+// 加载 OCR 模型（含 SHA256 校验）
+async function loadOcrModel() {
+  message.value = "正在加载 PP-OCRv5 模型（首次约需数秒）...";
+  try {
+    const r = await invoke<{ loaded: boolean; cached?: boolean; ms?: number }>("load_ocr_model");
+    message.value = `OCR 模型已加载${r.cached ? "（缓存）" : ""}，耗时 ${r.ms}ms`;
+    await refreshOcrStatus();
+  } catch (e) {
+    message.value = `OCR 模型加载失败: ${e}`;
+  }
+}
+
+// 批量 OCR 索引（识别图片内文字并建立全文索引）
+async function ocrAll() {
+  if (!ocrStatus.value?.loaded) {
+    message.value = "请先加载 OCR 模型";
+    return;
+  }
+  ocrRunning.value = true;
+  message.value = "正在识别图片内文字...";
+  try {
+    const r = await invoke<{ processed: number; failed: number; total: number; withText: number; ocrDocs: number }>("ocr_photos", {});
+    message.value = `文字识别完成：处理 ${r.processed} 张，失败 ${r.failed} 张，其中 ${r.withText} 张含文字，累计索引 ${r.ocrDocs} 张`;
+    await refreshOcrStatus();
+  } catch (e) {
+    message.value = `文字识别失败: ${e}`;
+  } finally {
+    ocrRunning.value = false;
+  }
+}
+
 function clearSearch() {
   searchQuery.value = "";
   searchHits.value = null;
+  textHits.value = null;
+}
+
+// 取某张照片的文字命中高亮片段（后端已用 <b> 标记命中词）
+function hitSnippet(photoId: string): string {
+  if (!textHits.value) return "";
+  return textHits.value.find((h) => h.photoId === photoId)?.snippet ?? "";
 }
 
 // 点击添加 → 弹出系统原生目录选择框（Windows Search 风格）
@@ -257,8 +352,12 @@ onMounted(async () => {
   await listen<{ scanned: number; indexed: number; root?: string; index?: number; total?: number }>("scan-progress", (event) => {
     progress.value = { ...progress.value, ...event.payload };
   });
+  await listen<{ processed: number; failed: number; current: number; total: number }>("ocr-progress", (event) => {
+    ocrProgress.value = { ...ocrProgress.value, ...event.payload };
+  });
   await refresh();
   await refreshModelStatus();
+  await refreshOcrStatus();
   if (roots.value.length === 0) {
     message.value = "点「添加目录」选择本地照片文件夹，然后扫描。Lumina 只读原图，不会移动或修改。";
   }
@@ -328,39 +427,74 @@ onMounted(async () => {
     </aside>
 
     <main class="main">
-      <!-- 语义搜索区 -->
+      <!-- 搜索区：语义搜图 / 图片内文字检索 -->
       <section class="search-bar">
+        <div class="mode-switch">
+          <button
+            :class="['mode-btn', { active: searchMode === 'semantic' }]"
+            @click="switchMode('semantic')"
+            title="用自然语言描述照片内容（CN-CLIP 语义匹配）"
+          >语义搜图</button>
+          <button
+            :class="['mode-btn', { active: searchMode === 'text' }]"
+            @click="switchMode('text')"
+            title="搜索图片里出现的文字（OCR + 全文索引）"
+          >文字检索</button>
+        </div>
         <div class="search-input-wrap">
           <span class="search-icon">⌕</span>
           <input
             v-model="searchQuery"
             class="search-input"
             type="text"
-            placeholder="用中文描述照片，如「海边日落」「穿红裙子的女孩」…"
+            :placeholder="searchMode === 'semantic'
+              ? '用中文描述照片，如「海边日落」「穿红裙子的女孩」…'
+              : '搜索照片里的文字，如「发票」「2026-0530」…'"
             @keyup.enter="doSearch"
           />
           <button v-if="searchQuery" class="search-clear" @click="clearSearch" title="清除搜索">✕</button>
         </div>
-        <button class="search-btn" :disabled="searching" @click="doSearch">{{ searching ? "搜索中…" : "搜图" }}</button>
+        <button class="search-btn" :disabled="searching" @click="doSearch">{{ searching ? "搜索中…" : "搜索" }}</button>
         <div class="model-actions">
-          <button
-            v-if="!modelStatus?.loaded"
-            class="model-btn"
-            :disabled="!modelStatus?.ready"
-            @click="loadModel"
-            :title="modelStatus?.message || '模型未就绪'"
-          >加载模型</button>
-          <button
-            v-else
-            class="model-btn"
-            :disabled="embedding"
-            @click="embedAll"
-          >{{ embedding ? "向量化中…" : "生成索引" }}</button>
-          <span v-if="modelStatus" class="model-dot" :class="modelStatus.loaded ? 'ok' : 'off'" :title="modelStatus.message"></span>
+          <template v-if="searchMode === 'semantic'">
+            <button
+              v-if="!modelStatus?.loaded"
+              class="model-btn"
+              :disabled="!modelStatus?.ready"
+              @click="loadModel"
+              :title="modelStatus?.message || '模型未就绪'"
+            >加载模型</button>
+            <button
+              v-else
+              class="model-btn"
+              :disabled="embedding"
+              @click="embedAll"
+            >{{ embedding ? "向量化中…" : "生成索引" }}</button>
+            <span v-if="modelStatus" class="model-dot" :class="modelStatus.loaded ? 'ok' : 'off'" :title="modelStatus.message"></span>
+          </template>
+          <template v-else>
+            <button
+              v-if="!ocrStatus?.loaded"
+              class="model-btn"
+              :disabled="!ocrStatus?.ready"
+              @click="loadOcrModel"
+              :title="ocrStatus?.message || 'OCR 模型未就绪'"
+            >加载 OCR</button>
+            <button
+              v-else
+              class="model-btn"
+              :disabled="ocrRunning"
+              @click="ocrAll"
+            >{{ ocrRunning ? "识别中…" : "识别文字" }}</button>
+            <span v-if="ocrStatus" class="model-dot" :class="ocrStatus.loaded ? 'ok' : 'off'" :title="ocrStatus.message"></span>
+          </template>
         </div>
       </section>
-      <div v-if="modelStatus && !modelStatus.ready && !modelStatus.error" class="model-hint">
+      <div v-if="searchMode === 'semantic' && modelStatus && !modelStatus.ready && !modelStatus.error" class="model-hint">
         ⓘ {{ modelStatus.message }} —— 模型文件为可选下载资源，放入 models/cn-clip-b16 后即可启用语义搜图。
+      </div>
+      <div v-if="searchMode === 'text' && ocrStatus && !ocrStatus.ready && !ocrStatus.error" class="model-hint">
+        ⓘ {{ ocrStatus.message }} —— OCR 模型为可选下载资源，放入 models/ppocr-v5 后即可启用文字检索。
       </div>
 
       <header class="topbar">
@@ -375,8 +509,11 @@ onMounted(async () => {
 
       <div v-if="visiblePhotos.length === 0" class="empty-state">
         <div class="empty-icon">▦</div>
-        <p>{{ searchHits !== null ? "没有匹配的照片" : "还没有照片" }}</p>
-        <span>{{ searchHits !== null ? "换个描述试试，或先点「生成索引」向量化照片" : "添加目录并扫描后，照片会显示在这里" }}</span>
+        <p>{{ (searchHits !== null || textHits !== null) ? "没有匹配的照片" : "还没有照片" }}</p>
+        <span v-if="searchHits !== null || textHits !== null">
+          {{ searchMode === 'semantic' ? '换个描述试试，或先点「生成索引」向量化照片' : '换个文字试试，或先点「识别文字」建立全文索引' }}
+        </span>
+        <span v-else>添加目录并扫描后，照片会显示在这里</span>
       </div>
 
       <div v-else class="grid">
@@ -389,6 +526,8 @@ onMounted(async () => {
             <span class="card-name">{{ photo.name || '未命名' }}</span>
             <span class="card-date">{{ formatDate(photo.takenAt) }}</span>
           </div>
+          <!-- 文字检索命中：显示高亮片段 -->
+          <div v-if="hitSnippet(photo.id)" class="card-hit" v-html="hitSnippet(photo.id)"></div>
         </div>
       </div>
     </main>
@@ -528,12 +667,29 @@ body { margin: 0; }
   font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .card-date { font-size: 11px; color: #aab0bd; }
+/* 文字检索命中的高亮片段 */
+.card-hit {
+  padding: 0 10px 9px; font-size: 11px; line-height: 1.5; color: #5b6478;
+  word-break: break-all; max-height: 42px; overflow: hidden;
+  border-top: 1px dashed #eceef3; margin-top: 2px; padding-top: 6px;
+}
+.card-hit :deep(b) { color: #d94a3d; font-weight: 600; }
 
-/* 语义搜索区 */
+/* 搜索区（语义 / 文字 双模式） */
 .search-bar {
   display: flex; align-items: center; gap: 10px;
   padding: 14px 24px 10px; border-bottom: 1px solid #e8eaef;
 }
+.mode-switch {
+  display: flex; background: #eef1f7; border-radius: 18px; padding: 3px; gap: 2px;
+  flex-shrink: 0;
+}
+.mode-btn {
+  border: none; background: transparent; color: #6b7280; cursor: pointer;
+  font-size: 12px; padding: 5px 12px; border-radius: 15px; white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+.mode-btn.active { background: #fff; color: #2f6fed; font-weight: 600; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
 .search-input-wrap {
   flex: 1; display: flex; align-items: center; gap: 8px;
   background: #fff; border: 1px solid #d8dce5; border-radius: 20px;

@@ -1,77 +1,125 @@
 #!/usr/bin/env bash
-# 下载 Lumina 语义检索所需的模型与运行时（可抛弃衍生品，不提交 git）。
+# 下载 Lumina 语义检索与 OCR 检索所需的模型与运行时（可抛弃衍生品，不提交 git）。
 # 每个文件下载后强制校验 SHA256 —— 项目红线：不加载来源不明/哈希不符的权重。
 #
 # 用法：bash scripts/download-models.sh
-# 输出目录：models/cn-clip-b16/（可用 LUMINA_MODELS_DIR 覆盖）
+# 输出目录：
+#   models/cn-clip-b16/  语义检索模型（CN-CLIP ViT-B/16）
+#   models/ppocr-v5/     OCR 模型（PP-OCRv5 mobile det+rec+dict）+ ONNX Runtime 1.24.4
+# 环境变量覆盖：LUMINA_MODELS_DIR（CLIP 目录）、LUMINA_OCR_MODELS_DIR（OCR 目录）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${LUMINA_MODELS_DIR:-$ROOT/models/cn-clip-b16}"
-HF="https://hf-mirror.com/felixdu/chinese-clip-vit-base-patch16-onnx/resolve/main"
-BASE="https://hf-mirror.com/OFA-Sys/chinese-clip-vit-base-patch16/resolve/main"
+OCR_DEST="${LUMINA_OCR_MODELS_DIR:-$ROOT/models/ppocr-v5}"
 
-mkdir -p "$DEST"
+mkdir -p "$DEST" "$OCR_DEST"
 
-# name | url | size(bytes) | sha256
-cat <<'EOF' | while IFS='|' read -r name url size sha; do
-  [ -z "$name" ] && continue
-  target="$DEST/$name"
-  if [ -f "$target" ] && [ "$(stat -c%s "$target" 2>/dev/null || stat -f%z "$target")" = "$size" ]; then
-    actual=$(sha256sum "$target" | cut -d' ' -f1)
-    if [ "$actual" = "$sha" ]; then
-      echo "✓ $name 已就绪（校验通过）"
-      continue
+download() {
+  # $1=目标文件 $2=URL $3=期望SHA256 $4=期望字节数 $5=描述
+  local target="$1" url="$2" want_sha="$3" want_size="$4" desc="$5"
+  if [ -f "$target" ]; then
+    local cur_size cur_sha
+    cur_size=$(stat -c%s "$target" 2>/dev/null || stat -f%z "$target")
+    if [ "$cur_size" = "$want_size" ]; then
+      cur_sha=$(sha256sum "$target" | cut -d' ' -f1)
+      if [ "$cur_sha" = "$want_sha" ]; then
+        echo "✓ $desc 已就绪（校验通过）"
+        return 0
+      fi
+      echo "✗ $desc 哈希不符，重新下载" >&2
+      rm -f "$target"
+    else
+      echo "✗ $desc 大小不符（$cur_size != $want_size），重新下载" >&2
+      rm -f "$target"
     fi
-    echo "✗ $name 哈希不符，重新下载" >&2
   fi
-  echo "↓ 下载 $name ..."
-  curl -sSL -C - --retry 10 --retry-all-errors --retry-delay 3 -o "$target" "$url"
+  echo "↓ 下载 $desc ..."
+  curl -sSL -C - --retry 10 --retry-all-errors --retry-delay 3 -o "$target" "$url" || {
+    echo "✗ $desc 下载失败" >&2; exit 1;
+  }
+  local actual
   actual=$(sha256sum "$target" | cut -d' ' -f1)
-  if [ "$actual" != "$sha" ]; then
-    echo "✗ $name SHA256 校验失败（拒绝使用）" >&2
+  if [ "$actual" != "$want_sha" ]; then
+    echo "✗ $desc SHA256 校验失败（拒绝使用）" >&2
     echo "  实际: $actual" >&2
-    echo "  期望: $sha" >&2
+    echo "  期望: $want_sha" >&2
     exit 1
   fi
-  echo "✓ $name 校验通过"
-done <<'MANIFEST'
-cn_clip_vision.onnx|https://hf-mirror.com/felixdu/chinese-clip-vit-base-patch16-onnx/resolve/main/cn_clip_vision.onnx|345839119|980020bf226e528a202de26c6a6186df125b74c612b09cfcd797a082e046b628
-cn_clip_text.onnx|https://hf-mirror.com/felixdu/chinese-clip-vit-base-patch16-onnx/resolve/main/cn_clip_text.onnx|409585120|5ddc2d8971b09acda8063048003d18cca9b587f089a1c0a4df7d35624bd0fcea
-vocab.txt|https://hf-mirror.com/OFA-Sys/chinese-clip-vit-base-patch16/resolve/main/vocab.txt|109540|45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c
-MANIFEST
+  echo "✓ $desc 校验通过"
+}
 
-# onnxruntime.dll：从 PyPI 1.19.0 wheel 提取（MIT，微软官方；wheel 哈希与官方一致）
-DLL="$DEST/onnxruntime.dll"
-DLL_SHA="7b3e0eaf555701f2676abe7c53de7cb4eef9935432c2765e2215a50b6a456cc4"
-if [ -f "$DLL" ]; then
-  actual=$(sha256sum "$DLL" | cut -d' ' -f1)
-  if [ "$actual" = "$DLL_SHA" ]; then
-    echo "✓ onnxruntime.dll 已就绪（校验通过）"
-    exit 0
+# ===== 阶段 2：CN-CLIP 语义检索（hf-mirror 镜像）=====
+download "$DEST/cn_clip_vision.onnx" \
+  "https://hf-mirror.com/felixdu/chinese-clip-vit-base-patch16-onnx/resolve/main/cn_clip_vision.onnx" \
+  "980020bf226e528a202de26c6a6186df125b74c612b09cfcd797a082e046b628" \
+  "345839119" "cn_clip_vision.onnx"
+
+download "$DEST/cn_clip_text.onnx" \
+  "https://hf-mirror.com/felixdu/chinese-clip-vit-base-patch16-onnx/resolve/main/cn_clip_text.onnx" \
+  "5ddc2d8971b09acda8063048003d18cca9b587f089a1c0a4df7d35624bd0fcea" \
+  "409585120" "cn_clip_text.onnx"
+
+download "$DEST/vocab.txt" \
+  "https://hf-mirror.com/OFA-Sys/chinese-clip-vit-base-patch16/resolve/main/vocab.txt" \
+  "45bbac6b341c319adc98a532532882e91a9cefc0329aa57bac9ae761c27b291c" \
+  "109540" "vocab.txt"
+
+# ===== 阶段 3：PP-OCRv5 mobile OCR（ModelScope 官方模型库）=====
+# 注意：rapidocr-core 锁定 ort 2.0.0-rc.15 + api-24，运行时须支持 ORT API v24，
+# 因此 onnxruntime 必须用 1.24.x（1.19.0 不满足）。
+OCR_BASE="https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.0"
+
+download "$OCR_DEST/ch_PP-OCRv5_det_mobile.onnx" \
+  "$OCR_BASE/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx" \
+  "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae" \
+  "4819576" "ch_PP-OCRv5_det_mobile.onnx"
+
+download "$OCR_DEST/ch_PP-OCRv5_rec_mobile.onnx" \
+  "$OCR_BASE/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile.onnx" \
+  "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5" \
+  "16631306" "ch_PP-OCRv5_rec_mobile.onnx"
+
+download "$OCR_DEST/ppocrv5_dict.txt" \
+  "$OCR_BASE/paddle/PP-OCRv5/rec/ch_PP-OCRv5_rec_server/ppocrv5_dict.txt" \
+  "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b" \
+  "74012" "ppocrv5_dict.txt"
+
+# ===== ONNX Runtime 1.24.4（Microsoft 官方 PyPI wheel 提取，MIT）=====
+# 进程内 ort 的动态库加载是全局单例，CLIP 与 OCR 必须共用同一份 DLL，
+# 因此这里只放在 OCR 目录，由 model_registry::onnxruntime_dll 统一定位。
+ORT_WHEEL_URL="https://pypi.tuna.tsinghua.edu.cn/packages/dd/59/8febe015f391aa1757fa5ba82c759ea4b6c14ef970132efb5e316665ba61/onnxruntime-1.24.4-cp311-cp311-win_amd64.whl"
+ORT_WHEEL_SHA="b43b63eb24a2bc8fc77a09be67587a570967a412cccb837b6245ccb546691153"
+
+if [ -f "$OCR_DEST/onnxruntime.dll" ] && \
+   [ "$(sha256sum "$OCR_DEST/onnxruntime.dll" | cut -d' ' -f1)" = "ef720fc44a4ea48626bfe1ebd29642de20222d7f104a509ea305d9f3cb3b7850" ]; then
+  echo "✓ onnxruntime.dll 1.24.4 已就绪（校验通过）"
+else
+  echo "↓ 下载 onnxruntime 1.24.4 wheel 并提取 DLL ..."
+  WHL="$OCR_DEST/.ort-1.24.4.whl"
+  curl -sSL --fail --retry 5 --retry-all-errors -o "$WHL" "$ORT_WHEEL_URL"
+  WHL_SHA=$(sha256sum "$WHL" | cut -d' ' -f1)
+  if [ "$WHL_SHA" != "$ORT_WHEEL_SHA" ]; then
+    echo "✗ onnxruntime wheel SHA256 不符（拒绝使用）" >&2
+    exit 1
   fi
-fi
-echo "↓ 下载 onnxruntime 1.19.0 wheel 并提取 DLL ..."
-WHL="$DEST/.ort-1.19.0.whl"
-curl -sSL --fail --retry 3 -o "$WHL" \
-  "https://pypi.tuna.tsinghua.edu.cn/packages/78/86/fd21288f9e4096d9c27bd0f221cb61719baa97d5e187549a9f0e84e386ae/onnxruntime-1.19.0-cp311-cp311-win_amd64.whl"
-WHL_SHA=$(sha256sum "$WHL" | cut -d' ' -f1)
-if [ "$WHL_SHA" != "9cdc8d311289a84e77722de68bd22b8adfb94eea26f4be6f9e017350faac8b18" ]; then
-  echo "✗ onnxruntime wheel SHA256 不符（拒绝使用）" >&2
-  exit 1
-fi
-python -c "
+  python -c "
 import zipfile, sys
 z = zipfile.ZipFile('$WHL')
 for n in ['onnxruntime/capi/onnxruntime.dll', 'onnxruntime/capi/onnxruntime_providers_shared.dll']:
-    with z.open(n) as src, open('$DEST/' + n.rsplit('/',1)[1], 'wb') as dst:
+    with z.open(n) as src, open('$OCR_DEST/' + n.rsplit('/',1)[1], 'wb') as dst:
         dst.write(src.read())
 "
-rm -f "$WHL"
-actual=$(sha256sum "$DLL" | cut -d' ' -f1)
-if [ "$actual" != "$DLL_SHA" ]; then
-  echo "✗ onnxruntime.dll SHA256 不符（拒绝使用）" >&2
-  exit 1
+  rm -f "$WHL"
+  DLL_SHA=$(sha256sum "$OCR_DEST/onnxruntime.dll" | cut -d' ' -f1)
+  if [ "$DLL_SHA" != "ef720fc44a4ea48626bfe1ebd29642de20222d7f104a509ea305d9f3cb3b7850" ]; then
+    echo "✗ onnxruntime.dll SHA256 不符（拒绝使用）" >&2
+    exit 1
+  fi
+  echo "✓ onnxruntime.dll 提取并校验通过"
 fi
-echo "✓ onnxruntime.dll 提取并校验通过"
-echo "全部就绪：$DEST"
+
+echo ""
+echo "全部就绪："
+echo "  语义检索: $DEST"
+echo "  OCR 检索:  $OCR_DEST"
