@@ -53,6 +53,7 @@ interface UnifiedResult {
   pct: number;       // 归一化匹配度（榜首 100%）
   sources: string[]; // 命中来源：语义 / 文字
   snippet: string;   // 文字命中高亮片段
+  reason: string;    // 匹配理由（开发调试：各路排名 + 原始分）
 }
 
 const photos = ref<Photo[]>([]);
@@ -211,12 +212,16 @@ async function runAutoPipeline() {
         await invoke<{ loaded: boolean }>("load_face_model");
       }
       if (fs.ready) {
-        message.value = "后台识别人脸中...";
+        // face_photos 本身增量（跳过已识别照片）：库无新照片时秒完成。
+        // 只在确实识别了新照片时才重整聚类与提示——避免每次启动都显示
+        //「正在识别/识别完成」让用户以为识别被重启。
         const fr = await invoke<{ processed: number; faces: number }>("face_photos", { limit: 500 });
-        for (const round of ["seed", "mid", "dense"]) {
-          await invoke("cluster_faces", { round });
+        if (fr.processed > 0) {
+          for (const round of ["seed", "mid", "dense"]) {
+            await invoke("cluster_faces", { round });
+          }
+          message.value = `新增照片已识别人脸：处理 ${fr.processed} 张，检出 ${fr.faces} 张人脸`;
         }
-        message.value = `人脸识别完成：处理 ${fr.processed} 张，检出 ${fr.faces} 张人脸`;
       }
     }
   } catch (e) {
@@ -237,6 +242,11 @@ async function autoIndexNewPhotos() {
   }
 }
 
+// 中文查询扩展表（开发阶段静态维护；后续可换模型自动扩展）
+const QUERY_EXPANSIONS: Record<string, string[]> = {
+  "艺考": ["统考", "校考", "美术", "成绩", "录取"],
+};
+
 // 统一搜索：语义 + 文字并行，RRF 融合（score = Σ 1/(60+rank)），前端归一化为匹配度百分比
 async function doSearch() {
   const q = searchQuery.value.trim();
@@ -246,44 +256,79 @@ async function doSearch() {
   }
   searching.value = true;
   try {
-    const [semRes, textRes] = await Promise.allSettled([
+    // 文字路：主词 + 查询扩展词（中文关联词，静态表 QUERY_EXPANSIONS 维护）并发
+    // 检索。实测「艺考」相关照片的 OCR 文字多为「美术/统考/录取/成绩」等变体词，
+    // 字面匹配搜不到、CLIP 语义也桥接不动，只能显式扩展。扩展命中权重 0.5 <
+    // 主词 1.2：精确命中排前，扩展命中补充召回（角标标「扩展」）。
+    const expansions = QUERY_EXPANSIONS[q] ?? [];
+    const settled = await Promise.allSettled([
       modelStatus.value?.loaded
         ? invoke<SearchHit[]>("search_text", { query: q, topK: 40 })
         : Promise.resolve<SearchHit[] | null>(null),
       invoke<TextHit[]>("search_text_in_image", { query: q, limit: 60 }),
+      invoke<SearchHit[]>("search_by_name", { query: q, limit: 30 }),
+      ...expansions.map((w) =>
+        invoke<TextHit[]>("search_text_in_image", { query: w, limit: 30 }).then((hits) => ({ word: w, hits }))
+      ),
     ]);
-    const semHits = semRes.status === "fulfilled" ? semRes.value : null;
-    const textHits = textRes.status === "fulfilled" ? textRes.value : [];
+    const semHits = settled[0].status === "fulfilled" ? (settled[0].value as SearchHit[] | null) : null;
+    const textHits = settled[1].status === "fulfilled" ? (settled[1].value as TextHit[]) : [];
+    const nameHits = settled[2].status === "fulfilled" ? (settled[2].value as SearchHit[]) : [];
+    const extGroups = settled
+      .slice(3)
+      .filter((r): r is PromiseFulfilledResult<{ word: string; hits: TextHit[] }> => r.status === "fulfilled")
+      .map((r) => r.value);
 
-    // 语义路相对断点截断：分数跌破榜首 88% 即截断。
-    // 实测「艺考」分布：Top8 0.41~0.43 密集，随后跳水到 0.37 以下的大尾巴
-    // （150+ 张弱相关截图）——tail 全拉进来是"结果混乱"的根因。
-    // 相对断点不是绝对硬阈值：榜首分数低的查询自动少切，强查询才收紧。
-    let semCut = semHits?.length ?? 0;
+    // 语义路两段式处理：
+    // ① 区分度检测：榜首与第 4 名几乎无落差（<0.025）= CLIP 给任何照片的分都
+    //    差不多（实测晚霞风景照搜「艺考」也能得 0.41 排前三）→ 语义证据整体
+    //    不可信，直接丢弃，文字路主导结果；
+    // ② 正常查询：相对断点截断——跌破榜首 88% 即切（榜首低的查询自动少切，
+    //    不是绝对硬阈值），切掉弱相关大尾巴。
+    let semCut = 0;
+    let semDropped = false;
     if (semHits && semHits.length > 1) {
       const topScore = semHits[0].score;
-      for (let i = 1; i < semHits.length; i++) {
-        if (semHits[i].score / topScore < 0.88) {
-          semCut = i;
-          break;
+      const refScore = semHits[Math.min(3, semHits.length - 1)].score;
+      if (topScore - refScore < 0.025) {
+        semDropped = true;
+        semCut = 0;
+      } else {
+        semCut = semHits.length;
+        for (let i = 1; i < semHits.length; i++) {
+          if (semHits[i].score / topScore < 0.88) {
+            semCut = i;
+            break;
+          }
         }
       }
     }
     const semList = semHits?.slice(0, semCut) ?? [];
 
-    // RRF 融合：每个列表按排名贡献 weight/(60+rank)，同张照片两路命中分数叠加。
-    // 语义 1.0、文字 1.2：本库大量文字截图，OCR"含该字"的命中证据实测强于
-    // 语义匹配（搜「艺考」文字命中的截图正是目标，语义 Top1 却是不相干照片）。
-    const fused = new Map<string, { score: number; sources: Set<string>; snippet: string }>();
-    const bump = (photoId: string, rank: number, source: string, weight: number, snippet?: string) => {
-      const e = fused.get(photoId) ?? { score: 0, sources: new Set<string>(), snippet: "" };
+    // RRF 融合：每个列表按排名贡献 weight/(60+rank)，同张照片多路命中分数叠加。
+    // 权重：文件名 1.5 > 文字主词 1.2 > 语义 1.0 > 扩展词 0.5。
+    // 语义动态降权：文字主词已有命中（=确定包含该词的强证据）时，语义降到 0.3——
+    // 实测搜「有限公司」文字正确命中 4 张，而语义 Top8 混入 3 张无关的
+    // 「酒店收货商品打包图」，同权会让噪声挤进结果。纯语义查询（无文字命中，
+    // 如「海边日落」）时语义才以 1.0 主导。
+    const semWeight = textHits.length > 0 ? 0.3 : 1.0;
+    const fused = new Map<string, { score: number; sources: Set<string>; snippet: string; reasons: string[] }>();
+    const bump = (photoId: string, rank: number, tag: string, label: string, weight: number, detail: string, snippet?: string) => {
+      const e = fused.get(photoId) ?? { score: 0, sources: new Set<string>(), snippet: "", reasons: [] };
       e.score += weight / (60 + rank + 1);
-      e.sources.add(source);
+      e.sources.add(tag);
+      e.reasons.push(`${label}#${rank + 1} ${detail}`);
       if (snippet && !e.snippet) e.snippet = snippet;
       fused.set(photoId, e);
     };
-    semList.forEach((h, i) => bump(h.photoId, i, "语义", 1.0));
-    textHits.forEach((h, i) => bump(h.photoId, i, "文字", 1.2, h.snippet));
+    semList.forEach((h, i) =>
+      bump(h.photoId, i, "语义", "语义", semWeight, `余弦${h.score.toFixed(3)}${semWeight < 1 ? "(文字已命中,降权)" : ""}`)
+    );
+    textHits.forEach((h, i) => bump(h.photoId, i, "文字", "文字", 1.2, `fts${h.score.toFixed(2)}`, h.snippet));
+    nameHits.forEach((h, i) => bump(h.photoId, i, "文件名", "文件名", 1.5, "文件名匹配"));
+    extGroups.forEach(({ word, hits }) =>
+      hits.forEach((h, i) => bump(h.photoId, i, "扩展", `扩展·${word}`, 0.5, `fts${h.score.toFixed(2)}`, h.snippet))
+    );
 
     // 归一化：榜首 100%，其余按相对比例展示
     const byId = new Map(photos.value.map((p) => [p.id, p]));
@@ -293,12 +338,22 @@ async function doSearch() {
       .map(([id, e]) => {
         const photo = byId.get(id);
         if (!photo) return null;
-        return { photo, pct: top > 0 ? Math.round((e.score / top) * 100) : 0, sources: [...e.sources], snippet: e.snippet };
+        return {
+          photo,
+          pct: top > 0 ? Math.round((e.score / top) * 100) : 0,
+          sources: [...e.sources],
+          snippet: e.snippet,
+          reason: e.reasons.join(" · "),
+        };
       })
       .filter((r): r is UnifiedResult => !!r);
 
     await loadThumbs(searchResults.value.map((r) => r.photo.id));
-    const semPart = modelStatus.value?.loaded ? `语义 ${semList.length}` : "语义未就绪";
+    const semPart = !modelStatus.value?.loaded
+      ? "语义未就绪"
+      : semDropped
+        ? "语义弃用(无区分度)"
+        : `语义 ${semList.length}`;
     message.value = searchResults.value.length
       ? `找到 ${searchResults.value.length} 张（${semPart} · 文字 ${textHits.length}）`
       : "没有匹配的照片";
@@ -628,6 +683,8 @@ onBeforeUnmount(() => {
             </div>
             <!-- 文字命中：显示高亮片段（后端已用 <b> 标记命中词） -->
             <div v-if="resultOf(photo.id)?.snippet" class="card-hit" v-html="resultOf(photo.id)?.snippet"></div>
+            <!-- 匹配理由（开发调试）：各路排名 + 原始分 -->
+            <div v-if="resultOf(photo.id)" class="card-debug">{{ resultOf(photo.id)?.reason }}</div>
           </div>
         </div>
       </template>
@@ -805,6 +862,12 @@ body { margin: 0; }
   border-top: 1px dashed #eceef3; margin-top: 2px; padding-top: 6px;
 }
 .card-hit :deep(b) { color: #d94a3d; font-weight: 600; }
+/* 匹配理由（开发调试）：各路排名 + 原始分 */
+.card-debug {
+  padding: 0 10px 9px; font-size: 10px; line-height: 1.5;
+  color: #9aa0ad; word-break: break-all; max-height: 42px; overflow: hidden;
+  font-family: Consolas, monospace;
+}
 
 /* 搜索区（语义 / 文字 双模式） */
 .search-bar {

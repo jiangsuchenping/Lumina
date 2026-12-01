@@ -649,6 +649,39 @@ pub fn ocr_photos(
     }))
 }
 
+/// 按文件名/路径子串检索。文件名是用户亲手起的强信号（如「大宝.jpg」），
+/// OCR 与 CLIP 都覆盖不到它，单列一路。score 固定 1.0，仅用于 RRF 排名。
+#[tauri::command]
+pub fn search_by_name(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<SearchHit>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let pattern = format!("%{}%", q.replace('%', ""));
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id FROM photos p \
+             JOIN files f ON f.id = p.primary_file_id \
+             WHERE f.path LIKE ?1 OR p.display_name LIKE ?1 \
+             ORDER BY p.taken_at DESC LIMIT ?2",
+        )
+        .map_err(|e| format!("查询文件名失败: {}", e))?;
+    let hits: Vec<SearchHit> = stmt
+        .query_map(
+            rusqlite::params![pattern, limit.unwrap_or(30).min(100) as i64],
+            |r| Ok(SearchHit { photo_id: r.get::<_, String>(0)?, score: 1.0 }),
+        )
+        .map_err(|e| format!("读取文件名命中失败: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(hits)
+}
+
 /// 图片内文字检索：FTS5 全文检索 OCR 文本，返回命中照片 id 与高亮片段。
 #[tauri::command]
 pub fn search_text_in_image(

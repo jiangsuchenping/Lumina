@@ -50,6 +50,7 @@ pub fn run() {
             commands::load_ocr_model,
             commands::ocr_photos,
             commands::search_text_in_image,
+            commands::search_by_name,
             commands::get_face_enabled,
             commands::set_face_enabled,
             commands::face_status,

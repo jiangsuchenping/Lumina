@@ -135,10 +135,9 @@ async function init() {
   await refreshStatus();
   if (enabled.value) {
     await refreshAlbum();
-    // 启用状态下模型未加载 → 后台自动加载，免去手动点「加载模型」
-    if (status.value?.ready && !status.value?.loaded) {
-      loadModel();
-    }
+    // 模型加载统一由 App 启动链负责（enabled && ready 时自动加载）。
+    // 这里不再触发 loadModel——组件随 tab 切换反复挂载，挂载时触发会造成
+    // 「每次进人物相册都提示加载/识别」的观感。
   }
 
   unlistenProgress = await listen<{ done: number; total: number; finished?: boolean }>(
@@ -154,6 +153,11 @@ async function init() {
     },
   );
 }
+
+// 关键：必须挂载即初始化。此前 init() 定义了却从未绑定 onMounted，
+// 导致 enabled 永远是初始 false、后端 settings 持久化读不到——
+// 每次切回人物相册都显示门禁按钮（用户报障的根因）。
+onMounted(init);
 
 onBeforeUnmount(() => {
   if (unlistenProgress) unlistenProgress();
