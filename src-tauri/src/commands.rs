@@ -325,6 +325,64 @@ pub fn read_thumbnail(state: State<'_, AppState>, photo_id: String) -> Result<St
     Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
 }
 
+/// 读取某张人脸的裁剪缩略图（data URL，前端 <img src> 直接用）。
+///
+/// 按 `faces.bbox` 从原图裁出正方形人脸并缩到 128px，缓存到 `face_thumbs/`。
+/// 人物相册显示的是**人脸**而非整张照片（用户明确要求，参照小米相册）。
+#[tauri::command]
+pub fn read_face_thumbnail(state: State<'_, AppState>, face_id: String) -> Result<String, String> {
+    let cache = state
+        .data_dir
+        .join("face_thumbs")
+        .join(format!("{}.jpg", face_id));
+    if let Ok(bytes) = std::fs::read(&cache) {
+        use base64::Engine;
+        return Ok(format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        ));
+    }
+
+    let (bbox, path) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT fa.bbox_x, fa.bbox_y, fa.bbox_w, fa.bbox_h, f.path \
+             FROM faces fa \
+             JOIN files f ON f.photo_id = fa.photo_id AND f.role='primary' \
+             WHERE fa.id = ?1",
+            [&face_id],
+            |r| {
+                Ok((
+                    (
+                        r.get::<_, f64>(0)? as u32,
+                        r.get::<_, f64>(1)? as u32,
+                        r.get::<_, f64>(2)? as u32,
+                        r.get::<_, f64>(3)? as u32,
+                    ),
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .map_err(|e| format!("人脸记录不存在: {}", e))?
+    };
+
+    let img = crate::thumbnail::crop_face(std::path::Path::new(&path), bbox, 128)?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("编码人脸缩略图失败: {}", e))?;
+    let bytes = buf.into_inner();
+
+    if let Some(parent) = cache.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&cache, &bytes);
+    use base64::Engine;
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
 // ===== 阶段 2：语义检索 =====
 
 /// 模型就绪状态（供前端显示"是否需要下载模型"）。

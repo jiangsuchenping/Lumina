@@ -42,6 +42,7 @@ pub fn run() {
             commands::list_excludes,
             commands::remove_scan_exclude,
             commands::read_thumbnail,
+            commands::read_face_thumbnail,
             commands::model_status,
             commands::load_model,
             commands::embed_photos,

@@ -39,6 +39,39 @@ impl Thumbnailer for RustThumbnailer {
     }
 }
 
+/// 从原图裁剪人脸区域，输出为正方形图（人物相册显示「脸」而非整张照片）。
+///
+/// `bbox` 为 (x, y, w, h)，与 `faces` 表口径一致。检测框通常只框住五官，
+/// 故向外扩到 `max(w,h) * 1.4` 并补成正方形，再夹回图像边界，最后缩放到 `size`。
+pub fn crop_face(
+    src: &Path,
+    bbox: (u32, u32, u32, u32),
+    size: u32,
+) -> Result<image::DynamicImage, String> {
+    let file =
+        std::fs::File::open(src).map_err(|e| format!("打开失败 {}: {}", src.display(), e))?;
+    let img = image::ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|e| format!("读取失败 {}: {}", src.display(), e))?
+        .decode()
+        .map_err(|e| format!("解码失败 {}: {}", src.display(), e))?;
+
+    let (iw, ih) = (img.width(), img.height());
+    let (bx, by, bw, bh) = bbox;
+    // 正方形边长：取长边并留 40% 余量（额头/下巴常被检测框裁掉）
+    let side = ((bw.max(bh) as f32) * 1.4).round() as u32;
+    let side = side.max(8).min(iw).min(ih);
+    let cx = bx.saturating_add(bw / 2);
+    let cy = by.saturating_add(bh / 2);
+    let half = side / 2;
+    // 以中心取正方形，再夹回图像范围（避免越界裁剪）
+    let x0 = cx.saturating_sub(half).min(iw - side);
+    let y0 = cy.saturating_sub(half).min(ih - side);
+
+    let crop = img.crop_imm(x0, y0, side, side);
+    Ok(crop.resize_exact(size, size, FilterType::CatmullRom))
+}
+
 /// 保持宽高比计算目标尺寸（整数，最小 1）
 fn scaled_dims(w: u32, h: u32, max_size: u32) -> (u32, u32) {
     if w == 0 || h == 0 {
@@ -66,6 +99,32 @@ mod tests {
         assert_eq!(scaled_dims(3000, 4000, 400), (300, 400));
         let (w, h) = scaled_dims(1, 10000, 400);
         assert!(w >= 1 && h <= 400);
+    }
+
+    #[test]
+    fn crop_face_always_returns_square() {
+        let dir = std::env::temp_dir().join(format!("lumina-crop-test-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            200,
+            100,
+            image::Rgb([10, 20, 30]),
+        ))
+        .save(&src)
+        .unwrap();
+
+        // 普通 bbox / 贴边 bbox / 超出图像的 bbox 都必须裁出正方形且不越界
+        for bbox in [(20u32, 20u32, 40u32, 40u32), (0, 0, 30, 30), (190, 90, 50, 50)] {
+            let out = crop_face(&src, bbox, 64).unwrap();
+            assert_eq!(
+                (out.width(), out.height()),
+                (64, 64),
+                "bbox={:?} 应裁出 64x64 正方形",
+                bbox
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

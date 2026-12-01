@@ -14,6 +14,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import ConfirmDialog from "./ConfirmDialog.vue";
 
+/** 点击人脸头像 → 请求打开该照片原图（由 App.vue 的查看器承接）。 */
+const emit = defineEmits<{ (e: "open-photo", photoId: string): void }>();
+
 interface FaceMember {
   faceId: string;
   photoId: string;
@@ -60,6 +63,8 @@ const enabled = ref(false);
 const status = ref<FaceStatus | null>(null);
 const album = ref<FaceAlbumData | null>(null);
 const thumbUrls = ref<Record<string, string>>({});
+// 人脸裁剪图（faceId -> data URL）。人物相册显示「脸」而非整张照片。
+const faceThumbs = ref<Record<string, string>>({});
 const message = ref("");
 const expandedId = ref<string | null>(null);
 const busy = ref("");
@@ -99,6 +104,25 @@ async function loadThumb(photoId: string) {
   }
 }
 
+/** 载入某张人脸的裁剪图（按需、缓存）。 */
+async function loadFaceThumb(faceId: string) {
+  if (!faceId || faceThumbs.value[faceId]) return;
+  try {
+    faceThumbs.value[faceId] = await invoke<string>("read_face_thumbnail", { faceId });
+  } catch {
+    /* 裁剪失败显示占位 */
+  }
+}
+
+/** 批量预取人脸裁剪图：限并发，避免同时解码几十张原图卡住 UI。 */
+async function prefetchFaceThumbs(ids: string[]) {
+  const pending = [...new Set(ids)].filter((id) => id && !faceThumbs.value[id]);
+  const CONCURRENCY = 4;
+  for (let i = 0; i < pending.length; i += CONCURRENCY) {
+    await Promise.all(pending.slice(i, i + CONCURRENCY).map(loadFaceThumb));
+  }
+}
+
 /** 载入人物相册数据。 */
 async function refreshAlbum() {
   if (!enabled.value) {
@@ -111,6 +135,11 @@ async function refreshAlbum() {
     for (const p of album.value.persons) {
       if (p.coverPhotoId) await loadThumb(p.coverPhotoId);
     }
+    // 后台预取全部人脸裁剪图（不阻塞本次刷新，边加载边显示）
+    const faceIds: string[] = [];
+    for (const p of album.value.persons) for (const m of p.members) faceIds.push(m.faceId);
+    for (const m of album.value.unassigned) faceIds.push(m.faceId);
+    prefetchFaceThumbs(faceIds);
   } catch (e) {
     message.value = `读取人物簇失败：${e}`;
   }
@@ -368,6 +397,21 @@ async function toggleExpand(person: PersonCluster) {
 function personLabel(person: PersonCluster): string {
   return person.displayName || `人物 ${person.personId.slice(-6)}`;
 }
+
+/** 人物簇封面用该簇第一张人脸的裁剪图（而非整张照片）。 */
+function personCoverFace(person: PersonCluster): string | null {
+  return person.members[0]?.faceId ?? null;
+}
+
+/** 改归属列表：已命名的排前面，方便「未命名 → 已命名」合并。 */
+const reassignTargets = computed(() =>
+  [...persons.value].sort((a, b) => {
+    const an = a.displayName ? 0 : 1;
+    const bn = b.displayName ? 0 : 1;
+    if (an !== bn) return an - bn;
+    return b.faceCount - a.faceCount;
+  }),
+);
 </script>
 
 <template>
@@ -446,8 +490,8 @@ function personLabel(person: PersonCluster): string {
       <div v-else class="person-grid">
         <article v-for="person in persons" :key="person.personId" class="person-card">
           <div class="person-cover" @click="toggleExpand(person)">
-            <img v-if="person.coverPhotoId && thumbUrls[person.coverPhotoId]"
-                 :src="thumbUrls[person.coverPhotoId]" alt="" />
+            <img v-if="personCoverFace(person) && faceThumbs[personCoverFace(person)!]"
+                 :src="faceThumbs[personCoverFace(person)!]" alt="" />
             <div v-else class="cover-placeholder">👤</div>
             <span class="person-count">{{ person.faceCount }}</span>
             <span v-if="person.isLocked" class="lock-badge" title="已锁定：重整聚类时不改动">🔒</span>
@@ -472,9 +516,10 @@ function personLabel(person: PersonCluster): string {
           <!-- 成员明细：人脸粒度 -->
           <div v-if="expandedId === person.personId" class="member-list">
             <div v-for="m in person.members" :key="m.faceId" class="member">
-              <img v-if="thumbUrls[m.photoId]" :src="thumbUrls[m.photoId]" class="member-thumb"
-                   @click="openReassign(m)" />
-              <div v-else class="member-thumb placeholder" @click="openReassign(m)">?</div>
+              <img v-if="faceThumbs[m.faceId]" :src="faceThumbs[m.faceId]" class="member-thumb"
+                   title="点击查看原图" @click="emit('open-photo', m.photoId)" />
+              <div v-else class="member-thumb placeholder" title="点击查看原图"
+                   @click="emit('open-photo', m.photoId)">…</div>
               <div class="member-tools">
                 <button class="mini" title="改归属到其他人物簇" @click="openReassign(m)">改</button>
                 <button class="mini danger" title="排除该人脸（误检）" @click="excludeFace(m)">✕</button>
@@ -492,12 +537,13 @@ function personLabel(person: PersonCluster): string {
       <!-- 未分配人脸：待确认区 -->
       <section v-if="unassigned.length" class="unassigned">
         <h3>待确认人脸 <span class="badge">{{ unassigned.length }}</span></h3>
-        <p class="hint">这些脸还没有归入任何人物簇。可以手动归类，或排除误检（画作、雕像等）。</p>
+        <p class="hint">点头像查看原图；悬停可「＋」归入人物（未命名的会排在最前），「✕」排除误检（画作、雕像等）。</p>
         <div class="unassigned-grid">
           <div v-for="m in unassigned" :key="m.faceId" class="member">
-            <img v-if="thumbUrls[m.photoId]" :src="thumbUrls[m.photoId]" class="member-thumb"
-                 @click="openReassign(m)" />
-            <div v-else class="member-thumb placeholder" @click="openReassign(m)">?</div>
+            <img v-if="faceThumbs[m.faceId]" :src="faceThumbs[m.faceId]" class="member-thumb"
+                 title="点击查看原图" @click="emit('open-photo', m.photoId)" />
+            <div v-else class="member-thumb placeholder" title="点击查看原图"
+                 @click="emit('open-photo', m.photoId)">…</div>
             <div class="member-tools">
               <button class="mini" title="归入某个人物簇" @click="openReassign(m)">＋</button>
               <button class="mini danger" title="排除该人脸" @click="excludeFace(m)">✕</button>
@@ -522,7 +568,7 @@ function personLabel(person: PersonCluster): string {
     <div v-if="reassignTarget" class="reassign-backdrop" @click.self="reassignTarget = null">
       <div class="reassign-panel" role="dialog" aria-modal="true">
         <div class="reassign-head">
-          <img v-if="thumbUrls[reassignTarget.photoId]" :src="thumbUrls[reassignTarget.photoId]" alt="" />
+          <img v-if="faceThumbs[reassignTarget.faceId]" :src="faceThumbs[reassignTarget.faceId]" alt="" />
           <div>
             <strong>改归属</strong>
             <span>把这张人脸归入哪个人物簇？</span>
@@ -532,13 +578,14 @@ function personLabel(person: PersonCluster): string {
         <p class="reassign-note">该操作会记为人工修正，重整聚类时不会被自动改动。</p>
         <div class="reassign-list">
           <button
-            v-for="p in persons"
+            v-for="p in reassignTargets"
             :key="p.personId"
             class="reassign-item"
             @click="moveFace(reassignTarget!, p.personId)"
           >
-            <img v-if="p.coverPhotoId && thumbUrls[p.coverPhotoId]" :src="thumbUrls[p.coverPhotoId]" alt="" />
-            <span>{{ personLabel(p) }}</span>
+            <img v-if="personCoverFace(p) && faceThumbs[personCoverFace(p)!]"
+                 :src="faceThumbs[personCoverFace(p)!]" alt="" />
+            <span class="reassign-name" :class="{ unnamed: !p.displayName }">{{ personLabel(p) }}</span>
             <small>{{ p.faceCount }} 张</small>
           </button>
           <div v-if="!persons.length" class="reassign-empty">还没有人物簇，请先执行聚类</div>
@@ -610,7 +657,7 @@ function personLabel(person: PersonCluster): string {
   overflow: hidden; display: flex; flex-direction: column;
 }
 .person-cover {
-  position: relative; aspect-ratio: 4 / 3; background: #eef0f4;
+  position: relative; aspect-ratio: 1 / 1; background: #eef0f4;
   display: grid; place-items: center; cursor: pointer; overflow: hidden;
 }
 .person-cover img { width: 100%; height: 100%; object-fit: cover; }
@@ -716,6 +763,8 @@ function personLabel(person: PersonCluster): string {
 .reassign-item:hover { background: #f4f5f8; }
 .reassign-item img { width: 26px; height: 26px; object-fit: cover; border-radius: 4px; }
 .reassign-item small { margin-left: auto; color: #aab0bd; }
+.reassign-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reassign-name.unnamed { color: #aab0bd; }
 .reassign-item.danger { color: #d9534f; }
 .reassign-empty { font-size: 12px; color: #aab0bd; padding: 8px; }
 </style>

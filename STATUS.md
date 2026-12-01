@@ -169,6 +169,7 @@
 - **FIQA 噪声别用 Immerkær 估计量**：它对纹理图高估（纹理图 sigma=14.854，而干净平场仅 0.619），真实人脸会被误杀。改用 **3×3 中值滤波残差的中位数**（纹理图 1.0 → 噪声幅度 2/5/10/20/40 对应 1/2/4/8/16，线性且对纹理鲁棒），归一化 `medresid/(medresid+4)`。
 - **噪声阈值需在真实照片库重新校准**：`NOISE_SCORE_MAX` 现为 0.55（≈实测基线上限的 1.6 倍），真实人脸纹理基线 medresid 本身就有 1~3。后续拿到更多真实照片应重新标定。
 - **`quality > 0` 拦不住模糊脸**：模糊脸的 quality = `blur*0.65 + (1-noise)*0.35`，blur 很低时仍有 0.4~0.5，会照常参与聚类污染簇。故迁移 0003 新增 `faces.quality_rejected` 列**持久化 FIQA 判定结论**，聚类按它过滤。
+- **⚠️ `MIN_FACE_SIDE` 定 40px 会误杀过半人脸（2026-09 实测）**：`face_quality::evaluate` 对短边 < 40px 的脸**提前返回全 0 + rejected**（不算 blur/noise），导致库里 62.5%（45/72）的脸被毙——特征是 `blur_score=noise_score=0.0` 且 bbox 20~39px。剩 27 张散落在 23 张照片（平均 1.2 张/照片），三轮聚类 **0 个簇**，人物相册永远空。**诊断口径**：看到大量 `quality=0.0` 且 blur/noise 双 0，先查是不是尺寸门槛提前返回，别误判成"图片模糊"。降到 **28px** 后参与聚类升至 51 张、成功聚出 7 张脸的簇；再低则 SFace 特征噪声过大。**改此常量必须重算已入库脸的 `quality_rejected`**（`face_photos` 按 `face_id IS NOT NULL` 增量跳过，不会自动重算）。
 - **迁移只能用 `ALTER TABLE ADD COLUMN`，绝不能重建表**：`face_person.face_id` 对 `faces(id)` 有 `ON DELETE CASCADE` 外键，`DROP TABLE faces` 会连带删掉全部人工/自动归属记录。且 SQLite 的 ADD COLUMN 不支持 `IF NOT EXISTS`，幂等靠 `db.rs` 里的列存在性检查（`PRAGMA table_info`）。
 - **`build_ort_environment` 必须是进程级单例**：`EnvironmentBuilder::build()` 同进程只允许成功一次，第二次报 "only one environment is allowed per process"。已下沉为 `OnceLock` 缓存（`Environment` 内部是 Arc，克隆廉价安全），DLL 缺失的报错**不缓存**以便补齐后重试。
 - **scanner 按 content_hash 去重**：想造"同一人但不同文件"的新照片，**复制文件不行**（哈希相同，不会被索引），必须改内容（如缩放 95%）—— 阶段 4 E2E 就是这么造变体照片的。

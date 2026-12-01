@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, computed } from "vue";
+import { ref, onMounted, onBeforeUnmount, computed, watch } from "vue";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
@@ -390,8 +390,29 @@ function resultOf(photoId: string): UnifiedResult | undefined {
 
 // ===== 原图查看器（点击卡片放大，左右切换，ESC/✕/点遮罩关闭） =====
 const viewerPhoto = ref<Photo | null>(null);
+// 实际渲染的 src：先用已缓存的缩略图（data URL）占位，原图后台解码完成后无感替换。
+// 直接加载原图会：解码期间白屏 + 尺寸从 0 跳变（光标随之"变形"）+ 主线程卡顿。
+const viewerDisplaySrc = ref("");
 const viewerSrc = computed(() =>
   viewerPhoto.value ? convertFileSrc(viewerPhoto.value.filePath) : ""
+);
+watch(
+  () => viewerPhoto.value,
+  (p) => {
+    if (!p) {
+      viewerDisplaySrc.value = "";
+      return;
+    }
+    viewerDisplaySrc.value = thumbUrls.value[p.id] || "";
+    const full = viewerSrc.value;
+    const probe = new Image();
+    probe.onload = () => {
+      // 期间切换过图片则丢弃过期结果
+      if (viewerPhoto.value?.id === p.id) viewerDisplaySrc.value = full;
+    };
+    probe.src = full;
+  },
+  { immediate: true },
 );
 const viewerIndex = computed(() =>
   viewerPhoto.value ? visiblePhotos.value.findIndex((p) => p.id === viewerPhoto.value!.id) : -1
@@ -451,6 +472,11 @@ function onBackdropClick() {
   closeViewer();
 }
 
+/** 按 photoId 打开查看器（人物相册点头像查看原图用）。 */
+function openViewerById(photoId: string) {
+  const p = photos.value.find((x) => x.id === photoId);
+  if (p) openViewer(p);
+}
 function openViewer(photo: Photo) {
   resetView();
   viewerPhoto.value = photo;
@@ -713,7 +739,7 @@ onBeforeUnmount(() => {
       <div v-if="scanning && progress.root" class="progress">当前目录：{{ progress.root }} · 已遍历 {{ progress.scanned }} · 新入库 {{ progress.indexed }}</div>
 
       <!-- 人物相册模式：阶段 4 人脸聚类 -->
-      <FaceAlbum v-if="faceMode" />
+      <FaceAlbum v-if="faceMode" @open-photo="openViewerById" />
 
       <template v-else>
         <div v-if="visiblePhotos.length === 0" class="empty-state">
@@ -756,7 +782,7 @@ onBeforeUnmount(() => {
         <button v-if="viewerIndex > 0" class="viewer-nav prev" title="上一张 (←)" @click="viewerStep(-1)">‹</button>
         <img
           class="viewer-img"
-          :src="viewerSrc"
+          :src="viewerDisplaySrc"
           :alt="viewerPhoto.name"
           :style="imgStyle"
           draggable="false"
