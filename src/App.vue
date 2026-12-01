@@ -396,15 +396,73 @@ const viewerSrc = computed(() =>
 const viewerIndex = computed(() =>
   viewerPhoto.value ? visiblePhotos.value.findIndex((p) => p.id === viewerPhoto.value!.id) : -1
 );
+// ===== 查看器缩放与平移 =====
+// 基准态 zoom=1 为「适应窗口」（fit）；缩放超过 1 时可拖拽查看被裁部分。
+const zoom = ref(1);
+const pan = ref({ x: 0, y: 0 });
+const dragging = ref(false);
+let dragOrigin = { x: 0, y: 0 };
+let dragPan = { x: 0, y: 0 };
+let dragMoved = false; // 拖拽过则不触发"点遮罩关闭"
+
+const imgStyle = computed(() => ({
+  transform: `translate(${pan.value.x}px, ${pan.value.y}px) scale(${zoom.value})`,
+  cursor: zoom.value > 1 ? (dragging.value ? "grabbing" : "grab") : "default",
+}));
+
+function zoomBy(factor: number) {
+  zoom.value = Math.min(6, Math.max(0.2, zoom.value * factor));
+  if (zoom.value <= 1) pan.value = { x: 0, y: 0 };
+}
+function resetView() {
+  zoom.value = 1;
+  pan.value = { x: 0, y: 0 };
+}
+/** Ctrl+滚轮缩放（普通滚轮留给页面/列表）。需要 passive:false 才能 preventDefault。 */
+function onViewerWheel(e: WheelEvent) {
+  if (!viewerPhoto.value || !(e.ctrlKey || e.metaKey)) return;
+  e.preventDefault();
+  zoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12);
+}
+function onImgPointerDown(e: PointerEvent) {
+  if (zoom.value <= 1) return;
+  dragging.value = true;
+  dragMoved = false;
+  dragOrigin = { x: e.clientX, y: e.clientY };
+  dragPan = { ...pan.value };
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+}
+function onImgPointerMove(e: PointerEvent) {
+  if (!dragging.value) return;
+  if (Math.abs(e.clientX - dragOrigin.x) + Math.abs(e.clientY - dragOrigin.y) > 3) dragMoved = true;
+  pan.value = {
+    x: dragPan.x + (e.clientX - dragOrigin.x),
+    y: dragPan.y + (e.clientY - dragOrigin.y),
+  };
+}
+function onImgPointerUp() {
+  dragging.value = false;
+}
+function onBackdropClick() {
+  if (dragMoved) {
+    dragMoved = false;
+    return;
+  }
+  closeViewer();
+}
+
 function openViewer(photo: Photo) {
+  resetView();
   viewerPhoto.value = photo;
 }
 function closeViewer() {
+  resetView();
   viewerPhoto.value = null;
 }
 function viewerStep(delta: number) {
   const idx = viewerIndex.value + delta;
   if (idx >= 0 && idx < visiblePhotos.value.length) {
+    resetView();
     viewerPhoto.value = visiblePhotos.value[idx];
   }
 }
@@ -510,6 +568,7 @@ function formatDate(iso: string) {
 
 onMounted(async () => {
   window.addEventListener("keydown", onViewerKey);
+  window.addEventListener("wheel", onViewerWheel, { passive: false });
   await listen<{ scanned: number; indexed: number; root?: string; index?: number; total?: number }>("scan-progress", (event) => {
     progress.value = { ...progress.value, ...event.payload };
   });
@@ -529,6 +588,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onViewerKey);
+  window.removeEventListener("wheel", onViewerWheel);
 });
 </script>
 
@@ -691,14 +751,32 @@ onBeforeUnmount(() => {
 
       <!-- 原图查看器：点击卡片放大，左右方向键/按钮切换，ESC 或点遮罩关闭。
            原图只读展示（asset protocol 直接从磁盘流式读取，不经 IPC 复制）。 -->
-      <div v-if="viewerPhoto" class="viewer" @click.self="closeViewer">
+      <div v-if="viewerPhoto" class="viewer" :class="{ zooming: dragging }" @click.self="onBackdropClick">
         <button class="viewer-close" title="关闭 (Esc)" @click="closeViewer">✕</button>
         <button v-if="viewerIndex > 0" class="viewer-nav prev" title="上一张 (←)" @click="viewerStep(-1)">‹</button>
-        <img class="viewer-img" :src="viewerSrc" :alt="viewerPhoto.name" />
+        <img
+          class="viewer-img"
+          :src="viewerSrc"
+          :alt="viewerPhoto.name"
+          :style="imgStyle"
+          draggable="false"
+          @pointerdown="onImgPointerDown"
+          @pointermove="onImgPointerMove"
+          @pointerup="onImgPointerUp"
+          @pointercancel="onImgPointerUp"
+        />
         <button
           v-if="viewerIndex >= 0 && viewerIndex < visiblePhotos.length - 1"
           class="viewer-nav next" title="下一张 (→)" @click="viewerStep(1)"
         >›</button>
+        <!-- 缩放控件：按钮或 Ctrl+滚轮 -->
+        <div class="viewer-controls">
+          <button class="zoom-btn" title="缩小" @click="zoomBy(1 / 1.25)">−</button>
+          <span class="zoom-pct" title="点击恢复适应窗口" @click="resetView">{{ Math.round(zoom * 100) }}%</span>
+          <button class="zoom-btn" title="放大" @click="zoomBy(1.25)">＋</button>
+          <span class="zoom-sep"></span>
+          <button class="zoom-btn wide" title="恢复适应窗口 (0)" @click="resetView">适应窗口</button>
+        </div>
         <div class="viewer-caption">
           <span class="viewer-name">{{ viewerPhoto.name }}</span>
           <span class="viewer-meta">{{ formatDate(viewerPhoto.takenAt) }} · {{ viewerPhoto.width }}×{{ viewerPhoto.height }}</span>
@@ -926,7 +1004,33 @@ body { margin: 0; }
 .viewer-img {
   max-width: 88vw; max-height: 86vh; object-fit: contain;
   border-radius: 4px; user-select: none;
+  transform-origin: center center;
+  transition: transform 0.12s ease-out;
+  touch-action: none;
 }
+/* 拖拽平移时关掉过渡，保证跟手 */
+.viewer.zooming .viewer-img { transition: none; }
+/* 缩放控件：按钮 + 百分比 + Ctrl+滚轮提示 */
+.viewer-controls {
+  position: absolute; bottom: 58px; left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 4px;
+  background: rgba(20, 22, 30, 0.78); border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 20px; padding: 5px 8px;
+}
+.zoom-btn {
+  width: 28px; height: 26px; border: none; border-radius: 6px;
+  background: rgba(255, 255, 255, 0.10); color: #fff;
+  font-size: 14px; line-height: 1; cursor: pointer;
+}
+.zoom-btn.wide { width: auto; padding: 0 9px; font-size: 12px; }
+.zoom-btn:hover { background: rgba(255, 255, 255, 0.24); }
+.zoom-pct {
+  min-width: 46px; text-align: center; color: #fff;
+  font-size: 12px; font-variant-numeric: tabular-nums;
+  cursor: pointer; user-select: none;
+}
+.zoom-pct:hover { color: #ffd9a0; }
+.zoom-sep { width: 1px; height: 16px; background: rgba(255, 255, 255, 0.18); margin: 0 3px; }
 .viewer-close {
   position: absolute; top: 14px; right: 18px;
   width: 36px; height: 36px; border: none; border-radius: 50%;
