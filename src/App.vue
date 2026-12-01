@@ -4,6 +4,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import FaceAlbum from "./components/FaceAlbum.vue";
+import { kneeCut } from "./searchRank";
 
 interface Photo {
   id: string;
@@ -54,6 +55,7 @@ interface UnifiedResult {
   sources: string[]; // 命中来源：语义 / 文字
   snippet: string;   // 文字命中高亮片段
   reason: string;    // 匹配理由（开发调试：各路排名 + 原始分）
+  weak: boolean;     // true = 语义无清晰边界，仅弱相关兜底（角标不显示匹配度%）
 }
 
 const photos = ref<Photo[]>([]);
@@ -279,39 +281,25 @@ async function doSearch() {
       .filter((r): r is PromiseFulfilledResult<{ word: string; hits: TextHit[] }> => r.status === "fulfilled")
       .map((r) => r.value);
 
-    // 语义路两段式处理：
-    // ① 区分度检测：榜首与第 4 名几乎无落差（<0.025）= CLIP 给任何照片的分都
-    //    差不多（实测晚霞风景照搜「艺考」也能得 0.41 排前三）→ 语义证据整体
-    //    不可信，直接丢弃，文字路主导结果；
-    // ② 正常查询：相对断点截断——跌破榜首 88% 即切（榜首低的查询自动少切，
-    //    不是绝对硬阈值），切掉弱相关大尾巴。
-    let semCut = 0;
-    let semDropped = false;
-    if (semHits && semHits.length > 1) {
-      const topScore = semHits[0].score;
-      const refScore = semHits[Math.min(3, semHits.length - 1)].score;
-      if (topScore - refScore < 0.025) {
-        semDropped = true;
-        semCut = 0;
-      } else {
-        semCut = semHits.length;
-        for (let i = 1; i < semHits.length; i++) {
-          if (semHits[i].score / topScore < 0.88) {
-            semCut = i;
-            break;
-          }
-        }
-      }
-    }
-    const semList = semHits?.slice(0, semCut) ?? [];
+    // 语义路：按「断崖」判定该保留几张（规则与实测数据见 searchRank.ts）。
+    // 旧实现是「跌破榜首 88% 截断」+「top1-top4 落差 <0.025 视为无区分度」，
+    // 两者都是相对判据，在窄带分布上等于没设：实测搜「猫」榜首 0.3972，
+    // 88% = 0.3495，而噪声底噪本身就有 0.35 → 23 张无关图照样通过；同一个库
+    // 搜「狗」却因落差只有 0.0035 被整段丢弃。同样"库里没有"的概念，处理相反。
+    const cut = kneeCut(semHits?.map((h) => h.score) ?? []);
+    // 已有文字/文件名命中（强证据）时，弱相关语义只会把无关图混进来 → 整段丢弃。
+    const semWeakDropped = cut.weak && (textHits.length > 0 || nameHits.length > 0);
+    const semWeak = cut.weak && !semWeakDropped;
+    const semList = semWeakDropped ? [] : (semHits?.slice(0, cut.count) ?? []);
 
     // RRF 融合：每个列表按排名贡献 weight/(60+rank)，同张照片多路命中分数叠加。
     // 权重：文件名 1.5 > 文字主词 1.2 > 语义 1.0 > 扩展词 0.5。
-    // 语义动态降权：文字主词已有命中（=确定包含该词的强证据）时，语义降到 0.3——
-    // 实测搜「有限公司」文字正确命中 4 张，而语义 Top8 混入 3 张无关的
-    // 「酒店收货商品打包图」，同权会让噪声挤进结果。纯语义查询（无文字命中，
-    // 如「海边日落」）时语义才以 1.0 主导。
-    const semWeight = textHits.length > 0 ? 0.3 : 1.0;
+    // 语义不再因"文字已命中"而整体降权：那条 0.3 的降权是为压住语义 Top40 的
+    // 噪声尾巴（「有限公司」实测混入无关图），现在尾巴已由断崖截断处理，再降权
+    // 反而把真正的答案压下去——搜「猫」时唯一的猫会被那张"把狗标成猫"的截图
+    // 压到 25%，视觉上像判错了。弱相关结果在"已有文字命中"时已被整段丢弃，
+    // 不存在"弱语义挤进文字结果"的问题。
+    const semWeight = 1.0;
     const fused = new Map<string, { score: number; sources: Set<string>; snippet: string; reasons: string[] }>();
     const bump = (photoId: string, rank: number, tag: string, label: string, weight: number, detail: string, snippet?: string) => {
       const e = fused.get(photoId) ?? { score: 0, sources: new Set<string>(), snippet: "", reasons: [] };
@@ -322,7 +310,7 @@ async function doSearch() {
       fused.set(photoId, e);
     };
     semList.forEach((h, i) =>
-      bump(h.photoId, i, "语义", "语义", semWeight, `余弦${h.score.toFixed(3)}${semWeight < 1 ? "(文字已命中,降权)" : ""}`)
+      bump(h.photoId, i, "语义", "语义", semWeight, `余弦${h.score.toFixed(3)}`)
     );
     textHits.forEach((h, i) => bump(h.photoId, i, "文字", "文字", 1.2, `fts${h.score.toFixed(2)}`, h.snippet));
     nameHits.forEach((h, i) => bump(h.photoId, i, "文件名", "文件名", 1.5, "文件名匹配"));
@@ -334,6 +322,8 @@ async function doSearch() {
     const byId = new Map(photos.value.map((p) => [p.id, p]));
     const ranked = [...fused.entries()].sort((a, b) => b[1].score - a[1].score);
     const top = ranked[0]?.[1].score ?? 0;
+    // 弱相关标记只作用于"仅由弱相关语义命中"的照片；同时有文字/文件名命中的不算弱。
+    const weakIds = new Set(semWeak ? semList.map((h) => h.photoId) : []);
     searchResults.value = ranked
       .map(([id, e]) => {
         const photo = byId.get(id);
@@ -344,6 +334,7 @@ async function doSearch() {
           sources: [...e.sources],
           snippet: e.snippet,
           reason: e.reasons.join(" · "),
+          weak: weakIds.has(id) && e.sources.size === 1,
         };
       })
       .filter((r): r is UnifiedResult => !!r);
@@ -351,9 +342,11 @@ async function doSearch() {
     await loadThumbs(searchResults.value.map((r) => r.photo.id));
     const semPart = !modelStatus.value?.loaded
       ? "语义未就绪"
-      : semDropped
-        ? "语义弃用(无区分度)"
-        : `语义 ${semList.length}`;
+      : semWeakDropped
+        ? "语义弃用(已有文字命中)"
+        : semWeak
+          ? `语义弱相关 ${semList.length}`
+          : `语义 ${semList.length}`;
     message.value = searchResults.value.length
       ? `找到 ${searchResults.value.length} 张（${semPart} · 文字 ${textHits.length}）`
       : "没有匹配的照片";
@@ -758,9 +751,10 @@ onBeforeUnmount(() => {
                 :alt="photo.name"
               />
               <div v-else class="thumb-placeholder">{{ photo.width ? `${photo.width}×${photo.height}` : "暂无缩略图" }}</div>
-              <!-- 统一搜索命中：综合匹配度% + 来源标签（语义/文字） -->
-              <span v-if="photo.score !== undefined" class="score-badge">
-                {{ photo.score }}%<em v-if="resultOf(photo.id)" class="source-tag">{{ resultOf(photo.id)?.sources.join("+") }}</em>
+              <!-- 统一搜索命中：综合匹配度% + 来源标签（语义/文字）。
+                   语义无清晰边界（弱相关）时不显示百分比，避免把噪声包装成"匹配"。 -->
+              <span v-if="photo.score !== undefined" class="score-badge" :class="{ weak: resultOf(photo.id)?.weak }">
+                {{ resultOf(photo.id)?.weak ? "弱相关" : `${photo.score}%` }}<em v-if="resultOf(photo.id)" class="source-tag">{{ resultOf(photo.id)?.sources.join("+") }}</em>
               </span>
             </div>
             <div class="card-meta">
@@ -946,6 +940,12 @@ body { margin: 0; }
   padding: 2px 7px; border-radius: 10px;
   background: rgba(30, 36, 50, 0.72); color: #fff;
   font-size: 11px; line-height: 1.4; pointer-events: none;
+}
+/* 弱相关：语义无清晰边界，改用描边样式，视觉上与"确认匹配"区分开 */
+.score-badge.weak {
+  background: rgba(30, 36, 50, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  color: #f0f2f6;
 }
 .score-badge .source-tag {
   font-style: normal; margin-left: 4px; padding-left: 5px;
