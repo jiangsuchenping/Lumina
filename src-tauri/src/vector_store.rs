@@ -9,7 +9,10 @@
 use serde::Serialize;
 
 /// 检索结果。
+// rename_all 与前端 App.vue 的 `interface SearchHit { photoId; score }` 契约一致，
+// 缺了它 photo_id 会序列化成 snake_case，前端读到 undefined（见 STATUS.md 已知坑）。
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchHit {
     pub photo_id: String,
     pub score: f32,
@@ -274,6 +277,19 @@ mod tests {
 
     fn rec(id: &str, v: Vec<f32>) -> VecRecord {
         VecRecord { photo_id: id.to_string(), vector: v }
+    }
+
+    #[test]
+    fn search_hit_json_keys_match_frontend_contract() {
+        // 前端 App.vue 依赖 camelCase 键名（photoId），缺 rename_all 会导致
+        // 搜索结果一张卡片都不渲染（键名断裂只有运行时才暴露，vue-tsc 查不出）。
+        let hit = SearchHit { photo_id: "p1".into(), score: 0.9 };
+        let v = serde_json::to_value(&hit).unwrap();
+        assert_eq!(
+            v.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["photoId", "score"],
+            "SearchHit JSON 键名必须与前端 interface SearchHit 一致"
+        );
     }
 
     #[test]

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// CN-CLIP ViT-B/16 ONNX 模型版本标识（写入 embeddings.model_version）。
-pub const CLIP_MODEL_VERSION: &str = "cn-clip-vit-b16-onnx-v1";
+/// v2：图像预处理改为短边缩放 + 中心裁剪（v1 为 resize_exact 压扁失真），
+/// 升版本即自动全量重建向量（索引可抛弃原则）。
+pub const CLIP_MODEL_VERSION: &str = "cn-clip-vit-b16-onnx-v2-preproc2";
 
 /// 模型来源仓库（用于可追溯性）。
 pub const MODEL_REPO: &str = "felixdu/chinese-clip-vit-base-patch16-onnx";

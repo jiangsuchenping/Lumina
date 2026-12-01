@@ -14,7 +14,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# protocol-asset：asset protocol 允许前端 <img> 直接读原图文件（原图查看器用）
+tauri = { version = "2", features = ["protocol-asset"] }
 # 原生目录选择对话框（MIT/Apache-2.0，Tauri 官方插件）
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

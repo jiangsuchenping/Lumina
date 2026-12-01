@@ -4,7 +4,8 @@
 //! - 加载前强制 SHA256 校验（model_registry），不符拒绝加载 —— 项目红线。
 //! - 用 ort 2.0 load-dynamic：运行时加载 onnxruntime.dll，构建期不联网。
 //! - 模型输入输出名运行时探测（不同转换工具命名不同），不硬编码。
-//! - 图像预处理：resize 224x224（BICUBIC）+ CLIP mean/std 归一化 + NCHW。
+//! - 图像预处理：短边缩放到 224（保宽高比）+ 中心裁剪 224x224（CN-CLIP 标准）
+//!   + CLIP mean/std 归一化 + NCHW。
 //! - 文本预处理：WordPiece(vocab.txt) + [CLS]...[SEP] + 补齐到 52（CLIP 上下文长度）。
 
 use crate::model_registry::{self, ModelStatus};
@@ -25,6 +26,9 @@ const CLIP_STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
 const IMAGE_SIZE: u32 = 224;
 const MAX_TEXT_LEN: usize = 52;
 pub const EMBED_DIM: usize = 512;
+/// 推理线程数：ort 默认吃满全部逻辑核（本机 22 核），批量索引时整机卡顿、
+/// 界面无响应。限到 8 留余量给系统与 WebView，单张略慢但后台跑不阻塞交互。
+const INFERENCE_THREADS: usize = 8;
 
 /// 已加载的 CLIP 模型（两个 Session + tokenizer），Arc 共享给多线程。
 pub struct ClipModel {
@@ -58,10 +62,14 @@ impl ClipModel {
 
         let vision = Session::builder(env)
             .map_err(|e| format!("创建视觉会话失败: {}", e))?
+            .with_intra_threads(INFERENCE_THREADS)
+            .map_err(|e| format!("设置推理线程数失败: {}", e))?
             .commit_from_file(&vision_path)
             .map_err(|e| format!("加载视觉模型失败: {}", e))?;
         let text = Session::builder(env)
             .map_err(|e| format!("创建文本会话失败: {}", e))?
+            .with_intra_threads(INFERENCE_THREADS)
+            .map_err(|e| format!("设置推理线程数失败: {}", e))?
             .commit_from_file(&text_path)
             .map_err(|e| format!("加载文本模型失败: {}", e))?;
 
@@ -84,8 +92,21 @@ impl ClipModel {
     /// 图像 → 512 维归一化向量。
     pub fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
         let img = image::open(path).map_err(|e| format!("无法读取图片 {}: {}", path.display(), e))?;
-        let resized = img.resize_exact(IMAGE_SIZE, IMAGE_SIZE, image::imageops::FilterType::Triangle);
-        let rgb = resized.to_rgb8();
+        // CN-CLIP 标准预处理：短边缩放到 224（保宽高比），再中心裁剪 224x224。
+        // 之前用 resize_exact 硬拉正方形会压扁横竖幅照片，特征严重失真。
+        let (w, h) = (img.width(), img.height());
+        let scale = if w < h {
+            IMAGE_SIZE as f32 / w as f32
+        } else {
+            IMAGE_SIZE as f32 / h as f32
+        };
+        let new_w = ((w as f32 * scale).round() as u32).max(IMAGE_SIZE);
+        let new_h = ((h as f32 * scale).round() as u32).max(IMAGE_SIZE);
+        let resized = img.resize(new_w, new_h, image::imageops::FilterType::Triangle);
+        let x0 = resized.width().saturating_sub(IMAGE_SIZE) / 2;
+        let y0 = resized.height().saturating_sub(IMAGE_SIZE) / 2;
+        let cropped = image::imageops::crop_imm(&resized, x0, y0, IMAGE_SIZE, IMAGE_SIZE);
+        let rgb = image::DynamicImage::ImageRgba8(cropped.to_image()).to_rgb8();
 
         // HWC u8 → NCHW f32，并做 CLIP mean/std 归一化
         let mut arr = Array4::<f32>::zeros((1, 3, IMAGE_SIZE as usize, IMAGE_SIZE as usize));

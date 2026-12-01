@@ -136,12 +136,17 @@ impl FaceEngine {
             &model_registry::face_rec_expected(),
         )?;
 
+        // 推理线程限 4：人脸模型小，4 线程够用；不限会把全部逻辑核吃满拖卡界面。
         let detector = Session::builder(env)
             .map_err(|e| format!("创建人脸检测会话失败: {}", e))?
+            .with_intra_threads(4)
+            .map_err(|e| format!("设置推理线程数失败: {}", e))?
             .commit_from_file(dir.join("face_detection_yunet_2023mar.onnx"))
             .map_err(|e| format!("加载人脸检测模型失败: {}", e))?;
         let recognizer = Session::builder(env)
             .map_err(|e| format!("创建人脸识别会话失败: {}", e))?
+            .with_intra_threads(4)
+            .map_err(|e| format!("设置推理线程数失败: {}", e))?
             .commit_from_file(dir.join("face_recognition_sface_2021dec.onnx"))
             .map_err(|e| format!("加载人脸识别模型失败: {}", e))?;
 

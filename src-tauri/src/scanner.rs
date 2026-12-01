@@ -136,6 +136,12 @@ fn index_one(
         .optional()
         .map_err(|e| e.to_string())?;
     if unchanged == Some(size) {
+        // 文件仍在（本次扫描已见到）：重置 is_missing，保证 mark_missing_files
+        // 只把真正消失的文件标为缺失（快路径跳过的文件不会走下面的 ON CONFLICT 分支）
+        let _ = conn.execute(
+            "UPDATE files SET is_missing=0 WHERE path=?1",
+            params![path_str],
+        );
         return Ok(false);
     }
 
@@ -207,10 +213,10 @@ fn index_one(
 
     tx.commit().map_err(|e| e.to_string())?;
 
-    // 缩略图在事务外生成（IO 密集，不阻塞 DB 锁）；失败不影响入库
+    // 缩略图在事务外生成（IO 密集，不阻塞 DB 锁）；生成成功才写记录，
+    // 失败不写（避免 DB 谎报"有缩略图"导致前端永远拿不到文件）
     let thumb_path = thumb_dir.join(format!("{}.jpg", photo_id));
-    if !thumb_path.exists() {
-        let _ = engine.generate(path, &thumb_path, 400);
+    if !thumb_path.exists() && engine.generate(path, &thumb_path, 400).is_ok() {
         let _ = conn.execute(
             "INSERT OR REPLACE INTO thumbnails (photo_id, size, path, generated_at) \
              VALUES (?1, 'medium', ?2, ?3)",

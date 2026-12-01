@@ -4,7 +4,7 @@
 > 每次完成一个阶段或做出重要决策，必须更新本文件。权威进度以本文件为准，不靠聊天记录。
 > **注意**：`CLAUDE.md` 通过 `@AGENTS.md` 导入，内容在会话启动时加载一次。会话中途若本文件被更新，需重开会话才能拿到最新进度。
 
-**最后更新**：2026-11-30 16:52
+**最后更新**：2026-12-01
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## 一句话现状
 
-**阶段 0~4 已完成并实测通过。产品核心链路：添加目录 → 扫描 → 缩略图网格浏览 → 语义搜图（CN-CLIP）→ 图片内文字检索（PP-OCRv5 + FTS5 bigram）→ 人物相册（YuNet + SFace + 增量 DBSCAN）。下一步是阶段 5：任务与稳定性。**
+**阶段 0~4 已完成并实测通过。产品核心链路：添加目录 → 扫描 → 缩略图网格浏览 → 统一搜索（语义 CN-CLIP + 图片内文字 OCR/FTS5 RRF 融合）→ 人物相册（YuNet + SFace + 增量 DBSCAN）。模型加载/向量化/OCR 全后台自动化，无手动按钮。下一步是阶段 5：任务与稳定性。**
 
 ## 已完成（✅）
 
@@ -66,6 +66,9 @@
 | **阶段 4 模型分发** | `scripts/download-models.sh` + `download-face-fixtures.sh` | 人脸模型 SHA256 强校验 + E2E 素材自动下载（14 个，肖像不入 git） |
 | **阶段 4 实机取证** | `scripts/capture_window.py` | DPI-aware 抓窗 + 颜色段分析；**人物相册面板、启用/停用二次确认弹窗均已在真机逐帧取证** |
 | **阶段 4 依赖对齐** | `package.json` | `@tauri-apps/api` 钉 `~2.12.5` 对齐 Rust `tauri 2.12.7`（原先 `^2.13.0` 与 crate major.minor 不符，CLI 拒绝启动） |
+| **检索体验重构（2026-12-01）** | `clip.rs` + `model_registry.rs` + `App.vue` | ① 修图像预处理失真（resize_exact 硬拉正方形 → 短边缩放+中心裁剪，CN-CLIP 标准）；② CLIP 版本 bump v2 → 按版本自动全量重建向量（264/264 实测）；③ 删 4 个手动按钮，onMounted 后台自动链（加载模型→向量化→OCR 建索引）+ 扫描后补量索引；④ 统一搜索：一个输入框语义+文字并行，RRF(k=60) 融合，卡片角标 = 综合匹配度%（榜首 100%）+ 语义/文字来源标签 |
+| **卡死+混乱修复 / 人脸开关持久化（2026-12-01 第二轮）** | `clip.rs` + `App.vue` + `commands.rs` + `FaceAlbum.vue` | ① CLIP 推理限线程 8（原默认吃满 22 核 → 索引期间界面卡死）；② 语义路相对断点截断（跌破榜首 88% 切弱尾巴）+ 文字 RRF 权重 0.6（不相关截图不再混入）；③ 人脸开关持久化到 settings 表：首次启用确认、之后记住状态重启不再弹窗，停用（删数据）仍确认，已启用时自动后台加载人脸模型 |
+| **体验重构第三轮（2026-12-01，用户反馈驱动）** | `face.rs` + `commands.rs` + `App.vue` + `FaceAlbum.vue` + `tauri.conf.json` | ① **人脸全自动、零门槛**：默认自动启用（settings 无记录即启用），启动链自动 加载模型→face_photos→三轮聚类，删掉启用按钮与启用确认弹窗（用户两次抱怨确认烦）；停用（删数据）保留确认，停用后可一键重新启用；人脸 ort Session 限线程 4；② **文字 RRF 权重 0.6→1.2**：实测证明上一轮调低是反的——搜「艺考」文字命中的截图正是目标，语义 Top1 却是不相干照片，截图库文字证据强于语义；③ **原图查看器**：点卡片放大看原图（asset protocol 直读文件，不经 IPC 复制），左右切换、ESC 关闭 |
 
 ## 未完成 / 下一步（⬜）
 
@@ -176,7 +179,9 @@
 - **⚠️ 抓图必须 DPI-aware，否则会把「截图被裁」误判成「页面溢出」**：从 **DPI-unaware** 进程（多数 Python 脚本）调 `GetWindowRect`/`CreateCompatibleBitmap` 拿到的是**虚拟化逻辑坐标**，而 `PrintWindow` 画的是**物理像素** → 位图比内容小 1/dpr（125% 缩放下小 20%），截图右侧被齐刷刷切掉一条。阶段 4 据此误判「人物相册面板横向溢出」，差点去改 CSS —— 实为脚本自身问题，布局本来就正常。**判据**：截图里侧栏 CSS 宽 300px 实测 374px（≈dpr 1.25）即为踩坑。已固化 `scripts/capture_window.py`（脚本第一件事就是 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`），**实机取证一律用它**。
 - **实机点击的屏幕坐标必须「当帧重算」**：窗口位置/客户区尺寸会变（重启后 origin 从 (192,153) 变 (64,64)）。用旧 origin + 新截图坐标换算，会把点击落到别的元素上 —— 阶段 4 曾因此「误以为点一次就启用了人脸识别」。**纪律**：截图 → 读 origin → 换算 → 点击，四步必须在同一轮里完成；origin 与截图不同源就不要点。
 - **二次确认红线已在真机逐条验过（阶段 4 收尾）**：临时埋点实测事件时序 = `GATE BUTTON clicked → open=true → CONFIRM BUTTON CLICKED → applyEnable() → open=false`；点「取消」只有 `open=false`，**不触发 applyEnable、不改任何状态**；Esc / 点遮罩同样视为未确认。服务端 `set_face_enabled` 的 `confirm=true` 是第二道保险（`confirm=false` 直接报错）。**这是红线的验收证据，不要因为"看起来多余"就删掉前端弹窗。**
-- **启用/停用状态不跨进程持久化**：重启应用后 `enabled` 回到 false（重新走二次确认），符合"每次启用都要确认"的红线语义。
+- **人脸开关已改为持久化设置项（2026-12-01 依用户要求，覆盖旧语义）**：旧设计"每次启动都重新二次确认"被用户否决（体验差）。**第三轮进一步升级为默认自动启用**：settings 无记录即启用（`unwrap_or(true)`），启动链自动 加载模型→识别→聚类，**无启用按钮、无启用确认弹窗**；唯一保留的确认是「停用并清除数据」（删数据红线）。用户显式停用过（settings=false）则保持停用，相册里可一键重新启用（不弹窗）。`set_face_enabled(enabled=true)` 的服务端 `confirm` 兜底保留，前端直接传 true。
+- **⚠️ Tauri asset protocol 必须同时开 feature 和 CSP**：前端 `<img>` 要直接读本地原图文件，需要三件套——① `Cargo.toml` 的 tauri 依赖加 `features = ["protocol-asset"]`（**不加编译直接失败**，build script 报 "tauri dependency features does not match the allowlist"）；② `tauri.conf.json` 的 `security.assetProtocol = { enable: true, scope: ["**"] }`；③ CSP `img-src` 加 `asset: http://asset.localhost`。前端用 `convertFileSrc(path)` 生成 URL。单机本地工具 scope 用 `**` 可接受（原图目录由用户任意添加，无法穷举白名单）。
+- **RRF 权重方向性教训（2026-12-01 修正）**：第一版语义 1.0/文字 1.0 → 语义 40 条尾巴淹没文字命中；第二轮调成文字 0.6 是**反向优化**——实测搜「艺考」时文字命中的截图正是用户要的（OCR"含该字"对截图库是强证据），语义 Top1 反而是不相干照片。定稿语义 1.0/**文字 1.2** + 语义路相对断点截断。**教训：融合权重要用真实查询的用户预期校准，不要凭"语义通常更强"的直觉定**。
 - **`@tauri-apps/api` 的 npm 版本必须与 Rust `tauri` crate 同 major.minor**：CLI 会校验并报 "Found version mismatched Tauri packages"，应用直接起不来。本项目 Rust 侧锁 `tauri 2.12.7`，故 npm 侧钉 `~2.12.5`（npm 上 2.12.x 只到 2.12.5，下一个就是 2.13.0）。**想把 Rust 升到 2.13.0 需连带升 `tauri-plugin-dialog`** —— 它把 `tauri-utils` 锁在 `~2.10.4`，与 `tauri 2.13.0` 要求的 `~2.11.0` 冲突，属跨阶段依赖变更，勿顺手改。
 
 ### 阶段 4 收尾 / 实机缩略图排查（本轮新增）
@@ -189,3 +194,22 @@
 - **EXIF 时间戳脏数据会污染前端年份导航**：个别文件 EXIF `DateTimeOriginal` 取出来是 `'"2026-03-0T 11:14:3'`（带引号 + 残缺日期），`normalize_datetime` 原本只查长度 ≥19 就放行 → 脏值原样入库，前端 `slice(0,4)` 取到 `"202` 显示在年份 tab 上。**修法双保险**：① `exif_reader::normalize_datetime` 严格校验 EXIF 定长形 `YYYY:MM:DD HH:MM:SS`（逐字符数字校验 + 定长 19，拒带引号/残缺/带时区），非法返回 `None` 走 `now_iso()` 兜底；② 前端 `years` computed 只收前 4 位为纯数字的年份。历史脏行已用临时脚本清掉并按 scanner 语义（EXIF 命中→ISO，否则→UTC now）回填，脏值归 0。
 - **实机验证前必须重新 `cargo build`**：`cargo test` 只编译 test profile，`target/debug/lumina.exe` 是旧的；实机看效果前先 `npm run tauri build` 出 release exe 并 `taskkill lumina.exe` 释放文件锁（否则报 "failed to remove file / 拒绝访问"）。
 - **release exe 双击报「localhost 拒绝连接」= 没嵌前端**：`cargo build`（无论 debug/release）在 `tauri.conf.json` 同时有 `devUrl` 与 `frontendDist` 时**优先连 `devUrl`（localhost:5173）**；只有 `npm run tauri build`（内部临时把 devUrl 置空再编译）才强制嵌入 `frontendDist`。要双击即跑的 exe 必须走 `npm run tauri build` → `src-tauri/target/release/lumina.exe`。
+- **⚠️ `image::open` 按扩展名选解码器，扩展名与真实格式互换的文件会解码失败（2026-12-01 修复）**：实测下载目录里有 `.jpeg` 实为 PNG（魔数 `89504E47`）、`.png` 实为 JPEG（魔数 `FFD8FF`）的文件，`image::open` 直接解码失败 → 缩略图没生成；且当时 scanner 是 `let _ = generate(...)` 吞错误后**无条件写 `thumbnails` 记录** → DB 谎报"有缩略图"，前端 `read_thumbnail` 报错、卡片永远占位灰块（266 张里缺 2 张）。**修法三处**：① `thumbnail.rs` 改 `ImageReader::with_guessed_format()` 按内容魔数探测（新增回归测试 `decodes_by_content_not_extension`）；② `scanner.rs` 生成成功才写 `thumbnails` 记录；③ `scanner.rs` 快路径命中时补 `UPDATE files SET is_missing=0`——否则快路径跳过的文件永远不重置缺失标记，`mark_missing_files` 把全库标成 `is_missing=1`（实测 266/266 全为 1）。历史脏数据已用脚本直接补齐（缩略图文件 + is_missing 归 0）。
+- **沙箱环境跑 `cargo test` 会误报 scanner 3 个 teardown 失败**：`remove_dir_all` 报 `DirectoryNotEmpty`（os error 145）——命令沙箱把测试进程的删除操作重定向到回收站所致，**非代码 bug**（git stash 基线同样失败）。验证测试用非沙箱模式跑，实测 76 单测 + 13 集成全绿。
+- **⚠️ 搜索结果结构体漏 `#[serde(rename_all = "camelCase")]` → 实机搜索一张卡片都不显示（2026-12-01 修复）**：`vector_store::SearchHit` 与 `ocr_store::TextSearchHit` 序列化成 `photo_id`（snake_case），前端读 `photoId` 得 `undefined` → `filteredPhotos` 全被过滤 + `loadThumbs` 全失败 → 空状态页面，只有「找到 N 张」提示正常（取自 `hits.length`）。**语义/文字搜索在实机 GUI 上从未真正显示过结果**——阶段 2/3 的 E2E 是 Rust 侧断言，JSON 键名断裂测不出来，vue-tsc 也查不出（前端接口是手写泛型）。**修法**：两个结构体补 `rename_all`，并各加一个契约测试断言 JSON 键名集合与前端 interface 一致（仿 `face_store` 的 contract test）。教训重申：**后端返回给前端的每个结构体都要 `rename_all = "camelCase"` + 契约测试，缺一个就静默坏一个功能**。
+- **语义检索"找到 40 张但不准"（2026-12-01 定稿：排序 + 分数展示，无硬阈值）**：前端写死 `topK: 40`、后端按余弦降序返回 → 任何查询固定返回 topK 张，排名尾部会混入弱相关照片（CLIP 余弦只保证排序，不保证"相关"）。**实测「艺考」对 264 张真实向量的分布**：0.26~0.43 连续分布、没有天然分界线，Top-1 0.43 命中「江苏2027艺考3处变化.png」；0.30~0.37 是弱相关大尾巴（150+ 张）。曾加过 `SEMANTIC_MIN_SCORE = 0.38` 硬阈值，用户实测后决定撤掉，**定稿为：按分数降序 + 前端卡片右上角显示相似度百分比徽标**，由用户按分数自行判断；若日后要过滤，分布数据在此可直取。**调优方法**：写临时 Rust 测试加载真实模型（`ClipModel::load(data_dir, ort_env)`，data_dir 直接传应用数据目录，**不要设 LUMINA_MODELS_DIR**——它指向的是 `cn-clip-b16` 这一层而非 `models/`）+ 读运行时 `lumina.db` 的 embeddings 表算余弦，看直方图定阈值。**文字截图类内容 CLIP 区分度天然偏弱**，此类检索引导用户用「文字」模式（OCR + FTS5）更准。
+
+### 检索体验重构新增（2026-12-01）
+
+- **⚠️ CLIP 图像预处理必须"短边缩放 + 中心裁剪"，不能用 `resize_exact` 硬拉正方形**：原实现 `resize_exact(224,224)` 把横竖幅照片压扁，主体比例失真 → 特征向量质量差，是"语义搜索不准"的根因之一。CN-CLIP 官方预处理 = 短边缩放到 224（保宽高比）+ 中心裁剪 224×224。实现注意：`imageops::crop_imm` 返回 `SubImage`，`to_image()` 得到 `ImageBuffer<Rgba<u8>>`，**没有 `to_rgb8()` 方法**，要经 `DynamicImage::ImageRgba8(buf).to_rgb8()` 中转。缩放目标尺寸要 `.max(IMAGE_SIZE)` 兜底（极端宽高比四舍五入可能差 1px，否则 crop 越界 panic）。
+- **⚠️ embeddings 按 (photo_id, model_version) 区分，预处理/模型变更必须 bump `CLIP_MODEL_VERSION`**：`embed_photos` 只处理缺当前版本的行，改版本号即自动全量重建（索引可抛弃原则的落地机制）。本次 bump 到 `cn-clip-vit-b16-onnx-v2-preproc2`，实测 264 张自动重建；旧 v1 行留着无害（~500KB），不主动删。
+- **⚠️ AI 后台进程验证：命令执行器会连坐杀掉 Start-Process 启动的进程树**：在 Trae/Claude 等 AI 工具的 Shell 里 `Start-Process lumina.exe` 后，**命令一结束子进程就被清理**（表现为"应用静默退出、后台索引卡在半路"——实测 v2 卡在 104/264，无 panic、无 WER 崩溃事件，极易误判成代码 bug）。**判据**：进程消失时间与 AI 命令结束时间吻合 + 无崩溃日志。**正确做法**：用 WMI 启动脱离进程树：`Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='...exe'}`（实测脱离后后台链完整跑完）。排查顺序：先查 stderr 日志 → Windows 事件日志（Id 1000/1001）→ 再怀疑进程树连坐。
+- **后台全自动索引链（无手动按钮）**：`App.vue` onMounted → `runAutoPipeline()`：load_model → embed_photos → load_ocr_model → ocr_photos；模型文件缺失（ready=false）时跳过该链并提示；扫描完成后 `autoIndexNewPhotos()` 补量索引。侧栏状态文字（模型加载中…/后台索引中…/● 语义就绪）代替原按钮。**手动按钮已删，不要加回来**；若要手动触发排查，走 Rust 侧命令行或临时测试。
+- **统一搜索 RRF 融合设计（2026-12-01 定稿）**：一个输入框同时调 `search_text {topK:40}` + `search_text_in_image {limit:60}`，RRF 融合 score = Σ 1/(60+rank)，k=60；前端归一化为"综合匹配度%"（榜首 100%），卡片角标 = 匹配度% + 来源标签（语义/文字），文字命中保留 snippet 高亮。语义模型未就绪时 `Promise.allSettled` 降级只出文字命中并提示。**不要把两路分数直接相加显示**（余弦与 FTS 相关度量纲不同，必须 RRF）。
+- **v2 重建后「艺考」实测**：264 条全量重建完成，Top-8 = 0.407~0.427（微信图片类真实照片居前，「江苏2027艺考3处变化.png」0.407 进 Top-8）。分数仍连续无分界（CLIP 对文字截图区分度天然弱），继续"排序 + 匹配度展示、无硬阈值"的定稿方案，文字命中由 RRF 融合补位。
+
+### 界面卡死 + 搜索结果混乱修复（2026-12-01 第二轮，用户实测反馈）
+
+- **⚠️ ort Session 默认吃满全部逻辑核 → 批量索引期间整机卡顿、界面无响应**：本机 22 逻辑核，CLIP ViT-B/16 推理默认全核连跑几分钟，WebView2 抢不到 CPU → 用户实测"仅索引期间卡、跑完恢复"。**修法**：clip.rs 两个 Session 都 `with_intra_threads(8)`（`INFERENCE_THREADS` 常量），留核给系统与界面。OCR（rapidocr-core）默认 `intra_threads=1` 不是满载源，无需动。**教训**：桌面应用里的 ONNX 推理必须显式限线程数，ort 的默认值是按服务器批处理场景设计的。
+- **搜索结果"混进不相关截图"的根因是语义 topK=40 的弱相关尾巴，不是文字命中**：数据取证——搜「艺考」时 OCR 库含「艺考」的只有 1 张（截图正是高相关），而语义路 topK=40 把 0.37 以下的弱相关大尾巴（实测 150+ 张里前 40 名）全拉进来，且归一化后第 40 名还显示 ~70% 匹配度，视觉上无法分辨。**修法：相对断点截断**——分数跌破榜首 88% 即截断（榜首分数低的查询自动少切，**不是绝对硬阈值**，与被撤掉的 `SEMANTIC_MIN_SCORE=0.38` 有本质区别）；同时文字命中 RRF 权重降为 0.6（"含该字"证据弱于内容语义匹配）。**若日后调断点系数**：改 App.vue doSearch 里的 `0.88`，分布数据见上一条「艺考」实测记录。
+- **临时验证测试的复用模板**：验证真实模型改动时，写 `tests/tmp_*.rs`（data_dir 直接传 `C:\Users\chenp\AppData\Roaming\com.lumina.photo`，只读打开运行时 lumina.db），跑完即删、不入库——本轮两次使用均有效（v2 排序验证 / 限线程加载验证）。

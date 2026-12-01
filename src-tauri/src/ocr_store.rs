@@ -152,7 +152,10 @@ pub fn write_ocr_doc(
 }
 
 /// 一条全文检索命中结果。
+// rename_all 与前端 App.vue 的 `interface TextHit { photoId; text; snippet; score }` 契约一致，
+// 缺了它 photo_id 会序列化成 snake_case，前端读到 undefined（见 STATUS.md 已知坑）。
 #[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TextSearchHit {
     pub photo_id: String,
     pub text: String,
@@ -298,6 +301,26 @@ mod tests {
             full_text: text.to_string(),
             mean_score: 0.99,
         }
+    }
+
+    #[test]
+    fn text_search_hit_json_keys_match_frontend_contract() {
+        // 前端 App.vue 依赖 camelCase 键名（photoId/snippet），缺 rename_all 会导致
+        // 文字检索结果一张卡片都不渲染（键名断裂只有运行时才暴露，vue-tsc 查不出）。
+        let hit = TextSearchHit {
+            photo_id: "p1".into(),
+            text: "全文".into(),
+            snippet: "<b>全文</b>".into(),
+            score: 1.0,
+        };
+        let v = serde_json::to_value(&hit).unwrap();
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["photoId", "score", "snippet", "text"],
+            "TextSearchHit JSON 键名必须与前端 interface TextHit 一致"
+        );
     }
 
     #[test]

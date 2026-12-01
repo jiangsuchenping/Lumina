@@ -65,8 +65,9 @@ const expandedId = ref<string | null>(null);
 const busy = ref("");
 const progress = ref({ done: 0, total: 0 });
 
-// 二次确认弹窗状态：null=不显示；enable=启用；disable=停用并删除数据
-const confirmKind = ref<"enable" | "disable" | null>(null);
+// 二次确认弹窗状态：null=不显示；disable=停用并删除数据（唯一保留的确认点：
+// 停用会删全部人脸数据。启用人脸不再弹窗——默认自动启用，2026-12-01 依用户要求）
+const confirmKind = ref<"disable" | null>(null);
 
 // 改归属弹窗：目标人脸
 const reassignTarget = ref<FaceMember | null>(null);
@@ -77,7 +78,7 @@ const persons = computed(() => album.value?.persons ?? []);
 const unassigned = computed(() => album.value?.unassigned ?? []);
 
 const stateText = computed(() => {
-  if (!enabled.value) return "人脸识别未启用";
+  if (!enabled.value) return "人脸识别已停用";
   if (!status.value?.ready) return "人脸模型未就绪";
   if (!status.value?.loaded) return "人脸模型未加载";
   return `已启用 · ${status.value.faceCount} 张人脸 · ${status.value.personCount} 个人物簇`;
@@ -123,7 +124,7 @@ async function refreshStatus() {
   }
 }
 
-/** 初始化：读取开关状态（默认关闭），并订阅识别进度。 */
+/** 初始化：读取开关状态（持久化，启用过则直接可用），并订阅识别进度。 */
 async function init() {
   try {
     const r = await invoke<{ enabled: boolean }>("get_face_enabled");
@@ -132,7 +133,13 @@ async function init() {
     enabled.value = false;
   }
   await refreshStatus();
-  if (enabled.value) await refreshAlbum();
+  if (enabled.value) {
+    await refreshAlbum();
+    // 启用状态下模型未加载 → 后台自动加载，免去手动点「加载模型」
+    if (status.value?.ready && !status.value?.loaded) {
+      loadModel();
+    }
+  }
 
   unlistenProgress = await listen<{ done: number; total: number; finished?: boolean }>(
     "face-progress",
@@ -152,17 +159,7 @@ onBeforeUnmount(() => {
   if (unlistenProgress) unlistenProgress();
 });
 
-// ===== 二次确认：启用 =====
-
-const enableLines = [
-  "将在**本机离线**对已扫描的照片做人脸检测与特征提取，全程不上传任何照片或特征。",
-  "人脸特征向量（128 维）与人脸位置坐标会写入本地索引数据库，供人物相册分组使用。",
-  "你手动命名、锁定的人物簇会作为人工修正结果保留，重整聚类时不会被自动改动。",
-  "原图**永不移动、永不重命名、永不删除**，索引是可随时重建的衍生数据。",
-  "停用该功能时，将**删除全部人脸数据**（特征、位置、人物簇与命名），此操作不可撤销。",
-];
-
-// ===== 二次确认：停用（删除数据） =====
+// ===== 停用（删除数据）确认 =====
 
 const disableLines = [
   "将**删除全部人脸数据**：人脸特征向量、人脸位置、人物簇分组、你设置的人物名称与锁定状态。",
@@ -171,13 +168,18 @@ const disableLines = [
   "重新启用后需要重新执行「识别照片」与「聚类」才能重建人物相册。",
 ];
 
-async function applyEnable() {
+/** 直接启用人脸识别（无确认弹窗：启用不删数据且默认自动启用，用户已明确要求去掉门槛）。 */
+async function enableFace() {
   try {
     await invoke("set_face_enabled", { enabled: true, confirm: true });
     enabled.value = true;
-    confirmKind.value = null;
-    message.value = "人脸识别已启用。请加载模型后执行「识别照片」。";
+    message.value = "人脸识别已启用，正在后台加载模型并识别...";
     await refreshStatus();
+    // 模型就绪即后台自动加载 + 刷新相册（识别由 App 启动链或手动触发）
+    if (status.value?.ready && !status.value?.loaded) {
+      loadModel();
+    }
+    await refreshAlbum();
   } catch (e) {
     message.value = `启用失败：${e}`;
   }
@@ -375,7 +377,7 @@ function personLabel(person: PersonCluster): string {
       </div>
       <div class="face-actions">
         <template v-if="!enabled">
-          <button class="fbtn primary" @click="confirmKind = 'enable'">启用人脸识别</button>
+          <button class="fbtn primary" @click="enableFace">重新启用人脸识别</button>
         </template>
         <template v-else>
           <button v-if="!status?.loaded" class="fbtn" :disabled="!status?.ready || !!busy" @click="loadModel">
@@ -397,22 +399,19 @@ function personLabel(person: PersonCluster): string {
 
     <div v-if="message" class="face-message">{{ message }}</div>
 
-    <!-- 未启用：隐私说明 + 启用入口 -->
+    <!-- 已停用：说明 + 重新启用入口（不弹确认框） -->
     <div v-if="!enabled" class="face-gate">
-      <div class="gate-icon">🔒</div>
-      <h3>人脸识别默认关闭</h3>
+      <div class="gate-icon">⏸</div>
+      <h3>人脸识别已停用</h3>
       <p>
-        人脸属于高敏感隐私数据。启用后 Lumina 会在这台电脑上离线运行
-        <b>YuNet 人脸检测</b> 与 <b>SFace 人脸识别</b> 模型（均来自 OpenCV 官方模型库，Apache-2.0，可商用），
-        对已扫描的照片提取人脸特征，用于把同一个人的照片聚成人物相册。
+        之前的人脸数据已清除。重新启用后 Lumina 会在这台电脑上离线运行
+        <b>YuNet 人脸检测</b> 与 <b>SFace 人脸识别</b>，重新对已扫描照片提取特征并聚类。
       </p>
       <ul class="gate-points">
         <li>照片与人脸特征<b>全程不出本机</b>，不联网、不上传。</li>
         <li>原图<b>永不移动、永不重命名、永不删除</b>。</li>
-        <li>特征与人物簇写入本地索引库，属于<b>可随时重建的衍生数据</b>。</li>
-        <li>随时可以停用并<b>一键清除全部人脸数据</b>。</li>
       </ul>
-      <button class="fbtn primary big" @click="confirmKind = 'enable'">我了解，启用人脸识别</button>
+      <button class="fbtn primary big" @click="enableFace">重新启用人脸识别</button>
     </div>
 
     <!-- 模型未就绪 -->
@@ -504,17 +503,7 @@ function personLabel(person: PersonCluster): string {
       </section>
     </template>
 
-    <!-- 二次确认：启用 -->
-    <ConfirmDialog
-      :open="confirmKind === 'enable'"
-      title="启用 人脸识别？"
-      :lines="enableLines"
-      confirm-text="我已了解，启用"
-      @confirm="applyEnable"
-      @cancel="confirmKind = null"
-    />
-
-    <!-- 二次确认：停用并删除数据 -->
+    <!-- 二次确认：仅停用（删除数据）保留；启用不再弹窗 -->
     <ConfirmDialog
       :open="confirmKind === 'disable'"
       title="停用 人脸识别并清除数据？"

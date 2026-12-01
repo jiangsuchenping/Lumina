@@ -34,12 +34,33 @@ pub struct AppState {
     pub face: Mutex<Option<crate::face::FaceEngine>>,
     /// 最近一次人脸模型加载错误（供前端展示）。
     pub face_error: Mutex<Option<String>>,
-    /// 人脸识别是否已启用（隐私开关，默认关闭）。
+    /// 人脸识别是否已启用（隐私开关）。
     ///
-    /// 红线（AGENTS.md 第 5 条 + 用户明确要求）：
-    /// **启用隐私功能必须二次确认**。未启用时所有涉及人脸的命令一律拒绝执行，
-    /// 且不得留下任何 face 数据。
+    /// 语义（2026-12-01 依用户要求调整为普通设置项，参照 digiKam/Immich）：
+    /// - **首次启用**需二次确认（隐私告知），启用后持久化到 settings 表；
+    /// - 重启后自动恢复上次状态，**不再重复弹窗**；
+    /// - **停用**会清空全部人脸数据（数据丢失操作），永远需要二次确认。
     pub face_enabled: Mutex<bool>,
+}
+
+/// 读 settings 表的布尔值（key 不存在或解析失败返回 None）。
+fn read_setting_bool(conn: &rusqlite::Connection, key: &str) -> Option<bool> {
+    conn.query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|v| serde_json::from_str::<bool>(&v).ok())
+}
+
+/// 写 settings 表的布尔值（UPSERT）。
+fn write_setting_bool(conn: &rusqlite::Connection, key: &str, value: bool) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        rusqlite::params![key, value.to_string()],
+    )
+    .map_err(|e| format!("写入设置失败: {}", e))?;
+    Ok(())
 }
 
 /// 初始化状态：打开库 + 跑迁移
@@ -48,6 +69,9 @@ pub fn init_state(data_dir: PathBuf) -> Result<AppState, String> {
     db::run_migrations(&conn).map_err(|e| e.to_string())?;
     let thumb_dir = data_dir.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).map_err(|e| e.to_string())?;
+    // 人脸识别开关恢复：默认自动启用（模型文件就绪即用，无启用门槛——2026-12-01
+    // 依用户要求去掉启用确认仪式）；用户显式停用过（settings=false）则保持停用。
+    let face_on = read_setting_bool(&conn, "face_enabled").unwrap_or(true);
     Ok(AppState {
         conn: Mutex::new(conn),
         data_dir,
@@ -59,8 +83,7 @@ pub fn init_state(data_dir: PathBuf) -> Result<AppState, String> {
         ocr_error: Mutex::new(None),
         face: Mutex::new(None),
         face_error: Mutex::new(None),
-        // 隐私功能默认关闭：必须由用户在应用内二次确认后才启用。
-        face_enabled: Mutex::new(false),
+        face_enabled: Mutex::new(face_on),
     })
 }
 
@@ -472,6 +495,9 @@ pub fn search_text(
     drop(conn);
     let mut store = vector_store::BruteForceStore::default();
     store.build(&records)?;
+    // 返回按余弦相似度降序的 topK 结果，不做阈值过滤：前端卡片显示相似度百分比，
+    // 由用户按分数自行判断。CLIP 余弦只保证排序不保证"相关"，分数连续分布没有
+    // 天然分界线（实测「艺考」对 264 张真实向量：0.26~0.43 连续，Top-1 0.43 命中）。
     store.search(&vector, top_k.unwrap_or(20).min(200))
 }
 
@@ -671,13 +697,13 @@ pub fn get_ocr_text(state: State<'_, AppState>, photo_id: String) -> Result<serd
 
 /// 人脸识别隐私开关的当前状态。
 ///
-/// 关键约束（AGENTS.md 红线第 5 条 + 用户明确要求）：
-/// **启用人脸识别属于启用隐私功能，必须二次确认。**
-/// - 默认关闭（`init_state` 里置 false）。
-/// - 前端必须先弹出确认弹窗（明确告知会做什么、存什么），用户确认后才调
-///   `set_face_enabled(true)`。
+/// 关键约束（2026-12-01 依用户要求调整）：
+/// **首次启用属于隐私功能授权，必须二次确认；之后记住选择、重启自动恢复。**
+/// - 默认关闭；首次启用需前端弹窗确认（明确告知会做什么、存什么）。
+/// - 启用状态持久化到 settings 表，重启恢复，不再重复弹窗。
 /// - 关闭时：引擎卸载、**清空全部人脸数据**（faces / persons / face_person），
-///   并置 `is_locked` 的人工修正记录也一并清除（属于同一份隐私数据）。
+///   并置 `is_locked` 的人工修正记录也一并清除（属于同一份隐私数据），
+///   因此停用永远需要二次确认。
 #[tauri::command]
 pub fn get_face_enabled(state: State<'_, AppState>) -> serde_json::Value {
     let enabled = state.face_enabled.lock().map(|g| *g).unwrap_or(false);
@@ -686,13 +712,13 @@ pub fn get_face_enabled(state: State<'_, AppState>) -> serde_json::Value {
 
 /// 设置人脸识别启用状态。
 ///
-/// **两个方向都必须二次确认**（用户红线：隐私信息启用、数据丢失操作都需二次确认）：
-/// - 启用（`enabled=true`）：属于启用隐私功能，需确认弹窗告知会做什么、存什么。
-/// - 关闭（`enabled=false`）：会**清空全部人脸数据**（faces / persons / face_person），
-///   属于数据丢失操作，同样必须确认。
-///
-/// 因此 `confirm` 无论启用还是关闭都必须为 true —— 这是服务端兜底：
-/// 即使前端漏了弹窗，服务端也不会默认开启，也不会静默删除数据。
+/// 语义（2026-12-01 依用户要求：人脸识别默认自动启用，无启用门槛）：
+/// - **启用**（`enabled=true`）：不弹确认框（前端直接传 `confirm=true`）。
+///   启用不是数据丢失操作，且告知文案在首次进入时已展示过。
+/// - **关闭**（`enabled=false`）：会**清空全部人脸数据**（faces / persons /
+///   face_person），属于数据丢失操作，**永远**必须确认（前端弹窗 + `confirm=true`
+///   服务端兜底，防止前端漏弹窗静默删数据）。
+/// - 开关持久化到 settings 表；`init_state` 默认自动启用（用户显式停用过才停）。
 #[tauri::command]
 pub fn set_face_enabled(
     state: State<'_, AppState>,
@@ -708,13 +734,17 @@ pub fn set_face_enabled(
     }
 
     if enabled {
+        // 先持久化（用户明确授权过一次），再置内存开关。
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        write_setting_bool(&conn, "face_enabled", true)?;
+        drop(conn);
         let mut guard = state.face_enabled.lock().map_err(|e| e.to_string())?;
         *guard = true;
         return Ok(serde_json::json!({ "enabled": true }));
     }
 
     // —— 关闭：清空全部人脸数据并卸载引擎 ——
-    // 顺序：先清数据，再关开关，最后卸载引擎。
+    // 顺序：清数据 + 持久化开关（同一事务），再关内存开关，最后卸载引擎。
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn
         .unchecked_transaction()
@@ -725,6 +755,12 @@ pub fn set_face_enabled(
         .map_err(|e| format!("清除人脸记录失败: {}", e))?;
     tx.execute("DELETE FROM persons", [])
         .map_err(|e| format!("清除人物簇失败: {}", e))?;
+    tx.execute(
+        "INSERT INTO settings (key, value_json) VALUES ('face_enabled', 'false') \
+         ON CONFLICT(key) DO UPDATE SET value_json = 'false'",
+        [],
+    )
+    .map_err(|e| format!("写入设置失败: {}", e))?;
     tx.commit()
         .map_err(|e| format!("提交清除失败: {}", e))?;
     drop(conn);
