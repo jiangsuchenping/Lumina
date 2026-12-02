@@ -149,3 +149,48 @@ head -c 100 "$D/lumina.db.bak" > "$D/lumina.db"   # 截断到 100 字节
 | stderr 日志 | `C:\t\evidence\` | `2026-12-02-TC-C3-stderr.txt`（全文，不截断） |
 
 **禁止**：把"没有报错"当成"通过"而不贴日志；用 `lumina.db.bak` 还原后忘记验证还原成功（后续用例会全错）。
+
+---
+
+## 6. 执行结果（2026-12-02）
+
+### 6.1 自动化用例（§2.1）：8 / 8 通过
+
+`bash scripts/run-cargo-tests.sh` → `113 passed; 0 failed`，其中 §2.1 的 8 个用例全部命中：
+
+```text
+db::tests::with_retry_succeeds_after_busy          ok
+db::tests::with_retry_gives_up_after_backoff       ok
+db::tests::with_retry_does_not_retry_other_errors  ok
+db::tests::quick_check_ok_on_fresh_db              ok
+db::tests::quick_check_fails_on_truncated_db       ok
+db::tests::wal_checkpoint_truncates                ok
+startup::tests::lock_is_exclusive                  ok   （第二次 raw_os_error == 32）
+startup::tests::lock_released_on_drop              ok
+```
+
+补充（超出原 8 例、属阶段 3–5 的启动序列单测，同样通过）：
+
+```text
+startup::tests::try_init_resets_stale_running_and_checkpoints  ok（stale running→pending；-wal 归零）
+startup::tests::try_init_classifies_truncated_db_as_corrupted  ok（state=corrupted，message 含「原图不受影响」）
+startup::tests::rebuild_marker_renames_old_db_on_next_start    ok（旧库保留为 lumina.db.corrupt-<时间戳>）
+startup::tests::try_init_reports_locked_when_lock_held         ok（双开 → state=locked）
+startup::tests::startup_status_serializes_camel_case           ok（dataDir/canRebuild/otherPid）
+```
+
+DoD 四条命令：`cargo test --lib` 113 passed / `cargo check --lib` 0 error 0 warning /
+`npm run build` ✓ built in 3.45s / `npm run test:rank` 12 项全过。
+
+### 6.2 手工用例（§2.2）：0 / 6，待用户按 §3 执行
+
+| 用例 | 状态 |
+|---|---|
+| TC-C1 初始化失败显示错误页 | ⬜ 待执行 |
+| TC-C2 强杀后重启续跑 | ⬜ 待执行 |
+| TC-C3 扫描 + 向量化并发 10 分钟 | ⬜ 待执行 |
+| TC-C4 `-wal` 启动后 < 1MB | ⬜ 待执行（单测已证 checkpoint 归零，待真机复核） |
+| TC-C5 截断库 → 损坏页 → 重建 | ⬜ 待执行（截断归类的单测已过，页面交互待真机） |
+| TC-C6 双开提示 | ⬜ 待执行（锁互斥单测已过，双开页待真机） |
+
+⚠️ 手工用例全部具有破坏性，每个之前必须按 §1 备份 `$D`；执行完成后把证据补进 `TASKS.md`「最终 DoD」。

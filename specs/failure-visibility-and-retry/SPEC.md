@@ -3,11 +3,11 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-2 |
-| 状态 | 草案 |
+| 状态 | 实现中（代码与自动化验收完成；真机 B2/B6 待执行，执行前不得改「已验收」） |
 | 优先级 | P0 |
 | 依赖 | P0-1（任务队列提供 `jobs.status='failed'` 与 `error_msg`） |
 | 参考 | Immich（任务中心 / 失败可重试）、digiKam（批处理错误报告） |
-| 影响模块 | `jobs.rs`、`commands.rs`、`src/App.vue` |
+| 影响模块 | `job_errors.rs`、`jobs.rs`、`commands.rs`、`src/App.vue`、`JobFailures.vue` |
 
 ---
 

@@ -2,7 +2,6 @@
 //! 所有命令只读原图；扫描/索引写入 app_data_dir 下的衍生索引库。
 
 use crate::clip::ClipModel;
-use crate::db;
 use crate::ocr::OcrEngine;
 use crate::ocr_store;
 use crate::scanner;
@@ -73,20 +72,16 @@ fn write_setting_bool(conn: &rusqlite::Connection, key: &str, value: bool) -> Re
     Ok(())
 }
 
-/// 初始化状态：打开库 + 跑迁移
-pub fn init_state(data_dir: PathBuf) -> Result<AppState, String> {
-    let conn = db::open_database(&data_dir).map_err(|e| e.to_string())?;
-    db::run_migrations(&conn).map_err(|e| e.to_string())?;
+/// 用已打开且已迁移的库连接组装 AppState。
+///
+/// ⚠️ 打开库、迁移、自检、stale 复位、checkpoint 全部由 `startup::try_init`
+/// 按固定顺序完成；这里只负责组装运行时状态，不要再偷偷做写操作。
+pub(crate) fn build_state(conn: Connection, data_dir: PathBuf) -> Result<AppState, String> {
     let thumb_dir = data_dir.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).map_err(|e| e.to_string())?;
     // 人脸识别开关恢复：默认自动启用（模型文件就绪即用，无启用门槛——2026-12-01
     // 依用户要求去掉启用确认仪式）；用户显式停用过（settings=false）则保持停用。
     let face_on = read_setting_bool(&conn, "face_enabled").unwrap_or(true);
-    // 单进程模型：启动时不可能有活跃 runner，残留的 running 一律复位。
-    // 必须在 manage 之前、模型加载之前完成，避免把旧任务状态带到新会话。
-    if let Err(e) = crate::jobs::reset_stale_running(&conn) {
-        eprintln!("[jobs] 启动复位失败: {}", e);
-    }
     Ok(AppState {
         conn: Arc::new(Mutex::new(conn)),
         data_dir: Arc::new(data_dir),
@@ -769,6 +764,13 @@ fn run_loop(
         }
     }
 
+    // P0-3：队列结束后做一次 TRUNCATE checkpoint，避免 -wal 长期累积。
+    if let Ok(conn) = state.conn.lock() {
+        if let Err(e) = crate::db::wal_checkpoint(&conn) {
+            eprintln!("[jobs] WAL checkpoint 失败: {}", e);
+        }
+    }
+
     // 排空 / 取消时必发一次终态事件
     let pending = {
         let conn = state.conn.lock().ok();
@@ -875,11 +877,83 @@ pub fn cancel_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_jso
 }
 
 #[tauri::command(async)]
-pub fn retry_failed_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
-    let k = crate::jobs::JobKind::parse(&kind)?;
+pub fn retry_failed_jobs(
+    state: State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let k = match kind.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(crate::jobs::JobKind::parse(s)?),
+    };
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let retried = crate::jobs::retry_failed(&conn, k)?;
     Ok(serde_json::json!({ "retried": retried }))
+}
+
+// ---------------------------------------------------------------------------
+// 失败可见与可重试（P0-2）
+// ---------------------------------------------------------------------------
+
+/// 失败清单（分页）。`kind` 为 None/省略时返回全部三种类型。
+/// 分类在查询内逐行现算，锁持有时间只覆盖 SQL 本身。
+#[tauri::command(async)]
+pub fn list_job_failures(
+    state: State<'_, AppState>,
+    kind: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<crate::jobs::FailureRow>, String> {
+    let k = match kind.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(crate::jobs::JobKind::parse(s)?),
+    };
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let offset = offset.unwrap_or(0).max(0);
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::jobs::list_failures(&conn, k, limit, offset)
+}
+
+/// 状态栏徽标计数。单条 GROUP BY，亚毫秒，保持 sync（契约 §1）。
+#[tauri::command]
+pub fn failure_counts(state: State<'_, AppState>) -> Result<crate::jobs::FailureCounts, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::jobs::counts_by_kind(&conn)
+}
+
+/// 单条重试：failed → pending（attempts 归零）。成功后尝试自动拉起对应 runner——
+/// 用户点重试的期望是"开始重新处理"，而不是"变回排队但没人管"（DESIGN §3.3）。
+/// 模型未加载时 start_runner 会失败：静默忽略，任务留在 pending，
+/// 由前端下次自动流水线或用户手动触发处理。
+#[tauri::command(async)]
+pub fn retry_job(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    job_id: String,
+) -> Result<serde_json::Value, String> {
+    let kind = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::jobs::retry_job(&conn, &job_id)?
+    };
+    let state_arc = state.inner().clone();
+    if let Err(e) = start_runner(&state_arc, app, kind) {
+        eprintln!("[jobs] 重试后自动拉起 {} runner 失败（任务保持 pending）: {}", kind.as_str(), e);
+    }
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// 忽略失败项：failed → cancelled，不再提示。不影响原图与已建索引。
+#[tauri::command(async)]
+pub fn dismiss_failures(
+    state: State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let k = match kind.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(crate::jobs::JobKind::parse(s)?),
+    };
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let dismissed = crate::jobs::dismiss_failed(&conn, k)?;
+    Ok(serde_json::json!({ "dismissed": dismissed }))
 }
 
 /// 同步排空队列：取任务 → 调 handle → 结算。供三个旧命令的薄封装使用。
@@ -1265,7 +1339,7 @@ pub fn get_face_enabled(state: State<'_, AppState>) -> serde_json::Value {
 /// - **关闭**（`enabled=false`）：会**清空全部人脸数据**（faces / persons /
 ///   face_person），属于数据丢失操作，**永远**必须确认（前端弹窗 + `confirm=true`
 ///   服务端兜底，防止前端漏弹窗静默删数据）。
-/// - 开关持久化到 settings 表；`init_state` 默认自动启用（用户显式停用过才停）。
+/// - 开关持久化到 settings 表；`build_state` 默认自动启用（用户显式停用过才停）。
 #[tauri::command]
 pub fn set_face_enabled(
     state: State<'_, AppState>,
@@ -1565,6 +1639,63 @@ pub fn set_face_excluded(
 ) -> Result<(), String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     crate::face_store::set_face_excluded(&conn, &face_id, excluded)
+}
+
+// ---------------------------------------------------------------------------
+// 启动状态与修复入口（P0-3）：即使 AppState 未 manage，这三个命令也必须可用
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn startup_status(state: State<'_, Mutex<crate::startup::StartupStatus>>) -> crate::startup::StartupStatus {
+    match state.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            crate::startup::StartupStatus {
+                state: "dbOpenFailed".to_string(),
+                message: Some("启动状态读取失败（状态锁已损坏）".to_string()),
+                data_dir: guard.data_dir.clone(),
+                can_rebuild: false,
+                other_pid: None,
+            }
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn open_data_dir(state: State<'_, Mutex<crate::startup::StartupStatus>>) -> Result<serde_json::Value, String> {
+    let path = {
+        let guard = state.lock().map_err(|e| e.to_string())?;
+        guard.data_dir.clone()
+    };
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("无法打开数据目录: {}", e))?;
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("[startup] 打开数据目录（非 Windows 仅记录路径）: {}", path);
+    }
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command(async)]
+pub fn rebuild_index_db(
+    state: State<'_, Mutex<crate::startup::StartupStatus>>,
+    confirm: bool,
+) -> Result<serde_json::Value, String> {
+    let data_dir = {
+        let guard = state.lock().map_err(|e| e.to_string())?;
+        if guard.state != "corrupted" {
+            return Err("当前状态不需要重建索引".to_string());
+        }
+        PathBuf::from(&guard.data_dir)
+    };
+    crate::startup::schedule_rebuild(&data_dir, confirm)?;
+    Ok(serde_json::json!({ "ok": true, "needRestart": true }))
 }
 
 #[cfg(test)]

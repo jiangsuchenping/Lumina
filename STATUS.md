@@ -82,6 +82,10 @@
 
 | **P0-1 任务队列与断点续跑（2026-12-02，实施中）** | `jobs.rs` + `migrations/0004_jobs_active_index.sql` + `commands.rs` + `lib.rs` + `src/App.vue` + `specs/task-queue-and-resume/` | ① 迁移 0004（部分唯一索引 `idx_jobs_active`）落地并在真实库副本上执行两遍无错；② `jobs.rs` 完成幂等入队 / 原子 claim / 失败降优先级重试 / 取消 / stale 复位，16 项单测通过；③ `process_one` 统一处理器抽出，三个旧命令改为 `enqueue_missing + claim/settle` 薄封装且三套返回结构由契约测试钉死；④ 后台 `std::thread` runner + `job-progress`（节流 + 终态）+ 1s 轮询兜底 UI，取消与失败重试入口已接；⑤ 自动流水线已切到 `enqueue_jobs + run_jobs`。**自动化验收：`cargo test --lib` 100 passed、`CARGO_INCREMENTAL=0 cargo check --lib` 0 error 0 warning、`npm run build` 通过、`npm run test:rank` 12 项通过**；1 万条分批入队 0.755s / 造数脚本峰值 28.4MB。**未做**：强杀续跑 / 坏图三次失败 / 取消 ≤2s / GUI 进程内存峰值的真机用例（会改动真实库，按 TESTPLAN 人工执行）；暂停/继续延后 P0-2。SPEC 状态「实现中」，未标已验收 |
 
+| **P0-3 崩溃恢复与 WAL 自愈（2026-12-02，实施中）** | `startup.rs`（新增）+ `db.rs` + `lib.rs` + `commands.rs` + `jobs.rs` + `scanner.rs` + `src/App.vue` + `src/components/StartupError.vue`（新增）+ `specs/crash-recovery-and-wal/` | ① `db.rs` 新增 `with_retry`（仅 BUSY/LOCKED 重试，退避 50/150/400ms）+ `quick_check` + `wal_checkpoint(TRUNCATE)`，6 项单测；② 单实例锁 `startup::acquire_lock`：Windows `OpenOptionsExt::share_mode(0)`，锁由 OS 句柄持有，强杀/崩溃自动释放、无残留锁、零新依赖（取代 SPEC 草案的"锁文件+PID+用户点继续"方案）；③ 启动去 panic：`lib.rs` 的 `.setup` 永远返回 `Ok(())`，删除 `.expect("Lumina 启动失败")`，成功/失败都 manage `StartupStatus`；`try_init` 按定稿序列：锁 → rebuild.pending → 打开库 → **quick_check 前置到迁移前**（截断库不再误报"升级失败"）→ 迁移 → stale 复位 → checkpoint → 组装；④ 整库重建走 `rebuild.pending` 标记 + 下次启动改名 `lumina.db.corrupt-<时间戳>` 保留旧库；⑤ 新命令 `startup_status` / `open_data_dir` / `rebuild_index_db`；前端 `StartupError.vue`（5 状态：corrupted 页含「不影响原图」、locked 页无"强制继续"、重建用 `getCurrentWindow().close()` 不用 `app.exit(0)`），App.vue 第一个 invoke 即 `startup_status` 门禁；⑥ `jobs.rs` 全部写操作（入队/claim/settle/取消/重试/复位）统一接入 `with_retry`；队列结束 TRUNCATE checkpoint；⑦ 实施中自查发现并修复：锁失败曾被误归 `dbOpenFailed`，已按契约归 `locked` 并加单测 `try_init_reports_locked_when_lock_held`。**自动化验收：`cargo test --lib` 113 passed（db 11 + startup 7 在内）、`cargo check --lib` 0 error 0 warning、`npm run build` 通过、`npm run test:rank` 12 项通过；TASKS 17/18。未做：真机 TC-C1–C6（破坏性，先备份 `$D`）** |
+
+| **P0-2 失败可见与可重试（2026-12-02，实施中）** | `job_errors.rs`（新增）+ `jobs.rs` + `commands.rs` + `lib.rs` + `src/App.vue` + `src/components/JobFailures.vue`（新增）+ `specs/failure-visibility-and-retry/` | ① `job_errors.rs` 错误分类：`classify(error_msg)` 现算 6 类（decode/missing/permission/unsupported/busy/unknown，与 CONVENTIONS §4.2 逐字对齐并由单测钉死顺序）+ 中文 `hint_zh`；分类不入库、原文不翻译。② `jobs.rs` 新增 `list_failures`（LEFT JOIN photos/files + COALESCE 兜空 + finished_at DESC + 分页）、`counts_by_kind`（单条 GROUP BY）、`dismiss_failed`（failed→cancelled）；`retry_failed` 签名改 `Option<JobKind>`（None=全部）、`retry_job` 返回 kind。③ 命令 5 个：`list_job_failures`/`failure_counts`(sync)/`retry_job`(成功后自动拉起 runner，模型未加载静默降级)/`retry_failed_jobs`(kind 可选)/`dismiss_failures`。④ 前端：`JobFailures.vue` 抽屉（kind Tab、行内重试、全部重试、忽略全部二次确认、原始错误折叠、limit=50 滚动分页、空态）；App.vue `.fail-badge` 徽标（total>0 才渲染）+ `.fail-hint` 首屏提示条（本会话可关闭）。**自动化验收：`cargo test --lib` 125 passed（job_errors 8 + jobs 新增 6）、`cargo check --lib` 0 error 0 warning、`npm run build` ✓、`npm run test:rank` 12 项通过；TASKS 15/17。未做：真机 TC-B1–B6（坏图造数 + CDP 读数，见 TESTPLAN §7.2）** |
+
 ## 未完成 / 下一步（⬜）
 
 按 `docs/Lumina-技术评审与修订方案.md` 第 10 章的 8 阶段路线图执行：
@@ -93,7 +97,7 @@
 | **2. 语义检索** | CN-CLIP ONNX + USearch + 搜索 UI | ✅ 完成（真实模型 E2E：中文"红/蓝"查询 Top-1 命中；25 单测 + 2 E2E 通过） |
 | **3. OCR 检索** | RapidOCR + FTS5 + 高亮 | ✅ 完成（rapidocr-core + PP-OCRv5；中文识别 100% 准确；34 单测 + 5 E2E 通过） |
 | **4. 人脸聚类** | FIQA + 增量 DBSCAN + 人工修正 | ✅ 完成（YuNet+SFace；73 单测 + 8 E2E 通过；**锁定簇重整不破坏已实测**） |
-| 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | 🔄 进行中（P0-1 代码与自动化验收完成；下一步 P0-3 WAL 恢复 / P0-2 失败可见；真机用例待执行） |
+| 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | 🔄 进行中（P0-1、P0-2、P0-3 代码与自动化验收完成；剩真机用例：A2–A5 / B2·B6 / C1–C6，见各自 TESTPLAN） |
 | 6. 去重与归档 | 感知哈希 + 规则归档 + 二次确认 + 撤销 | ⬜ 未开始 |
 | 7. 可选增强 | 智能相册 / 离线地图 / Qwen-VL / 加密索引导出 | ⬜ 未开始 |
 

@@ -63,6 +63,59 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 写操作统一重试封装：只在 SQLITE_BUSY / SQLITE_LOCKED 时退避重试。
+/// 退避 50 / 150 / 400ms，共 4 次尝试（最坏 600ms 等待）；其它错误立即透传。
+///
+/// ⚠️ 闭包会被多次调用，只做幂等的单次 SQL 执行，不要在里面累加外部状态
+/// （单测里用 Cell 计数是有意为之）。
+pub fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    const BACKOFF_MS: [u64; 3] = [50, 150, 400];
+    let mut last = match f() {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    for delay in BACKOFF_MS {
+        if !is_busy(&last) {
+            return Err(last);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::DatabaseBusy
+                || err.code == rusqlite::ErrorCode::DatabaseLocked
+    )
+}
+
+/// PRAGMA quick_check(1)：库正常返回 true；返回错误描述或无行都视为损坏。
+/// 用 `quick_check(1)` 而不是全量 `quick_check`，大库只查前 1 页错误即返回。
+pub fn quick_check(conn: &Connection) -> Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA quick_check(1)")?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => {
+            let result: String = row.get(0)?;
+            Ok(result.eq_ignore_ascii_case("ok"))
+        }
+        None => Ok(false),
+    }
+}
+
+/// 把 WAL 内容回写主库并截断 `-wal` 为 0 字节。启动时与队列结束后各调用一次。
+pub fn wal_checkpoint(conn: &Connection) -> Result<()> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    Ok(())
+}
+
 /// 表是否含指定列（用于幂等迁移的列存在性检查）。
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
@@ -256,5 +309,108 @@ mod tests {
             .query_row("SELECT path FROM scan_roots WHERE id='r1'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(path, "/photos");
+    }
+
+    fn sqlite_error(code: i32) -> rusqlite::Error {
+        // SQLite 稳定返回码：5=SQLITE_BUSY，19=SQLITE_CONSTRAINT。
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+    }
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "lumina-p03-{}-{}-{}.db",
+            tag,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn with_retry_succeeds_after_busy() {
+        let calls = std::cell::Cell::new(0);
+        let r = with_retry(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(sqlite_error(5))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(r.unwrap(), 42);
+        assert_eq!(calls.get(), 3, "前两次 BUSY，第三次成功");
+    }
+
+    #[test]
+    fn with_retry_gives_up_after_backoff() {
+        let calls = std::cell::Cell::new(0);
+        let r: rusqlite::Result<()> = with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(sqlite_error(5))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls.get(), 4, "1 次首次 + 3 次退避重试");
+    }
+
+    #[test]
+    fn with_retry_does_not_retry_other_errors() {
+        let calls = std::cell::Cell::new(0);
+        let r: rusqlite::Result<()> = with_retry(|| {
+            calls.set(calls.get() + 1);
+            Err(sqlite_error(19))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls.get(), 1, "非 BUSY 错误必须立即透传");
+    }
+
+    #[test]
+    fn quick_check_ok_on_fresh_db() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        assert!(quick_check(&conn).unwrap(), "正常库应返回 ok");
+    }
+
+    #[test]
+    fn quick_check_fails_on_truncated_db() {
+        let path = temp_db_path("trunc");
+        std::fs::write(&path, vec![0u8; 100]).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        assert!(
+            !quick_check(&conn).unwrap_or(false),
+            "截断库必须判为损坏（Err 也算不通过）"
+        );
+        drop(conn);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wal_checkpoint_truncates() {
+        let path = temp_db_path("wal");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (v INTEGER);")
+                .unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx.prepare("INSERT INTO t (v) VALUES (?1)").unwrap();
+                for i in 0..1000 {
+                    stmt.execute([i]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+
+            let wal = path.with_extension("db-wal");
+            let before = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+            assert!(before > 0, "写入后 -wal 应有内容");
+            wal_checkpoint(&conn).unwrap();
+            let after = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(after, 0, "TRUNCATE 后 -wal 必须归零");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

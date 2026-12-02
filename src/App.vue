@@ -4,6 +4,8 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import FaceAlbum from "./components/FaceAlbum.vue";
+import StartupError, { type StartupStatus } from "./components/StartupError.vue";
+import JobFailures from "./components/JobFailures.vue";
 import { kneeCut } from "./searchRank";
 
 interface Photo {
@@ -65,6 +67,9 @@ const stats = ref<Stats>({ photos: 0, files: 0, thumbnails: 0, roots: 0 });
 const scanning = ref(false);
 const progress = ref({ scanned: 0, indexed: 0, root: "", index: 0, total: 0 });
 const message = ref("");
+// P0-3：启动状态必须是前端第一个 invoke 的结果；非 ok 时只渲染错误页。
+const startupStatus = ref<StartupStatus | null>(null);
+const startupFailed = computed(() => startupStatus.value !== null && startupStatus.value.state !== "ok");
 const thumbUrls = ref<Record<string, string>>({});
 const activeYear = ref<string>("全部");
 const expandedExcludes = ref(false);
@@ -168,6 +173,19 @@ async function cancelQueue(kind: string) {
     message.value = `已取消 ${kind} 队列`;
     await refreshJobStats();
   } catch (e) { message.value = `取消队列失败: ${e}`; }
+}
+
+// P0-2 失败可见：状态栏徽标 + 失败面板 + 首屏提示条
+interface FailureCounts { embed: number; ocr: number; face: number; total: number }
+const failureCounts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, total: 0 });
+const showFailurePanel = ref(false);
+// 「知道了」只隐藏本次会话（不持久化）：问题没解决，下次启动仍应看到
+const failureHintDismissed = ref(false);
+
+async function refreshFailureCounts() {
+  try {
+    failureCounts.value = await invoke<FailureCounts>("failure_counts");
+  } catch { /* 启动早期或状态异常时静默，不阻塞主流程 */ }
 }
 
 // 按年份分组，作为年份尺导航。只接受形如 "YYYY-…" 且前 4 位为数字的合法时间戳，
@@ -670,6 +688,21 @@ function formatDate(iso: string) {
 }
 
 onMounted(async () => {
+  // P0-3：这是整个前端的第一个 invoke，必须能成功（后端无条件 manage 状态）。
+  try {
+    const st = await invoke<StartupStatus>("startup_status");
+    startupStatus.value = st;
+    if (st.state !== "ok") return; // 错误页由 StartupError 渲染，不跑后续监听/流水线
+  } catch (e) {
+    startupStatus.value = {
+      state: "dbOpenFailed",
+      message: `读取启动状态失败: ${e}`,
+      dataDir: "",
+      canRebuild: false,
+      otherPid: null,
+    };
+    return;
+  }
   window.addEventListener("keydown", onViewerKey);
   window.addEventListener("wheel", onViewerWheel, { passive: false });
   await listen<{ scanned: number; indexed: number; root?: string; index?: number; total?: number }>("scan-progress", (event) => {
@@ -678,9 +711,14 @@ onMounted(async () => {
   await listen<JobProgress>("job-progress", (event) => {
     jobProgress.value = { ...jobProgress.value, [event.payload.kind]: event.payload };
     // 终态事件到达时刷新一次统计；平时靠 1s 轮询兜底（事件可能在监听前发出）
-    if (event.payload.finished) refreshJobStats();
+    if (event.payload.finished) {
+      refreshJobStats();
+      // P0-2：失败计数随队列事件刷新（failure_counts 是 sync 命令，亚毫秒）
+      void refreshFailureCounts();
+    }
   });
   await refreshJobStats();
+  await refreshFailureCounts();
   queuePollTimer = window.setInterval(() => { void refreshJobStats(); }, 1000);
   await refresh();
   await refreshModelStatus();
@@ -705,6 +743,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app">
+    <StartupError v-if="startupFailed && startupStatus" :status="startupStatus" />
+    <template v-else>
     <aside class="sidebar">
       <div class="brand">
         <div class="logo">◎</div>
@@ -803,6 +843,13 @@ onBeforeUnmount(() => {
             <span v-else-if="!ocrStatus?.loaded" class="pipe-status">OCR 加载中…</span>
             <span v-else-if="ocrRunning" class="pipe-status">文字索引中…</span>
             <span v-else class="pipe-status ok" :title="ocrStatus?.message">● 文字就绪</span>
+            <!-- P0-2：失败徽标。failed=0 时不渲染，避免噪声；点击打开失败面板 -->
+            <button
+              v-if="failureCounts.total > 0"
+              class="fail-badge"
+              title="查看处理失败的照片清单"
+              @click="showFailurePanel = true"
+            >失败 {{ failureCounts.total }}</button>
           </div>
         </template>
       </section>
@@ -811,6 +858,12 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="!faceMode && ocrStatus && !ocrStatus.ready && !ocrStatus.error" class="model-hint">
         ⓘ {{ ocrStatus.message }} —— OCR 模型为可选下载资源，放入 models/ppocr-v5 后即可启用文字检索。
+      </div>
+      <!-- P0-2 首屏提示条：不弹窗、不打断；「知道了」仅隐藏本次会话 -->
+      <div v-if="!faceMode && failureCounts.total > 0 && !failureHintDismissed" class="fail-hint">
+        <span>⚠ {{ failureCounts.total }} 张照片处理失败，可能导致搜不到</span>
+        <button class="fail-hint-btn" @click="showFailurePanel = true">查看</button>
+        <button class="fail-hint-btn" @click="failureHintDismissed = true">知道了</button>
       </div>
 
       <header v-if="!faceMode" class="topbar">
@@ -866,6 +919,13 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
+      <!-- P0-2 失败面板：只在用户点击时加载（不在启动时预加载） -->
+      <JobFailures
+        v-if="showFailurePanel"
+        @close="showFailurePanel = false"
+        @changed="refreshFailureCounts"
+      />
+
       <!-- 原图查看器：点击卡片放大，左右方向键/按钮切换，ESC 或点遮罩关闭。
            原图只读展示（asset protocol 直接从磁盘流式读取，不经 IPC 复制）。 -->
       <div v-if="viewerPhoto" class="viewer" :class="{ zooming: dragging }" @click.self="onBackdropClick">
@@ -900,6 +960,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </main>
+    </template>
   </div>
 </template>
 
@@ -1130,6 +1191,25 @@ body { margin: 0; }
   padding: 8px 24px; font-size: 12px; color: #8a6d1f;
   background: #fdf6e3; border-bottom: 1px solid #f0e6c8;
 }
+
+/* P0-2 失败徽标与首屏提示条 */
+.fail-badge {
+  border: 1px solid #fecaca; background: #fef2f2; color: #dc2626;
+  border-radius: 999px; padding: 2px 10px; font-size: 12px;
+  cursor: pointer; white-space: nowrap;
+}
+.fail-badge:hover { background: #fee2e2; }
+.fail-hint {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 8px; padding: 8px 24px;
+  font-size: 12px; color: #8a6d1f;
+  background: #fffaeb; border-bottom: 1px solid #fef0c7;
+}
+.fail-hint-btn {
+  border: 1px solid #fcd34d; background: #fff; color: #92400e;
+  border-radius: 5px; padding: 2px 10px; font-size: 12px; cursor: pointer;
+}
+.fail-hint-btn:hover { background: #fef3c7; }
 
 /* 原图查看器 */
 .viewer {

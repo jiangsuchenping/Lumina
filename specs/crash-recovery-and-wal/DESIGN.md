@@ -37,7 +37,7 @@ fn acquire_lock(path: &Path) -> std::io::Result<std::fs::File> {
 }
 ```
 
-非 Windows 平台退回 `create_new(true)` + PID（Tauri 桌面端当前只发 Windows，这条是保底）。SPEC §5.5 需同步改为本方案。
+非 Windows 平台退回 `create_new(true)` + PID（Tauri 桌面端当前只发 Windows，这条是保底）。SPEC §5.5 已同步为本方案，**并已实现**（`startup::acquire_lock`，单测 `lock_is_exclusive` / `lock_released_on_drop` / `try_init_reports_locked_when_lock_held` 钉死）。
 
 **代价**：`share_mode(0)` 期间该文件不能被任何其它程序打开（包括杀软扫描）。锁文件是零字节且生命周期等于进程，无影响。
 
@@ -110,23 +110,32 @@ pub struct StartupError {
 
 ## 3. 关键流程
 
-### 3.1 启动序列（顺序不可调换）
+### 3.1 启动序列（顺序不可调换；实现定稿 2026-12-02，与 SPEC §5.1 同步）
 
 ```
 try_init(data_dir):
-  1. acquire_lock(data_dir/lumina.lock)          // 失败 → state=locked
-  2. open_database(data_dir)                     // 失败 → state=dbOpenFailed
-  3. run_migrations(conn)                        // 失败 → state=migrationFailed
-  4. quick_check(conn)                           // 失败 → state=corrupted（但不阻止启动）
-  5. reset_stale_running(conn)                   // P0-1
-  6. reset_stale_scan_state(conn)                // 见 §7
-  7. wal_checkpoint(conn, TRUNCATE)
-  8. 组装 AppState
+  1. acquire_lock(data_dir/lumina.lock)   // 失败：锁冲突(32/AlreadyExists)→locked，其它→dbOpenFailed
+  2. apply_pending_rebuild                // 有 rebuild.pending 则旧库改名保留后正常建库
+  3. open_database(data_dir)              // 失败 → state=dbOpenFailed；
+                                          //   报 not-a-database/malformed → state=corrupted
+  4. quick_check(conn)                    // 失败 → state=corrupted，直接返回（不再迁移）
+  5. run_migrations(conn)                 // 失败 → state=migrationFailed（损坏特征仍归 corrupted）
+  6. reset_stale_running(conn)            // P0-1
+  7. reset_stale_scan_state(conn)         // 见 §7
+  8. wal_checkpoint(conn, TRUNCATE)
+  9. build_state 组装 AppState
 ```
+
+**与初版设计的两处偏差（实施期修正，均有单测钉死）**：
+
+1. **新增第 2 步**：重建标记必须在打开库之前消费，否则旧库仍被打开、Windows 上无法改名。
+2. **quick_check 从迁移后提前到迁移前（第 4 步）**：截断库在 `PRAGMA journal_mode`/
+   `user_version` 阶段就会报 `file is not a database`，先迁移会把"库坏了"误报成
+   "升级失败"。`looks_corrupt` 把 not-a-database / malformed 特征归类 `corrupted`。
 
 **为什么锁必须在最前**：如果先复位 stale running 再拿锁，而另一个实例正在跑任务，复位会把它的活跃任务全部打回 pending，造成重复推理。**锁未拿到就立即返回，绝不做任何写操作。**
 
-**为什么 quick_check 失败不阻止启动**：库损坏时用户仍需要看到"索引库损坏 + 重建"的界面，而这个界面要能读 `data_dir` 路径。直接退出等于什么都不给。但**不能**让后续复位写操作跑在损坏库上，所以 state=corrupted 时跳过第 5–7 步。
+**为什么 quick_check 失败不阻止启动**：库损坏时用户仍需要看到"索引库损坏 + 重建"的界面，而这个界面要能读 `data_dir` 路径。直接退出等于什么都不给。但**不能**让后续复位写操作跑在损坏库上，所以 state=corrupted 时**跳过第 6–9 步**（迁移也不跑），只返回错误状态。
 
 ### 3.2 `with_retry`
 

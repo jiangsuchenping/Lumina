@@ -11,23 +11,51 @@ pub mod face_quality;
 pub mod face_store;
 pub mod hash;
 pub mod jobs;
+pub mod job_errors;
 pub mod model_registry;
 pub mod ocr;
 pub mod ocr_store;
 pub mod scanner;
+pub mod startup;
 pub mod thumbnail;
 pub mod vector_store;
 
+use std::sync::Mutex;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    // setup 永远返回 Ok：初始化失败也把 StartupStatus manage 进去，窗口照常显示，
+    // 前端读状态渲染修复页。绝不在这里 panic / 返回 Err。
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().expect("无法定位应用数据目录");
-            let state = commands::init_state(data_dir)?;
-            app.manage(state);
+            let data_dir = match app.path().app_data_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[startup] 无法定位应用数据目录: {}", e);
+                    app.manage(Mutex::new(startup::StartupStatus {
+                        state: "dbOpenFailed".to_string(),
+                        message: Some(format!("无法定位应用数据目录: {}", e)),
+                        data_dir: String::new(),
+                        can_rebuild: false,
+                        other_pid: None,
+                    }));
+                    return Ok(());
+                }
+            };
+            match startup::try_init(data_dir.clone()) {
+                Ok(init) => {
+                    app.manage(Mutex::new(init.status));
+                    app.manage(init.app_state);
+                    // 锁句柄必须活到进程退出；drop 即释放，强杀也由 OS 回收。
+                    app.manage(init.lock);
+                }
+                Err(e) => {
+                    eprintln!("[startup] 初始化失败({}): {}", e.state, e.message);
+                    app.manage(Mutex::new(e.to_status()));
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -70,9 +98,18 @@ pub fn run() {
             commands::run_jobs,
             commands::cancel_jobs,
             commands::retry_failed_jobs,
+            commands::list_job_failures,
+            commands::failure_counts,
+            commands::retry_job,
+            commands::dismiss_failures,
+            commands::startup_status,
+            commands::open_data_dir,
+            commands::rebuild_index_db,
         ])
-        .run(tauri::generate_context!())
-        .expect("Lumina 启动失败");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        eprintln!("[startup] 应用运行失败: {}", e);
+    }
 }
 
 #[cfg(test)]

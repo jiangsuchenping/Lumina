@@ -112,14 +112,14 @@ DELETE FROM jobs WHERE id IN ('j1','j2','j3');
 
 1. 造好坏图并跑完 embed（或直接用 3.2 的 SQL 插入 failed 行）。
 2. 启动应用，看状态栏：应出现「失败 N」，N 为红色。
-3. CDP 执行：
+3. CDP 执行（选择器为实际实现，2026-12-02 同步）：
    ```js
-   document.querySelector('.status-failed')?.innerText
+   document.querySelector('.fail-badge')?.innerText
    // 期望 "失败 1"
    ```
 4. 点击该元素，等 300ms，执行：
    ```js
-   document.querySelector('.failures-panel')?.innerText.includes('图片格式损坏')
+   document.querySelector('.jf-panel')?.innerText.includes('图片格式损坏')
    // 期望 true
    ```
 5. 判定：两条都为真。
@@ -162,3 +162,42 @@ DELETE FROM jobs WHERE id IN ('j1','j2','j3');
 | 坏图样本 | `C:\t\badimages\` | `bad.jpeg` / `bad.png`，保留以便复现 |
 
 **禁止**：用空文件冒充坏图、手写"分类正确"而不贴实际 `errorKind` 返回值。
+
+---
+
+## 7. 执行结果（2026-12-02）
+
+### 7.1 自动化：全过
+
+`bash scripts/run-cargo-tests.sh` → **125 passed; 0 failed**，覆盖 §2.1 / §2.2 的自动化用例：
+
+```text
+job_errors::tests（8 项，§2.1 全覆盖）
+  as_str_matches_conventions_table / classifies_decode_variants
+  classifies_missing_variants / classifies_permission_variants
+  classifies_unsupported_and_busy / classifies_empty_and_unknown
+  decode_takes_priority_over_other_keywords / hints_are_chinese_and_no_raw_error
+
+jobs::tests 新增 6 项（§2.2）
+  list_failures_orders_and_classifies            （排序 + kind 过滤 + 分页 + JOIN 路径 + 分类）
+  list_failures_survives_deleted_photo_and_null_error（photo_id=NULL + NULL error_msg 不 panic）
+  dismiss_moves_to_cancelled_and_counts_drop     （含 total = 三者之和断言 + 忽略幂等）
+  retry_failed_all_kinds_when_none               （kind=None 重试全部类型）
+  retry_job_distinguishes_missing_and_wrong_status（两种错误消息不同 + 返回 kind）
+  （B4 由 P0-1 的 settle_fails_after_three_attempts 覆盖：attempts=3 → failed 终态）
+```
+
+DoD 四条：`cargo test --lib` 125 passed / `cargo check --lib` 0 error 0 warning /
+`npm run build` ✓ built in 3.15s（32 modules）/ `npm run test:rank` 12 项全过。
+
+### 7.2 真机（TC-B1–TC-B6 + T5.1 联调）：0 / 6，待执行
+
+| 用例 | 状态 |
+|---|---|
+| TC-B1 坏图 → 清单 errorKind=decode | ⬜ 待执行（分类单测已过，端到端入队路径待真机） |
+| TC-B2 状态栏「失败 1」+ 面板文件名（CDP） | ⬜ 待执行 |
+| TC-B3 重试闭环（修复坏图后 embeddings +1） | ⬜ 待执行 |
+| TC-B5 忽略全部 → total=0 且不再自动重试 | ⬜ 待执行 |
+| TC-B6 面板打开时搜索 ≤2s、面板不阻塞 | ⬜ 待执行（含 T5.1 失败不阻塞队列联调） |
+
+⚠️ 坏图样本按 §3.1 用真实字节构造；造数后按 §3.3 清理。执行完成把 CDP 读数与清单 JSON 补进 `TASKS.md`「最终 DoD」。

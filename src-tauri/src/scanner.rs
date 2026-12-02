@@ -17,6 +17,15 @@ pub const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "tiff", "tif",
 ];
 
+/// 复位中断的扫描状态。
+///
+/// ⚠️ 当前 `scan_state` 表从未被写入（P0-6 才会开始写），所以这个函数是**空操作**。
+/// 保留启动序列里的调用位置，P0-6 落地时只需填实函数体，不必再改启动流程。
+pub fn reset_stale_scan_state(conn: &Connection) -> Result<usize, String> {
+    let _ = conn;
+    Ok(0)
+}
+
 /// 扫描进度回调：scanned=已遍历, indexed=新入库, skipped=未变化。
 /// 显式生命周期的 trait object：回调同步执行、不跨线程存储，None 时无需类型推断。
 pub fn scan_root<'a>(

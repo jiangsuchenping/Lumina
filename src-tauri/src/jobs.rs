@@ -63,8 +63,44 @@ pub struct JobStats {
     pub total: i64,
 }
 
+/// 失败清单一行（P0-2 契约 §2.1）。`error_kind`/`error_hint` 查询时现算，不入库。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureRow {
+    pub job_id: String,
+    pub kind: String,
+    pub photo_id: Option<String>,
+    /// 照片已删时为空串（前端显示"(照片已删除)"）
+    pub file_name: String,
+    pub file_path: String,
+    /// 取值见 CONVENTIONS §4.2：decode/missing/permission/unsupported/busy/unknown
+    pub error_kind: String,
+    /// 中文提示，由 ErrorKind::hint_zh() 提供；不含原始错误
+    pub error_hint: String,
+    /// 原始错误，未翻译，供「详情」折叠展开
+    pub error_msg: String,
+    pub attempts: i64,
+    pub finished_at: String,
+}
+
+/// 状态栏徽标计数（契约 §2.1）。`total` 必须等于三个 kind 之和。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureCounts {
+    pub embed: i64,
+    pub ocr: i64,
+    pub face: i64,
+    pub total: i64,
+}
+
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+/// 队列写操作的统一重试入口（P0-3）。闭包会被多次调用，只做单条 SQL，
+/// 不在这里累加外部状态。
+fn retry<T>(f: impl FnMut() -> rusqlite::Result<T>) -> Result<T, String> {
+    crate::db::with_retry(f).map_err(|e| e.to_string())
 }
 
 /// 截断错误串到 max_bytes 字节，且不切断 UTF-8 字符。
@@ -103,36 +139,38 @@ pub fn enqueue_missing(conn: &Connection, kind: JobKind) -> Result<usize, String
 
 fn enqueue_embed_batch(conn: &Connection) -> Result<usize, String> {
     let now = now_iso();
-    conn.execute(
-        "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
-         SELECT lower(hex(randomblob(16))), 'embed', p.id, 5, 'pending', 0, ?1
-         FROM photos p
-         LEFT JOIN embeddings e ON e.photo_id = p.id AND e.model_version = ?2
-         WHERE e.photo_id IS NULL
-           AND NOT EXISTS (SELECT 1 FROM jobs j
-                           WHERE j.kind='embed' AND j.photo_id=p.id
-                             AND j.status IN ('pending','running'))
-         LIMIT ?3",
-        params![now, CLIP_MODEL_VERSION, BATCH_SIZE as i64],
-    )
-    .map_err(|e| e.to_string())
+    retry(|| {
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
+             SELECT lower(hex(randomblob(16))), 'embed', p.id, 5, 'pending', 0, ?1
+             FROM photos p
+             LEFT JOIN embeddings e ON e.photo_id = p.id AND e.model_version = ?2
+             WHERE e.photo_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM jobs j
+                               WHERE j.kind='embed' AND j.photo_id=p.id
+                                 AND j.status IN ('pending','running'))
+             LIMIT ?3",
+            params![now, CLIP_MODEL_VERSION, BATCH_SIZE as i64],
+        )
+    })
 }
 
 fn enqueue_ocr_batch(conn: &Connection) -> Result<usize, String> {
     let now = now_iso();
-    conn.execute(
-        "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
-         SELECT lower(hex(randomblob(16))), 'ocr', p.id, 5, 'pending', 0, ?1
-         FROM photos p
-         LEFT JOIN ocr_docs d ON d.photo_id = p.id AND d.engine_version = ?2
-         WHERE d.photo_id IS NULL
-           AND NOT EXISTS (SELECT 1 FROM jobs j
-                           WHERE j.kind='ocr' AND j.photo_id=p.id
-                             AND j.status IN ('pending','running'))
-         LIMIT ?3",
-        params![now, OCR_ENGINE_VERSION, BATCH_SIZE as i64],
-    )
-    .map_err(|e| e.to_string())
+    retry(|| {
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
+             SELECT lower(hex(randomblob(16))), 'ocr', p.id, 5, 'pending', 0, ?1
+             FROM photos p
+             LEFT JOIN ocr_docs d ON d.photo_id = p.id AND d.engine_version = ?2
+             WHERE d.photo_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM jobs j
+                               WHERE j.kind='ocr' AND j.photo_id=p.id
+                                 AND j.status IN ('pending','running'))
+             LIMIT ?3",
+            params![now, OCR_ENGINE_VERSION, BATCH_SIZE as i64],
+        )
+    })
 }
 
 fn enqueue_face_batch(conn: &Connection) -> Result<usize, String> {
@@ -140,16 +178,17 @@ fn enqueue_face_batch(conn: &Connection) -> Result<usize, String> {
     // 人脸的"已完成"判定不能用 faces 表是否有行：0 张脸的照片永远没有行，
     // 会被无限重复入队。改用 jobs 自身：只要存在过 face 任务就不再自动入队。
     // 代价：想重跑人脸必须走 P0-5 的显式重建入口（与人脸重建需谨慎的红线一致）。
-    conn.execute(
-        "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
-         SELECT lower(hex(randomblob(16))), 'face', p.id, 5, 'pending', 0, ?1
-         FROM photos p
-         WHERE NOT EXISTS (SELECT 1 FROM jobs j
-                           WHERE j.kind='face' AND j.photo_id=p.id)
-         LIMIT ?2",
-        params![now, BATCH_SIZE as i64],
-    )
-    .map_err(|e| e.to_string())
+    retry(|| {
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
+             SELECT lower(hex(randomblob(16))), 'face', p.id, 5, 'pending', 0, ?1
+             FROM photos p
+             WHERE NOT EXISTS (SELECT 1 FROM jobs j
+                               WHERE j.kind='face' AND j.photo_id=p.id)
+             LIMIT ?2",
+            params![now, BATCH_SIZE as i64],
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -160,27 +199,29 @@ fn enqueue_face_batch(conn: &Connection) -> Result<usize, String> {
 /// `UPDATE ... RETURNING` 保证同一条不会被两个 runner 同时拿到。
 pub fn claim_next(conn: &Connection, kind: JobKind) -> Result<Option<JobRow>, String> {
     let now = now_iso();
-    conn.query_row(
-        "UPDATE jobs
-         SET status='running', started_at=?2
-         WHERE id = (
-             SELECT id FROM jobs
-             WHERE kind=?1 AND status='pending'
-             ORDER BY priority DESC, created_at ASC
-             LIMIT 1
-         )
-         AND status='pending'
-         RETURNING id, photo_id, attempts, payload_json",
-        params![kind.as_str(), now],
-        |row| {
-            Ok(JobRow {
-                id: row.get(0)?,
-                photo_id: row.get(1)?,
-                attempts: row.get(2)?,
-                payload_json: row.get(3)?,
-            })
-        },
-    )
+    crate::db::with_retry(|| {
+        conn.query_row(
+            "UPDATE jobs
+             SET status='running', started_at=?2
+             WHERE id = (
+                 SELECT id FROM jobs
+                 WHERE kind=?1 AND status='pending'
+                 ORDER BY priority DESC, created_at ASC
+                 LIMIT 1
+             )
+             AND status='pending'
+             RETURNING id, photo_id, attempts, payload_json",
+            params![kind.as_str(), now],
+            |row| {
+                Ok(JobRow {
+                    id: row.get(0)?,
+                    photo_id: row.get(1)?,
+                    attempts: row.get(2)?,
+                    payload_json: row.get(3)?,
+                })
+            },
+        )
+    })
     .optional()
     .map_err(|e| e.to_string())
 }
@@ -191,27 +232,29 @@ pub fn settle(conn: &Connection, id: &str, result: Result<(), String>) -> Result
     let now = now_iso();
     match result {
         Ok(()) => {
-            conn.execute(
-                "UPDATE jobs SET status='done', finished_at=?2, error_msg=NULL
-                 WHERE id=?1 AND status='running'",
-                params![id, now],
-            )
-            .map_err(|e| e.to_string())?;
+            retry(|| {
+                conn.execute(
+                    "UPDATE jobs SET status='done', finished_at=?2, error_msg=NULL
+                     WHERE id=?1 AND status='running'",
+                    params![id, now],
+                )
+            })?;
         }
         Err(err) => {
             let msg = truncate_error(&err, 500);
-            conn.execute(
-                "UPDATE jobs SET
-                    attempts = attempts + 1,
-                    status = CASE WHEN attempts + 1 >= ?2 THEN 'failed' ELSE 'pending' END,
-                    priority = CASE WHEN attempts + 1 >= ?2 THEN priority ELSE priority - 1 END,
-                    error_msg = ?3,
-                    started_at = CASE WHEN attempts + 1 >= ?2 THEN started_at ELSE NULL END,
-                    finished_at = CASE WHEN attempts + 1 >= ?2 THEN ?4 ELSE NULL END
-                 WHERE id=?1 AND status='running'",
-                params![id, MAX_ATTEMPTS, msg, now],
-            )
-            .map_err(|e| e.to_string())?;
+            retry(|| {
+                conn.execute(
+                    "UPDATE jobs SET
+                        attempts = attempts + 1,
+                        status = CASE WHEN attempts + 1 >= ?2 THEN 'failed' ELSE 'pending' END,
+                        priority = CASE WHEN attempts + 1 >= ?2 THEN priority ELSE priority - 1 END,
+                        error_msg = ?3,
+                        started_at = CASE WHEN attempts + 1 >= ?2 THEN started_at ELSE NULL END,
+                        finished_at = CASE WHEN attempts + 1 >= ?2 THEN ?4 ELSE NULL END
+                     WHERE id=?1 AND status='running'",
+                    params![id, MAX_ATTEMPTS, msg, now],
+                )
+            })?;
         }
     }
     Ok(())
@@ -247,45 +290,138 @@ pub fn stats(conn: &Connection, kind: JobKind) -> Result<JobStats, String> {
     .map_err(|e| e.to_string())
 }
 
+/// 失败清单（P0-2）。`kind=None` 返回全部三种类型；按 `finished_at DESC` 排序；
+/// 分页 `limit`/`offset`。`error_kind`/`error_hint` 在锁外逐行现算（调用方负责）——
+/// 本函数只负责 SQL，分类放这里会和持锁时间纠缠。
+pub fn list_failures(
+    conn: &Connection,
+    kind: Option<JobKind>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<FailureRow>, String> {
+    let kind_str = kind.map(|k| k.as_str().to_string());
+    let mut stmt = conn
+        .prepare(
+            "SELECT j.id, j.kind, j.photo_id, j.error_msg, j.attempts, j.finished_at,
+                    COALESCE(p.display_name, '') AS file_name,
+                    COALESCE(f.path, '')         AS file_path
+             FROM jobs j
+             LEFT JOIN photos p ON p.id = j.photo_id
+             LEFT JOIN files  f ON f.photo_id = j.photo_id AND f.role = 'primary'
+             WHERE j.status = 'failed'
+               AND (?1 IS NULL OR j.kind = ?1)
+             ORDER BY j.finished_at DESC
+             LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(|e| format!("读取失败清单失败: {}", e))?;
+    let rows = stmt
+        .query_map(params![kind_str, limit, offset], |r| {
+            let raw: Option<String> = r.get(3)?;
+            let raw = raw.unwrap_or_default();
+            let ek = crate::job_errors::classify(&raw);
+            Ok(FailureRow {
+                job_id: r.get(0)?,
+                kind: r.get(1)?,
+                photo_id: r.get(2)?,
+                file_name: r.get(6)?,
+                file_path: r.get(7)?,
+                error_kind: ek.as_str().to_string(),
+                error_hint: ek.hint_zh().to_string(),
+                error_msg: raw,
+                attempts: r.get(4)?,
+                finished_at: r.get(5)?,
+            })
+        })
+        .map_err(|e| format!("读取失败清单失败: {}", e))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取失败清单失败: {}", e))
+}
+
+/// 按 kind 计数失败项（状态栏徽标）。单条 GROUP BY，亚毫秒。
+pub fn counts_by_kind(conn: &Connection) -> Result<FailureCounts, String> {
+    let mut stmt = conn
+        .prepare("SELECT kind, COUNT(*) AS n FROM jobs WHERE status='failed' GROUP BY kind")
+        .map_err(|e| e.to_string())?;
+    let mut counts = FailureCounts { embed: 0, ocr: 0, face: 0, total: 0 };
+    let it = stmt
+        .query_map([], |r| {
+            let kind: String = r.get(0)?;
+            let n: i64 = r.get(1)?;
+            Ok((kind, n))
+        })
+        .map_err(|e| e.to_string())?;
+    for (kind, n) in it.filter_map(|r| r.ok()) {
+        match kind.as_str() {
+            "embed" => counts.embed = n,
+            "ocr" => counts.ocr = n,
+            "face" => counts.face = n,
+            _ => {}
+        }
+        counts.total += n;
+    }
+    Ok(counts)
+}
+
 /// 取消该 kind 的所有 pending；正在 running 的那条由 runner 检查取消标志后停止。
 pub fn cancel_pending(conn: &Connection, kind: JobKind) -> Result<usize, String> {
     let now = now_iso();
-    conn.execute(
-        "UPDATE jobs SET status='cancelled', finished_at=?2
-         WHERE kind=?1 AND status='pending'",
-        params![kind.as_str(), now],
-    )
-    .map_err(|e| e.to_string())
+    retry(|| {
+        conn.execute(
+            "UPDATE jobs SET status='cancelled', finished_at=?2
+             WHERE kind=?1 AND status='pending'",
+            params![kind.as_str(), now],
+        )
+    })
 }
 
 /// 批量重试失败项：重置 attempts / priority，回到 pending。
-pub fn retry_failed(conn: &Connection, kind: JobKind) -> Result<usize, String> {
-    conn.execute(
-        "UPDATE jobs SET status='pending', attempts=0, priority=5,
-                         error_msg=NULL, started_at=NULL, finished_at=NULL
-         WHERE kind=?1 AND status='failed'",
-        params![kind.as_str()],
-    )
-    .map_err(|e| e.to_string())
+/// `kind=None` = 全部类型（P0-2 契约 `retry_failed_jobs(kind?)`）。
+pub fn retry_failed(conn: &Connection, kind: Option<JobKind>) -> Result<usize, String> {
+    let kind_str = kind.map(|k| k.as_str().to_string());
+    retry(|| {
+        conn.execute(
+            "UPDATE jobs SET status='pending', attempts=0, priority=5,
+                             error_msg=NULL, started_at=NULL, finished_at=NULL
+             WHERE status='failed' AND (?1 IS NULL OR kind=?1)",
+            params![kind_str],
+        )
+    })
+}
+
+/// 忽略失败项：failed → cancelled（不再提示，不影响原图与已建索引）。
+/// `kind=None` = 全部类型。可逆：重新 enqueue 会重新入队（face 除外，见 P0-1）。
+pub fn dismiss_failed(conn: &Connection, kind: Option<JobKind>) -> Result<usize, String> {
+    let kind_str = kind.map(|k| k.as_str().to_string());
+    retry(|| {
+        conn.execute(
+            "UPDATE jobs SET status='cancelled', finished_at=?2
+             WHERE status='failed' AND (?1 IS NULL OR kind=?1)",
+            params![kind_str, now_iso()],
+        )
+    })
 }
 
 /// 单条重试。区分"任务不存在"与"不在失败状态"，供 P0-2 的失败面板决定提示方式。
-pub fn retry_job(conn: &Connection, id: &str) -> Result<(), String> {
-    let n = conn
-        .execute(
+/// 成功时返回该任务的 kind——命令层用它决定自动拉起哪个 runner（DESIGN §3.3）。
+pub fn retry_job(conn: &Connection, id: &str) -> Result<JobKind, String> {
+    let n = retry(|| {
+        conn.execute(
             "UPDATE jobs SET status='pending', attempts=0, priority=5,
                              error_msg=NULL, started_at=NULL, finished_at=NULL
              WHERE id=?1 AND status='failed'",
             params![id],
         )
-        .map_err(|e| e.to_string())?;
+    })?;
     if n > 0 {
-        return Ok(());
+        let kind_str: String = conn
+            .query_row("SELECT kind FROM jobs WHERE id=?1", params![id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        return JobKind::parse(&kind_str);
     }
-    let exists: Option<i64> = conn
-        .query_row("SELECT 1 FROM jobs WHERE id=?1", params![id], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
+    let exists: Option<i64> = retry(|| {
+        conn.query_row("SELECT 1 FROM jobs WHERE id=?1", params![id], |r| r.get::<_, i64>(0))
+            .optional()
+    })?;
     if exists.is_none() {
         Err("该任务已不存在".to_string())
     } else {
@@ -297,20 +433,20 @@ pub fn retry_job(conn: &Connection, id: &str) -> Result<(), String> {
 /// 已达重试上限的转 failed，避免无限重启循环。
 pub fn reset_stale_running(conn: &Connection) -> Result<usize, String> {
     let now = now_iso();
-    let a = conn
-        .execute(
+    let a = retry(|| {
+        conn.execute(
             "UPDATE jobs SET status='pending', started_at=NULL
              WHERE status='running' AND attempts < ?1",
             params![MAX_ATTEMPTS],
         )
-        .map_err(|e| e.to_string())?;
-    let b = conn
-        .execute(
+    })?;
+    let b = retry(|| {
+        conn.execute(
             "UPDATE jobs SET status='failed', finished_at=?2
              WHERE status='running' AND attempts >= ?1",
             params![MAX_ATTEMPTS, now],
         )
-        .map_err(|e| e.to_string())?;
+    })?;
     Ok(a + b)
 }
 
@@ -496,7 +632,7 @@ mod tests {
         let conn = setup_db();
         add_photos(&conn, 1);
         add_job(&conn, "j1", "embed", "p0", "failed", 3, 2);
-        assert_eq!(retry_failed(&conn, JobKind::Embed).unwrap(), 1);
+        assert_eq!(retry_failed(&conn, Some(JobKind::Embed)).unwrap(), 1);
         let (status, attempts, priority): (String, i64, i64) = conn
             .query_row("SELECT status, attempts, priority FROM jobs WHERE id='j1'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -515,7 +651,98 @@ mod tests {
         add_job(&conn, "j2", "embed", "p0", "done", 0, 5);
         assert_eq!(retry_job(&conn, "nope").unwrap_err(), "该任务已不存在");
         assert_eq!(retry_job(&conn, "j2").unwrap_err(), "该任务不在失败状态");
-        assert!(retry_job(&conn, "j1").is_ok());
+        let kind = retry_job(&conn, "j1").unwrap();
+        assert_eq!(kind, JobKind::Embed, "重试成功必须返回 kind 供命令层拉起 runner");
+    }
+
+    #[test]
+    fn list_failures_orders_and_classifies() {
+        let conn = setup_db();
+        add_photos(&conn, 2);
+        conn.execute(
+            "UPDATE photos SET display_name='猫.png' WHERE id='p0'", [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type, role)
+             VALUES ('f0','p0','D:\\cat.png',1,'t','image','primary')", [],
+        ).unwrap();
+        add_job(&conn, "j-old", "embed", "p0", "failed", 3, 5);
+        add_job(&conn, "j-new", "ocr", "p1", "failed", 3, 5);
+        conn.execute("UPDATE jobs SET error_msg='Format error decoding Jpeg: Illegal start bytes', finished_at='2026-12-01T10:00:00Z' WHERE id='j-old'", []).unwrap();
+        conn.execute("UPDATE jobs SET error_msg='No such file or directory (os error 2)', finished_at='2026-12-02T10:00:00Z' WHERE id='j-new'", []).unwrap();
+
+        let all = list_failures(&conn, None, 50, 0).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].job_id, "j-new", "必须按 finished_at DESC 排序");
+        assert_eq!(all[0].error_kind, "missing");
+        assert!(all[0].error_hint.contains("重新扫描"), "hint 必须是中文");
+        assert!(all[0].error_msg.contains("No such file"), "errorMsg 保留原文");
+        assert_eq!(all[1].error_kind, "decode");
+        assert_eq!(all[1].file_name, "猫.png");
+        assert_eq!(all[1].file_path, "D:\\cat.png");
+
+        let only_ocr = list_failures(&conn, Some(JobKind::Ocr), 50, 0).unwrap();
+        assert_eq!(only_ocr.len(), 1, "kind 过滤");
+        assert_eq!(only_ocr[0].kind, "ocr");
+
+        let page = list_failures(&conn, None, 1, 0).unwrap();
+        assert_eq!(page.len(), 1, "分页 limit 生效");
+    }
+
+    #[test]
+    fn list_failures_survives_deleted_photo_and_null_error() {
+        let conn = setup_db();
+        // jobs.photo_id 是 FK(ON DELETE CASCADE)：照片被删时任务行也会被 CASCADE 删掉，
+        // 所以"无照片"的常态是 photo_id 为 NULL（如旧数据/异常行）。LEFT JOIN + COALESCE
+        // 对 NULL photo_id 与"照片丢失的脏数据"行为完全一致，用 NULL 路径覆盖。
+        add_photos(&conn, 1);
+        add_job(&conn, "j1", "face", "p0", "failed", 3, 5);
+        conn.execute("UPDATE jobs SET photo_id=NULL, error_msg=NULL, finished_at='t' WHERE id='j1'", []).unwrap();
+        let rows = list_failures(&conn, None, 50, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file_name, "", "照片已删时 file_name 兜空串");
+        assert_eq!(rows[0].file_path, "");
+        assert_eq!(rows[0].error_kind, "unknown", "NULL error_msg → unknown");
+    }
+
+    #[test]
+    fn dismiss_moves_to_cancelled_and_counts_drop() {
+        let conn = setup_db();
+        add_photos(&conn, 3);
+        add_job(&conn, "j1", "embed", "p0", "failed", 3, 5);
+        add_job(&conn, "j2", "ocr", "p1", "failed", 3, 5);
+        add_job(&conn, "j3", "face", "p2", "failed", 3, 5);
+        conn.execute("UPDATE jobs SET finished_at='t'", []).unwrap();
+
+        let before = counts_by_kind(&conn).unwrap();
+        assert_eq!((before.embed, before.ocr, before.face, before.total), (1, 1, 1, 3));
+        assert_eq!(before.total, before.embed + before.ocr + before.face, "契约自检：total = 三者之和");
+
+        // 只忽略 embed
+        assert_eq!(dismiss_failed(&conn, Some(JobKind::Embed)).unwrap(), 1);
+        let mid = counts_by_kind(&conn).unwrap();
+        assert_eq!((mid.embed, mid.total), (0, 2));
+        let status: String = conn.query_row("SELECT status FROM jobs WHERE id='j1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "cancelled", "忽略 = failed → cancelled，不删行");
+
+        // 忽略全部
+        assert_eq!(dismiss_failed(&conn, None).unwrap(), 2);
+        let after = counts_by_kind(&conn).unwrap();
+        assert_eq!(after.total, 0, "全部忽略后计数归零");
+        // 忽略幂等：再忽略一次影响 0 行
+        assert_eq!(dismiss_failed(&conn, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn retry_failed_all_kinds_when_none() {
+        let conn = setup_db();
+        add_photos(&conn, 2);
+        add_job(&conn, "j1", "embed", "p0", "failed", 3, 5);
+        add_job(&conn, "j2", "face", "p1", "failed", 3, 5);
+        assert_eq!(retry_failed(&conn, None).unwrap(), 2, "kind=None 必须重试全部类型");
+        let s1 = stats(&conn, JobKind::Embed).unwrap();
+        let s2 = stats(&conn, JobKind::Face).unwrap();
+        assert_eq!((s1.pending, s2.pending), (1, 1));
     }
 
     #[test]

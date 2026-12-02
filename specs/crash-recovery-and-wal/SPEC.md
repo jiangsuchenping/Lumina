@@ -3,11 +3,11 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-3 |
-| 状态 | 草案 |
+| 状态 | 实现中（代码与自动化验收完成；真机 C1–C6 待执行，执行前不得改「已验收」） |
 | 优先级 | P0 |
 | 依赖 | P0-1（需要 `jobs` 的 stale running 语义） |
 | 参考 | Immich（任务恢复 / 一致性校验）、SQLite WAL 官方建议 |
-| 影响模块 | `db.rs`、`lib.rs`、`jobs.rs`、`commands.rs`、`scanner.rs` |
+| 影响模块 | `db.rs`、`startup.rs`、`lib.rs`、`jobs.rs`、`commands.rs`、`scanner.rs`、`StartupError.vue` |
 
 ---
 
@@ -40,21 +40,28 @@
 
 ## 5. 设计
 
-### 5.1 启动流程（`lib.rs::run`）
+### 5.1 启动流程（`startup::try_init`，实现定稿 2026-12-02）
 
 ```
-init_state:
-  1. 单实例锁（见 5.5）
-  2. open_database（失败 → 返回结构化错误，不 panic）
-  3. run_migrations（失败 → 同上）
-  4. quick_check（PRAGMA quick_check(1)，失败 → 标记 db_corrupted=true 但不阻止启动）
-  5. jobs::reset_stale_running()
-  6. scanner::reset_stale_scan_state()
-  7. wal_checkpoint(TRUNCATE)
+try_init(data_dir):
+  1. acquire_lock（单实例锁，见 5.5）——失败归 locked/dbOpenFailed
+  2. 处理 rebuild.pending 标记（把旧库改名保留后正常建库）
+  3. open_database（失败 → 结构化错误，不 panic；
+     报 "not a database"/"malformed" → 归 corrupted）
+  4. quick_check(1) —— 放在迁移之前：截断库在迁移阶段会先报错，
+     先迁移会把"库坏了"误报成"升级失败"
+  5. run_migrations（失败 → migrationFailed；损坏特征仍归 corrupted）
+  6. jobs::reset_stale_running()
+  7. scanner::reset_stale_scan_state()
+  8. wal_checkpoint(TRUNCATE)
+  9. build_state 组装 AppState
 ```
 
-- `setup` 中失败时：`app.manage(StartupError)`，窗口照常显示，前端调用 `startup_status()` 拿到错误并渲染「修复页」（重建索引 / 打开数据目录 / 退出）。
+- `setup` 中失败时：`app.manage(StartupStatus)`，窗口照常显示，前端第一个 invoke 必须是
+  `startup_status()`，非 `ok` 则渲染「修复页」（重建索引 / 打开数据目录 / 退出）。
 - 迁移失败属于不可自愈，但必须给出可读原因 + 数据目录路径。
+- 自检失败（quick_check 非 ok 或打开阶段报损坏特征）**跳过 6–9 步**，
+  绝不在损坏库上做任何写操作。
 
 ### 5.2 自愈规则
 
@@ -84,20 +91,32 @@ pub fn with_retry<T>(f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result
 - 新增：启动时 `PRAGMA wal_checkpoint(TRUNCATE)`；每个 job kind 队列跑完后同样执行一次。
 - 不做定时 checkpoint（避免后台线程复杂度）；`-wal` 大小写入诊断报告（P0-5）便于观察。
 
-### 5.5 单实例锁
+### 5.5 单实例锁（实现定稿 2026-12-02，取代原「锁文件 + PID」草案）
 
-- 现状：未实现。两个实例同时写同一库 → 大量 BUSY + 状态错乱。
-- 方案：启动时在 `data_dir` 创建 `lumina.lock`（`OpenOptions::new().create_new(true)`），写入 PID；已存在则检查 PID 是否存活，存活 → 提示「已有一个 Lumina 在运行」并退出；不存活 → 视为残留锁，覆盖。
-- Windows 上进程存活判断用 `tasklist` 之外的轻量方式：`sysinfo` crate 不引入；改用「尝试独占打开 DB」不可靠。**取舍：只做锁文件 + PID，不做存活探测**，残留锁在启动时若 PID 不在进程表（可用 `std::process::Command` 调 `tasklist`，但引入外部依赖）——**最终采用：锁文件 + 非阻塞文件锁（`fs2` 需新依赖，放弃）**。
-  - 简化定稿：**只用锁文件记录 PID，不做自动清理**；启动发现锁文件时提示用户"若确认没有其他实例在运行，点继续"，点继续则覆盖。避免引入新依赖，也避免误杀。
+- 现状：已实现，见 `startup::acquire_lock`。
+- 方案：启动时以 `OpenOptionsExt::share_mode(0)` 打开 `data_dir/lumina.lock`——
+  以**零共享**方式打开，第二个进程再打开必然拿到 `ERROR_SHARING_VIOLATION`（os error 32）。
+- 关键性质：
+  - 锁由**操作系统句柄**持有，不写 PID、不探测进程存活；
+  - 进程以任何方式退出（正常 / 崩溃 / `taskkill /F`）句柄由内核关闭，锁**自动释放**；
+  - 因此**不存在残留锁**：没有"点继续覆盖残留锁"的交互，也无需引入 `fs2`/`sysinfo` 依赖。
+- 非 Windows 退回 `create_new(true)`（桌面端当前只发 Windows，保底路径）。
+- 锁获取失败区分两类：os error 32 / AlreadyExists → `locked`（双开页，无强制继续）；
+  其它（如目录不可写）→ `dbOpenFailed`。
+- ⚠️ 代价：`share_mode(0)` 期间锁文件不能被任何程序（含杀软）打开；
+  文件零字节且生命周期等于进程，无实际影响。
 
-### 5.6 索引损坏的处置
+### 5.6 索引损坏的处置（实现定稿 2026-12-02）
 
-- `quick_check` 失败 → `startup_status().dbCorrupted = true`。
-- 前端显示「索引库损坏」页，两个按钮：
-  1. **重建索引**：关闭连接 → 把 `lumina.db` 重命名为 `lumina.db.corrupt-<时间戳>` → 重新建库 → 提示重新扫描（原图不受影响）。
-  2. **退出**。
-- 红线：绝不自动删除数据库文件，必须用户点确认。
+- `quick_check` 失败或打开阶段报损坏特征 → `startup_status().state = "corrupted"`、`canRebuild = true`。
+- 前端显示「索引库损坏」页，三个操作：
+  1. **重建索引**（二次确认）→ `rebuild_index_db(confirm=true)` 只写 `rebuild.pending` 标记
+     并返回 `{ ok, needRestart: true }`；前端提示后用 `getCurrentWindow().close()` 关窗
+     （不用 `app.exit(0)`，未装 process 插件）。**下次启动**把 `lumina.db` / `-wal` / `-shm`
+     改名为 `lumina.db.corrupt-<时间戳>`（保留可排查）后正常建库；
+  2. **打开数据目录**；
+  3. **退出**。
+- 红线：绝不自动删除数据库文件，必须用户点确认；旧库只改名不删除。
 
 ## 6. 红线
 
