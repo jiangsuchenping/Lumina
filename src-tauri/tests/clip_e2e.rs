@@ -6,7 +6,7 @@
 
 use lumina_lib::clip::ClipModel;
 use lumina_lib::model_registry;
-use lumina_lib::vector_store::{self, BruteForceStore, VecRecord, VectorStore};
+use lumina_lib::vector_store::{BruteForceStore, VecRecord, VectorStore};
 use std::path::PathBuf;
 
 fn data_dir() -> PathBuf {

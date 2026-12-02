@@ -81,6 +81,12 @@ let unlistenProgress: UnlistenFn | null = null;
 
 const persons = computed(() => album.value?.persons ?? []);
 const unassigned = computed(() => album.value?.unassigned ?? []);
+// 待确认区必须把「已排除」的脸也列出来 —— 否则排除后没有任何恢复入口
+// （restoreFace 曾写了却没接到模板上）。但它们不算"待确认"：
+// 计数只算未排除的，列表里置灰并排到最后，按钮由「✕ 排除」换成「↺ 恢复」。
+const unassignedActive = computed(() => unassigned.value.filter((m) => !m.isExcluded));
+const unassignedExcluded = computed(() => unassigned.value.filter((m) => m.isExcluded));
+const unassignedSorted = computed(() => [...unassignedActive.value, ...unassignedExcluded.value]);
 
 const stateText = computed(() => {
   if (!enabled.value) return "人脸识别已停用";
@@ -143,6 +149,9 @@ async function refreshAlbum() {
   } catch (e) {
     message.value = `读取人物簇失败：${e}`;
   }
+  // 相册变了，状态栏的「N 个人物簇」必须同步刷新：排除 / 移出某簇最后一张脸时，
+  // 整个簇会被后端清理（空壳簇），不同步就会留下"1 个人物簇"的假状态。
+  await refreshStatus();
 }
 
 async function refreshStatus() {
@@ -515,39 +524,56 @@ const reassignTargets = computed(() =>
 
           <!-- 成员明细：人脸粒度 -->
           <div v-if="expandedId === person.personId" class="member-list">
-            <div v-for="m in person.members" :key="m.faceId" class="member">
+            <div v-for="m in person.members" :key="m.faceId" class="member" :class="{ excluded: m.isExcluded }">
               <img v-if="faceThumbs[m.faceId]" :src="faceThumbs[m.faceId]" class="member-thumb"
                    title="点击查看原图" @click="emit('open-photo', m.photoId)" />
               <div v-else class="member-thumb placeholder" title="点击查看原图"
                    @click="emit('open-photo', m.photoId)">…</div>
               <div class="member-tools">
                 <button class="mini" title="改归属到其他人物簇" @click="openReassign(m)">改</button>
-                <button class="mini danger" title="排除该人脸（误检）" @click="excludeFace(m)">✕</button>
+                <button v-if="m.isExcluded" class="mini" title="恢复该人脸（重新参与聚类）"
+                        @click="restoreFace(m)">↺</button>
+                <button v-else class="mini danger" title="排除该人脸（误检）" @click="excludeFace(m)">✕</button>
               </div>
               <span class="member-tag" :class="{ manual: m.source === 'user' }">
                 {{ m.source === "user" ? "人工" : "自动" }}
                 <template v-if="m.quality !== null"> · 质{{ Math.round(m.quality * 100) }}</template>
               </span>
+              <span v-if="m.isExcluded" class="excluded-tag">已排除</span>
             </div>
             <div v-if="!person.members.length" class="member-empty">该簇暂无成员</div>
           </div>
         </article>
       </div>
 
-      <!-- 未分配人脸：待确认区 -->
+      <!-- 未分配人脸：待确认区（已排除的置灰排最后，可一键恢复） -->
       <section v-if="unassigned.length" class="unassigned">
-        <h3>待确认人脸 <span class="badge">{{ unassigned.length }}</span></h3>
-        <p class="hint">点头像查看原图；悬停可「＋」归入人物（未命名的会排在最前），「✕」排除误检（画作、雕像等）。</p>
+        <h3>
+          待确认人脸 <span class="badge">{{ unassignedActive.length }}</span>
+          <span v-if="unassignedExcluded.length" class="excluded-count">
+            另有 {{ unassignedExcluded.length }} 张已排除
+          </span>
+        </h3>
+        <p class="hint">
+          点头像查看原图；悬停可「＋」归入人物（未命名的会排在最前），「✕」排除误检（画作、雕像等）；
+          已排除的显示为灰色，点「↺」恢复。
+        </p>
         <div class="unassigned-grid">
-          <div v-for="m in unassigned" :key="m.faceId" class="member">
+          <div v-for="m in unassignedSorted" :key="m.faceId" class="member" :class="{ excluded: m.isExcluded }">
             <img v-if="faceThumbs[m.faceId]" :src="faceThumbs[m.faceId]" class="member-thumb"
                  title="点击查看原图" @click="emit('open-photo', m.photoId)" />
             <div v-else class="member-thumb placeholder" title="点击查看原图"
                  @click="emit('open-photo', m.photoId)">…</div>
             <div class="member-tools">
-              <button class="mini" title="归入某个人物簇" @click="openReassign(m)">＋</button>
-              <button class="mini danger" title="排除该人脸" @click="excludeFace(m)">✕</button>
+              <template v-if="m.isExcluded">
+                <button class="mini" title="恢复该人脸（重新参与聚类）" @click="restoreFace(m)">↺</button>
+              </template>
+              <template v-else>
+                <button class="mini" title="归入某个人物簇" @click="openReassign(m)">＋</button>
+                <button class="mini danger" title="排除该人脸" @click="excludeFace(m)">✕</button>
+              </template>
             </div>
+            <span v-if="m.isExcluded" class="excluded-tag">已排除</span>
           </div>
         </div>
       </section>
@@ -715,6 +741,16 @@ const reassignTargets = computed(() =>
 }
 .member-tag.manual { color: #d9822b; font-weight: 600; }
 .member-empty { font-size: 12px; color: #aab0bd; grid-column: 1 / -1; }
+/* 已排除的人脸：置灰 + 左上角标，操作按钮常显（只有「↺ 恢复」） */
+.member.excluded .member-thumb { opacity: 0.38; filter: grayscale(1); }
+.member.excluded .member-tag { color: #c3c8d2; }
+.member.excluded .member-tools { opacity: 1; }
+.excluded-tag {
+  position: absolute; left: 3px; top: 3px;
+  background: rgba(90, 96, 110, 0.85); color: #fff;
+  font-size: 9px; line-height: 1.5; padding: 0 4px; border-radius: 3px;
+  pointer-events: none;
+}
 
 /* 待确认区 */
 .unassigned {
@@ -722,6 +758,7 @@ const reassignTargets = computed(() =>
   border-radius: 10px; padding: 14px 16px;
 }
 .unassigned h3 { margin: 0 0 4px; font-size: 13px; color: #1f2430; }
+.excluded-count { margin-left: 6px; font-size: 11px; color: #aab0bd; font-weight: 400; }
 .unassigned .hint { margin: 0 0 10px; font-size: 12px; color: #8a90a0; }
 .badge {
   background: #eef0f4; color: #7a8192; border-radius: 8px;

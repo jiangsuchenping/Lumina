@@ -362,7 +362,10 @@ pub fn reassign_face(
         [face_id],
     )
     .map_err(|e| format!("清除自动归属失败: {}", e))?;
-    assign_face_to_person(conn, face_id, person_id, confidence, "user")
+    assign_face_to_person(conn, face_id, person_id, confidence, "user")?;
+    // 搬走的可能是源簇的最后一张脸 → 源簇变空壳，清掉
+    prune_empty_persons(conn)?;
+    Ok(())
 }
 
 /// 人工修正：把一张人脸**移出**人物簇（回到"未分配"待确认区）。
@@ -372,6 +375,8 @@ pub fn reassign_face(
 pub fn unassign_face(conn: &Connection, face_id: &str) -> Result<(), String> {
     conn.execute("DELETE FROM face_person WHERE face_id=?1", [face_id])
         .map_err(|e| format!("清除人脸归属失败: {}", e))?;
+    // 移出的可能是该簇最后一张脸 → 清掉空壳簇
+    prune_empty_persons(conn)?;
     Ok(())
 }
 
@@ -449,6 +454,8 @@ pub fn set_face_excluded(
         [face_id],
     )
     .map_err(|e| format!("清除自动归属失败: {}", e))?;
+    // 排除的是某簇最后一张脸时，该簇会变成 0 成员的空壳 → 顺手清掉
+    prune_empty_persons(conn)?;
     Ok(())
 }
 
@@ -507,12 +514,18 @@ pub fn load_face_album(
                 source: source_map.get(fid).cloned().unwrap_or_else(|| "auto".to_string()),
             });
         }
+        // 空壳簇不展示：成员归属已被删光（排除 / 移出），或成员的人脸记录
+        // 不属于当前引擎版本（换模型后旧特征失效）。历史库里可能残留这类行。
+        if members.is_empty() {
+            continue;
+        }
         out.push(PersonWithMembers {
             person_id: p.person_id.clone(),
             display_name: p.display_name.clone(),
             is_locked: p.is_locked,
             is_hidden: p.is_hidden,
-            face_count: member_faces.len() as i64,
+            // 用真实渲染出的成员数，而不是归属行数：后者可能含指向已删人脸的孤儿记录
+            face_count: members.len() as i64,
             cover_photo_id: p.cover_photo_id.clone(),
             member_photo_ids,
             members,
@@ -545,10 +558,35 @@ pub fn load_face_album(
     })
 }
 
-/// 统计人物簇数量。
+/// 统计人物簇数量（只算**有成员**的簇）。
+///
+/// 不能直接 `COUNT(*) FROM persons`：簇内人脸被逐一排除 / 移出后，
+/// `face_person` 的归属记录会被删光，但 `persons` 行还留着（"空壳簇"）。
+/// 2026-12-02 实测：7 张误检脸被全部排除后，留下 1 个 0 成员的空壳簇，
+/// 状态栏显示"1 个人物簇"而相册里一张都看不到。
 pub fn count_persons(conn: &Connection) -> Result<i64, String> {
-    conn.query_row("SELECT COUNT(*) FROM persons", [], |r| r.get(0))
-        .map_err(|e| format!("统计 persons 失败: {}", e))
+    conn.query_row(
+        "SELECT COUNT(*) FROM persons p WHERE EXISTS \
+         (SELECT 1 FROM face_person fp WHERE fp.person_id = p.id)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| format!("统计 persons 失败: {}", e))
+}
+
+/// 清理"空壳簇"：没有任何成员归属的 persons 行。
+///
+/// 归属被删光（排除 / 移出 / 改归属）后，簇本身已无意义：
+/// - 状态栏会多算一个簇，相册里却出现 0 张脸的空卡片；
+/// - 更糟的是它的中心向量还留在库里，下一轮聚类会拿这个"垃圾中心"
+///   继续吸附人脸 —— 被排除的误检簇会反复复活。
+pub fn prune_empty_persons(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM persons WHERE NOT EXISTS \
+         (SELECT 1 FROM face_person fp WHERE fp.person_id = persons.id)",
+        [],
+    )
+    .map_err(|e| format!("清理空人物簇失败: {}", e))
 }
 
 /// 统计未分配到任何人物簇的人脸数（待确认区）。
@@ -833,6 +871,63 @@ mod tests {
         create_person(&conn, "person-1", None, &[1.0, 0.0], None).unwrap();
         assert_eq!(count_unassigned_faces(&conn, "v1").unwrap(), 2);
         assign_face_to_person(&conn, "f1", "person-1", Some(0.9), "auto").unwrap();
+        assert_eq!(count_unassigned_faces(&conn, "v1").unwrap(), 1);
+    }
+
+    /// 空壳簇：成员被全部排除后，persons 行必须清掉、计数归零、相册不再展示。
+    #[test]
+    fn excluding_last_member_prunes_empty_person() {
+        let conn = setup();
+        conn.execute("INSERT INTO photos (id) VALUES ('p1')", []).unwrap();
+        upsert_face(&conn, &sample_face("f1", "p1")).unwrap();
+        upsert_face(&conn, &sample_face("f2", "p1")).unwrap();
+        create_person(&conn, "person-1", None, &[1.0, 0.0], Some("p1")).unwrap();
+        assign_face_to_person(&conn, "f1", "person-1", Some(0.9), "auto").unwrap();
+        assign_face_to_person(&conn, "f2", "person-1", Some(0.9), "auto").unwrap();
+        assert_eq!(count_persons(&conn).unwrap(), 1);
+
+        set_face_excluded(&conn, "f1", true).unwrap();
+        assert_eq!(count_persons(&conn).unwrap(), 1, "还剩一张脸，簇不该消失");
+
+        set_face_excluded(&conn, "f2", true).unwrap();
+        assert_eq!(
+            count_persons(&conn).unwrap(),
+            0,
+            "最后一张脸被排除后，空壳簇应被清掉"
+        );
+        assert!(load_face_album(&conn, "v1").unwrap().persons.is_empty());
+    }
+
+    /// 历史库里已存在的空壳簇（归属早被删光）不能算进计数、也不能展示。
+    #[test]
+    fn stale_empty_person_is_not_counted_nor_listed() {
+        let conn = setup();
+        conn.execute("INSERT INTO photos (id) VALUES ('p1')", []).unwrap();
+        upsert_face(&conn, &sample_face("f1", "p1")).unwrap();
+        // 直接造一条没有任何 face_person 的 persons 行（模拟旧版本残留）
+        create_person(&conn, "ghost", None, &[1.0, 0.0], None).unwrap();
+        assert_eq!(count_persons(&conn).unwrap(), 0);
+        assert!(load_face_album(&conn, "v1").unwrap().persons.is_empty());
+        assert_eq!(prune_empty_persons(&conn).unwrap(), 1);
+        assert!(load_persons(&conn).unwrap().is_empty());
+    }
+
+    /// 移出 / 改归属同样会搬空源簇，也要顺手清掉空壳。
+    #[test]
+    fn unassign_and_reassign_prune_source_person() {
+        let conn = setup();
+        conn.execute("INSERT INTO photos (id) VALUES ('p1')", []).unwrap();
+        upsert_face(&conn, &sample_face("f1", "p1")).unwrap();
+        create_person(&conn, "src", None, &[1.0, 0.0], None).unwrap();
+        create_person(&conn, "dst", None, &[0.0, 1.0], None).unwrap();
+        assign_face_to_person(&conn, "f1", "src", Some(0.9), "auto").unwrap();
+
+        reassign_face(&conn, "f1", "dst", Some(1.0)).unwrap();
+        assert_eq!(count_persons(&conn).unwrap(), 1, "源簇搬空后应只剩目标簇");
+        assert_eq!(load_persons(&conn).unwrap()[0].person_id, "dst");
+
+        unassign_face(&conn, "f1").unwrap();
+        assert_eq!(count_persons(&conn).unwrap(), 0);
         assert_eq!(count_unassigned_faces(&conn, "v1").unwrap(), 1);
     }
 }

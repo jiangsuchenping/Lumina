@@ -10,7 +10,9 @@ pub const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 pub const MIGRATION_0002: &str = include_str!("../../migrations/0002_scan_excludes.sql");
 /// 0003 增量迁移：faces 表记录 FIQA 低质量判定
 pub const MIGRATION_0003: &str = include_str!("../../migrations/0003_face_quality_rejected.sql");
-const SCHEMA_VERSION: u32 = 3;
+/// 0004 增量迁移：任务队列活跃任务唯一索引（先清重复活跃行）
+pub const MIGRATION_0004: &str = include_str!("../../migrations/0004_jobs_active_index.sql");
+const SCHEMA_VERSION: u32 = 4;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -51,6 +53,11 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         if !table_has_column(conn, "faces", "quality_rejected")? {
             conn.execute_batch(MIGRATION_0003)?;
         }
+    }
+    if current < 4 {
+        // 0004 是「先 UPDATE 清理重复活跃行，再 CREATE UNIQUE INDEX」，
+        // 两条语句都可重复执行：UPDATE 有 status IN (...) 条件，索引有 IF NOT EXISTS。
+        conn.execute_batch(MIGRATION_0004)?;
     }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -157,6 +164,81 @@ mod tests {
 
         // 迁移幂等：重复执行不报错
         run_migrations(&conn).unwrap();
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn migration_0004_dedupes_active_jobs_and_creates_unique_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_0001).unwrap();
+        conn.execute_batch(MIGRATION_0002).unwrap();
+        conn.execute_batch(MIGRATION_0003).unwrap();
+        conn.pragma_update(None, "user_version", 3u32).unwrap();
+
+        // 已有照片与一条历史 done 任务，升级不得破坏
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, created_at, updated_at) VALUES ('p1','h1','t','t')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, status, created_at) VALUES ('j-done','embed','p1','done','t')",
+            [],
+        )
+        .unwrap();
+        // 同一 (kind, photo_id) 有两条活跃行 —— 迁移必须清理掉旧的
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, status, created_at) VALUES ('j-old','ocr','p1','pending','t1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, status, created_at) VALUES ('j-new','ocr','p1','running','t2')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap(); // v3 → v4
+
+        let cancelled: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs WHERE id='j-old' AND status='cancelled'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cancelled, 1, "重复的旧活跃行应置 cancelled");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs WHERE id='j-new' AND status='running'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "最新的活跃行应保留");
+        let done: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs WHERE id='j-done' AND status='done'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(done, 1, "历史 done 任务不得被改动");
+
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_jobs_active'",
+                [], |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "应建立 idx_jobs_active");
+
+        // 索引生效：再插一条同 (kind, photo_id) 的活跃任务必须失败
+        let dup = conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, status, created_at) VALUES ('j-dup','ocr','p1','pending','t3')",
+            [],
+        );
+        assert!(dup.is_err(), "活跃任务唯一索引应拒绝重复入队");
+
+        // 幂等：重复迁移不报错，且 cancelled 行可重新入队（部分索引只约束活跃行）
+        run_migrations(&conn).unwrap();
+        // 先把唯一一条活跃行结束掉，再复活 cancelled 行；若索引错误地约束了
+        // 非活跃行，下面 UPDATE 就会失败。
+        conn.execute("UPDATE jobs SET status='done' WHERE id='j-new'", []).unwrap();
+        conn.execute("UPDATE jobs SET status='pending' WHERE id='j-old'", []).unwrap();
+        let revived: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs WHERE id='j-old' AND status='pending'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(revived, 1, "cancelled 行应可重新入队");
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
     }

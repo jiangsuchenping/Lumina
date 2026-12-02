@@ -13,19 +13,27 @@ pub trait Thumbnailer: Send + Sync {
     fn generate(&self, src: &Path, dst: &Path, max_size: u32) -> Result<(u32, u32), String>;
 }
 
+/// 按**内容魔数**解码图片，不信任扩展名。
+///
+/// 实测库里存在 `.jpeg` 实为 PNG（魔数 `89504E47`）、`.png` 实为 JPEG（`FFD8FF`）的文件。
+/// `image::open` 按扩展名选解码器会直接失败 —— 缩略图生成、向量化、OCR 都会栽在这上面
+/// （症状：每次启动都重试这 2 张、日志刷屏，且永远进不了索引）。
+pub fn load_image_guess(src: &Path) -> Result<image::DynamicImage, String> {
+    let file =
+        std::fs::File::open(src).map_err(|e| format!("打开失败 {}: {}", src.display(), e))?;
+    image::ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|e| format!("读取失败 {}: {}", src.display(), e))?
+        .decode()
+        .map_err(|e| format!("解码失败 {}: {}", src.display(), e))
+}
+
 /// 纯 Rust 实现（image crate，MIT/Apache-2.0）
 pub struct RustThumbnailer;
 
 impl Thumbnailer for RustThumbnailer {
     fn generate(&self, src: &Path, dst: &Path, max_size: u32) -> Result<(u32, u32), String> {
-        // 按内容魔数探测格式，不信任扩展名（实测存在 .jpeg 实为 PNG / .png 实为 JPEG
-        // 的文件；image::open 按扩展名选解码器会直接解码失败）。
-        let file = std::fs::File::open(src).map_err(|e| format!("打开失败 {}: {}", src.display(), e))?;
-        let img = image::ImageReader::new(BufReader::new(file))
-            .with_guessed_format()
-            .map_err(|e| format!("读取失败 {}: {}", src.display(), e))?
-            .decode()
-            .map_err(|e| format!("解码失败 {}: {}", src.display(), e))?;
+        let img = load_image_guess(src)?;
         let (w, h) = scaled_dims(img.width(), img.height(), max_size);
         let thumb = img.resize_exact(w, h, FilterType::Triangle);
         if let Some(parent) = dst.parent() {
@@ -48,13 +56,7 @@ pub fn crop_face(
     bbox: (u32, u32, u32, u32),
     size: u32,
 ) -> Result<image::DynamicImage, String> {
-    let file =
-        std::fs::File::open(src).map_err(|e| format!("打开失败 {}: {}", src.display(), e))?;
-    let img = image::ImageReader::new(BufReader::new(file))
-        .with_guessed_format()
-        .map_err(|e| format!("读取失败 {}: {}", src.display(), e))?
-        .decode()
-        .map_err(|e| format!("解码失败 {}: {}", src.display(), e))?;
+    let img = load_image_guess(src)?;
 
     let (iw, ih) = (img.width(), img.height());
     let (bx, by, bw, bh) = bbox;

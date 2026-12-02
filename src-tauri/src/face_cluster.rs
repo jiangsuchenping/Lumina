@@ -393,6 +393,10 @@ pub fn run_round(
     conn: &rusqlite::Connection,
     round: ClusterRound,
 ) -> Result<RoundStats, String> {
+    // 先清掉空壳簇（成员已被排除 / 搬走，只剩一条 persons 行）。
+    // 它们的中心向量是"垃圾"：留着会在本轮继续吸附人脸，让误检簇反复复活。
+    crate::face_store::prune_empty_persons(conn)?;
+
     let faces = crate::face_store::load_faces(conn, FACE_ENGINE_VERSION)?;
     let persons = crate::face_store::load_persons(conn)?;
     let assignments = crate::face_store::load_assignments(conn)?;

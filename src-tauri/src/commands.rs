@@ -10,37 +10,47 @@ use crate::thumbnail::RustThumbnailer;
 use crate::vector_store::{self, SearchHit, VecRecord, VectorStore};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
 
 /// 应用共享状态：SQLite 连接（单写者，Mutex 保护）+ 数据目录 + 缩略图目录
 /// + CLIP 模型（懒加载，加载失败时保持 None，可通过 model_status 查看原因）。
+#[derive(Clone)]
 pub struct AppState {
-    pub conn: Mutex<Connection>,
-    pub data_dir: PathBuf,
-    pub thumb_dir: PathBuf,
+    pub conn: Arc<Mutex<Connection>>,
+    pub data_dir: Arc<PathBuf>,
+    pub thumb_dir: Arc<PathBuf>,
     /// CLIP 模型：None=未加载；Some=已加载。用 Mutex 保护（推理需 &mut）。
-    pub clip: Mutex<Option<ClipModel>>,
+    pub clip: Arc<Mutex<Option<ClipModel>>>,
     /// 最近一次 CLIP 加载错误（供前端展示）。
-    pub clip_error: Mutex<Option<String>>,
+    pub clip_error: Arc<Mutex<Option<String>>>,
     /// 共享 ONNX Runtime 环境：CLIP 与 OCR 共用同一份 onnxruntime.dll。
     /// ort 的动态库加载是全局单例，必须复用同一个 Environment。
-    pub ort_env: Mutex<Option<ort::environment::Environment>>,
+    pub ort_env: Arc<Mutex<Option<ort::environment::Environment>>>,
     /// OCR 引擎：None=未加载；Some=已加载。用 Mutex 保护（推理需 &mut）。
-    pub ocr: Mutex<Option<OcrEngine>>,
+    pub ocr: Arc<Mutex<Option<OcrEngine>>>,
     /// 最近一次 OCR 加载错误（供前端展示）。
-    pub ocr_error: Mutex<Option<String>>,
+    pub ocr_error: Arc<Mutex<Option<String>>>,
     /// 人脸引擎：None=未加载；Some=已加载。用 Mutex 保护（推理需 &mut）。
-    pub face: Mutex<Option<crate::face::FaceEngine>>,
+    pub face: Arc<Mutex<Option<crate::face::FaceEngine>>>,
     /// 最近一次人脸模型加载错误（供前端展示）。
-    pub face_error: Mutex<Option<String>>,
+    pub face_error: Arc<Mutex<Option<String>>>,
     /// 人脸识别是否已启用（隐私开关）。
     ///
     /// 语义（2026-12-01 依用户要求调整为普通设置项，参照 digiKam/Immich）：
     /// - **首次启用**需二次确认（隐私告知），启用后持久化到 settings 表；
     /// - 重启后自动恢复上次状态，**不再重复弹窗**；
     /// - **停用**会清空全部人脸数据（数据丢失操作），永远需要二次确认。
-    pub face_enabled: Mutex<bool>,
+    pub face_enabled: Arc<Mutex<bool>>,
+    /// 每种 kind 的 runner 运行状态：用于 run_jobs 判断"已在跑"与取消信号。
+    pub runners: Arc<Mutex<std::collections::HashMap<String, RunnerHandle>>>,
+}
+
+/// 一个 kind 的 runner 句柄。drop 时 stop 置位、线程自然退出。
+pub struct RunnerHandle {
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[allow(dead_code)]
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 /// 读 settings 表的布尔值（key 不存在或解析失败返回 None）。
@@ -72,18 +82,24 @@ pub fn init_state(data_dir: PathBuf) -> Result<AppState, String> {
     // 人脸识别开关恢复：默认自动启用（模型文件就绪即用，无启用门槛——2026-12-01
     // 依用户要求去掉启用确认仪式）；用户显式停用过（settings=false）则保持停用。
     let face_on = read_setting_bool(&conn, "face_enabled").unwrap_or(true);
+    // 单进程模型：启动时不可能有活跃 runner，残留的 running 一律复位。
+    // 必须在 manage 之前、模型加载之前完成，避免把旧任务状态带到新会话。
+    if let Err(e) = crate::jobs::reset_stale_running(&conn) {
+        eprintln!("[jobs] 启动复位失败: {}", e);
+    }
     Ok(AppState {
-        conn: Mutex::new(conn),
-        data_dir,
-        thumb_dir,
-        clip: Mutex::new(None),
-        clip_error: Mutex::new(None),
-        ort_env: Mutex::new(None),
-        ocr: Mutex::new(None),
-        ocr_error: Mutex::new(None),
-        face: Mutex::new(None),
-        face_error: Mutex::new(None),
-        face_enabled: Mutex::new(face_on),
+        conn: Arc::new(Mutex::new(conn)),
+        data_dir: Arc::new(data_dir),
+        thumb_dir: Arc::new(thumb_dir),
+        clip: Arc::new(Mutex::new(None)),
+        clip_error: Arc::new(Mutex::new(None)),
+        ort_env: Arc::new(Mutex::new(None)),
+        ocr: Arc::new(Mutex::new(None)),
+        ocr_error: Arc::new(Mutex::new(None)),
+        face: Arc::new(Mutex::new(None)),
+        face_error: Arc::new(Mutex::new(None)),
+        face_enabled: Arc::new(Mutex::new(face_on)),
+        runners: Arc::new(Mutex::new(std::collections::HashMap::new())),
     })
 }
 
@@ -115,8 +131,26 @@ pub fn add_scan_root(state: State<'_, AppState>, path: String) -> Result<serde_j
     Ok(serde_json::json!({ "ok": true, "path": path }))
 }
 
-/// 扫描指定根目录（同步执行，前端显示进度）。自动应用全部排除目录。
-#[tauri::command]
+/// 扫描专用连接：与主连接并发读写（WAL 下读不阻塞，写由 SQLite 串行化）。
+///
+/// 扫描是分钟级操作。若整段占用 `state.conn` 的 Mutex，扫描期间
+/// `list_photos` / `read_face_thumbnail` / `list_persons` 等命令会全部排队 ——
+/// 表现为"加了目录正在扫描，界面点什么都没反应"。独立连接让读操作照常进行，
+/// 写入靠 SQLite 写锁 + busy_timeout 排队。
+fn open_scan_conn(state: &AppState) -> Result<rusqlite::Connection, String> {
+    let conn = crate::db::open_database(&state.data_dir)
+        .map_err(|e| format!("打开扫描连接失败: {}", e))?;
+    // 扫描写入与主连接的写入（向量化 / 人脸入库）可能撞车，放宽等待上限
+    conn.pragma_update(None, "busy_timeout", 15000)
+        .map_err(|e| format!("设置扫描连接 busy_timeout 失败: {}", e))?;
+    Ok(conn)
+}
+
+/// 扫描指定根目录（前端显示进度）。自动应用全部排除目录。
+///
+/// ⚠️ 必须 `async`：全盘遍历 + 缩略图生成是分钟级操作，留在主线程会冻结窗口。
+/// 扫描使用**独立连接**（见 `open_scan_conn`），不长时间占用 `state.conn`。
+#[tauri::command(async)]
 pub fn scan_directory(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
@@ -126,12 +160,16 @@ pub fn scan_directory(
     if !root.is_dir() {
         return Err(format!("目录不存在: {}", path));
     }
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let excludes = scanner::list_excludes(&conn);
+    // 只短暂持锁读取排除目录，扫描本身走独立连接
+    let excludes = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        scanner::list_excludes(&conn)
+    };
+    let scan_conn = open_scan_conn(&state)?;
     let engine = RustThumbnailer;
     let app_ref = app.clone();
     let (added, skipped, errors) = scanner::scan_root_with_excludes(
-        &conn,
+        &scan_conn,
         &root,
         &state.thumb_dir,
         &engine,
@@ -142,7 +180,7 @@ pub fn scan_directory(
             }));
         }),
     );
-    drop(conn);
+    drop(scan_conn);
     let guard = state.conn.lock().map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
         "added": added, "skipped": skipped, "errors": errors,
@@ -151,7 +189,7 @@ pub fn scan_directory(
 }
 
 /// 扫描全部启用的根目录（Windows Search 风格：一次点按索引所有已勾选位置）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn scan_all(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
@@ -175,6 +213,8 @@ pub fn scan_all(
     let mut idx = 0usize;
     let count = paths.len();
     let engine = RustThumbnailer;
+    // 整个批量扫描共用一条独立连接，不占用主连接的 Mutex（见 open_scan_conn）
+    let scan_conn = open_scan_conn(&state)?;
 
     for p in &paths {
         idx += 1;
@@ -186,21 +226,20 @@ pub fn scan_all(
         let _ = app.emit("scan-progress", serde_json::json!({
             "scanned": 0, "indexed": 0, "root": p, "index": idx, "total": count
         }));
-        let conn = state.conn.lock().map_err(|e| e.to_string())?;
         let app_ref = app.clone();
         let (a, s, e) = scanner::scan_root_with_excludes(
-            &conn, &root, &thumb_dir, &engine, &excludes,
+            &scan_conn, &root, &thumb_dir, &engine, &excludes,
             Some(&|scanned, indexed, _| {
                 let _ = app_ref.emit("scan-progress", serde_json::json!({
                     "scanned": scanned, "indexed": indexed, "root": p, "index": idx, "total": count
                 }));
             }),
         );
-        drop(conn);
         total_added += a;
         total_skipped += s;
         total_errors += e;
     }
+    drop(scan_conn);
 
     let guard = state.conn.lock().map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
@@ -210,7 +249,9 @@ pub fn scan_all(
 }
 
 /// 列出照片（分页）
-#[tauri::command]
+///
+/// 一次可取 2000 行并序列化成 JSON，属于"每次启动都跑"的热路径，放后台线程。
+#[tauri::command(async)]
 pub fn list_photos(state: State<'_, AppState>, limit: i64, offset: i64) -> Result<Vec<serde_json::Value>, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     Ok(scanner::list_photos(&conn, limit, offset))
@@ -317,7 +358,10 @@ pub fn remove_scan_exclude(state: State<'_, AppState>, id: String) -> Result<(),
 // 权限由 capabilities/default.json 的 dialog:allow-open 授予。后端只管存储与扫描。
 
 /// 读取缩略图为 data URL（前端 <img src> 直接用）
-#[tauri::command]
+///
+/// ⚠️ 必须 `async`：启动时前端会并发拉几十~几百张，每张都要读盘 + base64 编码。
+/// 留在主线程时这些调用会**串行占满事件循环**，是"启动时界面卡顿"的主因之一。
+#[tauri::command(async)]
 pub fn read_thumbnail(state: State<'_, AppState>, photo_id: String) -> Result<String, String> {
     let path = state.thumb_dir.join(format!("{}.jpg", photo_id));
     let bytes = std::fs::read(&path).map_err(|e| format!("缩略图不存在: {}", e))?;
@@ -329,7 +373,9 @@ pub fn read_thumbnail(state: State<'_, AppState>, photo_id: String) -> Result<St
 ///
 /// 按 `faces.bbox` 从原图裁出正方形人脸并缩到 128px，缓存到 `face_thumbs/`。
 /// 人物相册显示的是**人脸**而非整张照片（用户明确要求，参照小米相册）。
-#[tauri::command]
+///
+/// ⚠️ 必须 `async`：缓存未命中时要从原图解码 + 裁剪 + 编码，且前端会并发拉几十张。
+#[tauri::command(async)]
 pub fn read_face_thumbnail(state: State<'_, AppState>, face_id: String) -> Result<String, String> {
     let cache = state
         .data_dir
@@ -412,7 +458,10 @@ pub fn model_status(state: State<'_, AppState>) -> serde_json::Value {
 }
 
 /// 加载 CLIP 模型（含 SHA256 校验，红线）。返回加载结果与耗时。
-#[tauri::command]
+///
+/// ⚠️ 必须 `async`：Tauri 的同步命令在**主线程**执行，模型加载（SHA256 + ONNX
+/// Session 创建）会占住事件循环，表现为窗口卡死、无法最大化/拖动。
+#[tauri::command(async)]
 pub fn load_model(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     // 已加载则直接返回
     if let Ok(guard) = state.clip.lock() {
@@ -446,15 +495,517 @@ pub fn load_model(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
     }
 }
 
-/// 批量向量化：对尚未生成 embedding 的照片，用 CLIP 视觉塔生成 512 维向量入库。
-/// 返回 {processed, skipped, failed, total}。通过 Tauri event 推送进度。
+/// 单张照片处理：按 kind 分派到 CLIP / OCR / 人脸推理并写库。
+/// 这是命令层与队列层共用的唯一处理器——队列 runner 与旧命令都调它，
+/// 保证"命令能处理、队列不能处理"这类分叉不可能出现。
+///
+/// 不做隐私/模型加载检查（由调用方在批量开始前一次性检查），
+/// 避免每张照片重复加锁检查。返回 Err 表示这张照片处理失败，不应中断整队。
+pub(crate) fn process_one(
+    state: &AppState,
+    kind: crate::jobs::JobKind,
+    photo_id: &str,
+    path: &str,
+) -> Result<(), String> {
+    match kind {
+        crate::jobs::JobKind::Embed => {
+            let vector = {
+                let mut guard = state.clip.lock().map_err(|e| e.to_string())?;
+                let model = guard.as_mut().ok_or("模型丢失")?;
+                model.encode_image(std::path::Path::new(path))?
+            };
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            vector_store::upsert_embedding(
+                &conn, photo_id, crate::model_registry::CLIP_MODEL_VERSION, &vector,
+            )
+        }
+        crate::jobs::JobKind::Ocr => {
+            let ocr = {
+                let mut guard = state.ocr.lock().map_err(|e| e.to_string())?;
+                let engine = guard.as_mut().ok_or("OCR 模型丢失")?;
+                engine.recognize(std::path::Path::new(path))?
+            };
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            ocr_store::write_ocr_doc(
+                &conn, photo_id, &ocr, crate::model_registry::OCR_ENGINE_VERSION,
+            )
+            .map_err(|e| e.to_string())
+        }
+        crate::jobs::JobKind::Face => process_face_one(state, photo_id, path),
+    }
+}
+
+/// 统计某照片的人脸行数 / 低质量行数（供旧 face_photos 命令算增量）。
+fn count_faces_of_photo(conn: &rusqlite::Connection, photo_id: &str) -> usize {
+    conn.query_row(
+        "SELECT COUNT(*) FROM faces WHERE photo_id=?1",
+        rusqlite::params![photo_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0) as usize
+}
+
+fn count_rejected_faces_of_photo(conn: &rusqlite::Connection, photo_id: &str) -> usize {
+    conn.query_row(
+        "SELECT COUNT(*) FROM faces WHERE photo_id=?1 AND quality_rejected=1",
+        rusqlite::params![photo_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0) as usize
+}
+
+/// 单张人脸识别（process_one 的 face 分支）。
+/// 注意：这里用魔数解码而非按扩展名，与 thumbnail/clip/ocr 保持一致。
+fn process_face_one(state: &AppState, photo_id: &str, path: &str) -> Result<(), String> {
+    let engine_version = crate::model_registry::FACE_ENGINE_VERSION;
+    let p = std::path::Path::new(path);
+    let img = crate::thumbnail::load_image_guess(p)?;
+
+    // 推理（引擎加锁，独占 ONNX 会话）
+    let detections = {
+        let mut guard = state.face.lock().map_err(|e| e.to_string())?;
+        let engine = guard.as_mut().ok_or("人脸模型未加载")?;
+        let dets = engine.detect_image(&img)?;
+        let mut out = Vec::with_capacity(dets.len());
+        for d in &dets {
+            if let Ok(v) = engine.embed(&img, &d.landmarks) {
+                out.push((d.clone(), v));
+            }
+        }
+        out
+    };
+
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    for (d, vector) in detections {
+        let side = d.w.min(d.h);
+        let (gray, gw, gh) = crate::face_quality::crop_gray(
+            &img,
+            (
+                d.x.max(0.0) as u32,
+                d.y.max(0.0) as u32,
+                d.w as u32,
+                d.h as u32,
+            ),
+        );
+        let q = crate::face_quality::evaluate(&gray, gw, gh, side);
+        let record = crate::face_store::FaceRecord {
+            face_id: ulid::Ulid::new().to_string(),
+            photo_id: photo_id.to_string(),
+            bbox_x: d.x,
+            bbox_y: d.y,
+            bbox_w: d.w,
+            bbox_h: d.h,
+            quality: Some(q.quality),
+            blur_score: Some(q.blur_score),
+            noise_score: Some(q.noise_score),
+            quality_rejected: q.rejected,
+            model_version: engine_version.to_string(),
+            vector,
+            is_excluded: false,
+            assigned_round: 0,
+        };
+        let _ = crate::face_store::upsert_face(&conn, &record);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 队列 runner：后台线程逐条取任务 → 调 process_one → settle → 发进度事件
+// ---------------------------------------------------------------------------
+
+/// 从照片 id 取主文件路径。队列只能用 photo_id 定位，这里补上路径查询。
+fn primary_path_for_photo(conn: &rusqlite::Connection, photo_id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT f.path FROM files f WHERE f.photo_id=?1 AND f.role='primary' LIMIT 1",
+        rusqlite::params![photo_id],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// 启动某 kind 的 runner（已在跑则返回 false）。
+/// 线程内每处理一条都短锁 claim/settle，**处理期间不持锁**。
+pub(crate) fn start_runner(
+    state: &AppState,
+    app: tauri::AppHandle,
+    kind: crate::jobs::JobKind,
+) -> Result<bool, String> {
+    {
+        let mut guard = state.runners.lock().map_err(|e| e.to_string())?;
+        if guard.contains_key(kind.as_str()) {
+            return Ok(false); // 已在跑，不重复起线程
+        }
+        // 先占位，防止并发调用起两个线程
+        guard.insert(
+            kind.as_str().to_string(),
+            RunnerHandle {
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                join: None,
+            },
+        );
+    }
+
+    let cancel = state.runners.lock().unwrap()[kind.as_str()].cancel.clone();
+    let kind_str = kind.as_str().to_string();
+    let s = state.clone();
+    let join = std::thread::Builder::new()
+        .name(format!("lumina-job-{}", kind_str))
+        .spawn(move || {
+            run_loop(&s, &app, kind, &cancel);
+            // 线程结束：清掉自己的 handle，使下次 run_jobs 能重新启动
+            if let Ok(mut guard) = s.runners.lock() {
+                guard.remove(&kind_str);
+            }
+        })
+        .map_err(|e| format!("启动任务线程失败: {}", e))?;
+
+    // 把 join handle 填回占位项（不阻塞）
+    if let Ok(mut guard) = state.runners.lock() {
+        if let Some(h) = guard.get_mut(kind.as_str()) {
+            h.join = Some(join);
+        }
+    }
+    Ok(true)
+}
+
+/// 请求取消某 kind 的 runner：置标志 + pending 批量转 cancelled。
+pub(crate) fn cancel_runner(state: &AppState, kind: crate::jobs::JobKind) -> Result<usize, String> {
+    if let Ok(guard) = state.runners.lock() {
+        if let Some(h) = guard.get(kind.as_str()) {
+            h.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::jobs::cancel_pending(&conn, kind)
+}
+
+fn run_loop(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    kind: crate::jobs::JobKind,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut since_emit = 0usize;
+    let mut last_emit = std::time::Instant::now();
+
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+
+        let job = {
+            let conn = match state.conn.lock() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[jobs] 取任务锁失败: {}", e);
+                    break;
+                }
+            };
+            crate::jobs::claim_next(&conn, kind)
+        };
+        let job = match job {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                // 队列空：低水位补一批；补不到就退出线程（不轮询、不占 CPU）
+                let refilled = {
+                    let conn = match state.conn.lock() {
+                        Ok(c) => c,
+                        Err(_) => break,
+                    };
+                    crate::jobs::enqueue_missing(&conn, kind).unwrap_or(0)
+                };
+                if refilled == 0 {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[jobs] 取任务失败: {}", e);
+                break;
+            }
+        };
+
+        let photo_id = job.photo_id.clone().unwrap_or_default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let path = {
+                let conn = match state.conn.lock() {
+                    Ok(c) => c,
+                    Err(e) => return Err(format!("锁失败: {}", e)),
+                };
+                primary_path_for_photo(&conn, &photo_id)
+            };
+            match path {
+                Some(p) => process_one(state, kind, &photo_id, &p),
+                None => Err(format!("照片 {} 没有主文件路径", photo_id)),
+            }
+        }));
+
+        let outcome = match result {
+            Ok(r) => r,
+            Err(_) => Err("处理器 panic".to_string()),
+        };
+        if outcome.is_ok() {
+            done += 1;
+        } else if let Err(ref e) = outcome {
+            failed += 1;
+            eprintln!("[jobs] {} 处理失败 {}: {}", kind.as_str(), photo_id, e);
+        }
+
+        // settle 单条失败不影响整队
+        {
+            if let Ok(conn) = state.conn.lock() {
+                let _ = crate::jobs::settle(&conn, &job.id, outcome);
+            }
+        }
+
+        // 节流：每 20 条或距上次 ≥100ms 发一次
+        since_emit += 1;
+        if since_emit >= 20 || last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+            emit_progress(state, app, kind, done, failed);
+            since_emit = 0;
+            last_emit = std::time::Instant::now();
+        }
+    }
+
+    // 排空 / 取消时必发一次终态事件
+    let pending = {
+        let conn = state.conn.lock().ok();
+        conn.and_then(|c| crate::jobs::stats(&c, kind).ok())
+            .map(|s| s.pending)
+            .unwrap_or(0)
+    };
+    emit_progress(state, app, kind, done, failed);
+    let _ = app.emit(
+        "job-progress",
+        serde_json::json!({
+            "kind": kind.as_str(), "done": done, "failed": failed,
+            "pending": pending, "current": null, "finished": true
+        }),
+    );
+}
+
+fn emit_progress(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    kind: crate::jobs::JobKind,
+    done: usize,
+    failed: usize,
+) {
+    let pending = {
+        state.conn.lock().ok()
+            .and_then(|c| crate::jobs::stats(&c, kind).ok())
+            .map(|s| s.pending)
+            .unwrap_or(0)
+    };
+    let _ = app.emit(
+        "job-progress",
+        serde_json::json!({
+            "kind": kind.as_str(), "done": done, "failed": failed,
+            "pending": pending, "current": null
+        }),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 队列命令（P0-1）
+// ---------------------------------------------------------------------------
+
 #[tauri::command]
-pub fn embed_photos(
+pub fn job_stats(state: State<'_, AppState>, kind: String) -> Result<crate::jobs::JobStats, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::jobs::stats(&conn, k)
+}
+
+#[tauri::command(async)]
+pub fn enqueue_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    let inserted = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::jobs::enqueue_missing(&conn, k)?
+    };
+    let backlog = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::jobs::stats(&conn, k)?
+    };
+    Ok(serde_json::json!({
+        "inserted": inserted,
+        "backlog": backlog.pending + backlog.running
+    }))
+}
+
+#[tauri::command(async)]
+pub fn run_jobs(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
+    kind: String,
+) -> Result<serde_json::Value, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    // 模型未加载时直接返回可读错误，避免队列把"没加载模型"记成照片失败次数
+    let check = match k {
+        crate::jobs::JobKind::Embed => {
+            let g = state.clip.lock().map_err(|e| e.to_string())?;
+            if g.is_none() { Some("模型未加载，请先调用 load_model") } else { None }
+        }
+        crate::jobs::JobKind::Ocr => {
+            let g = state.ocr.lock().map_err(|e| e.to_string())?;
+            if g.is_none() { Some("OCR 模型未加载，请先调用 load_ocr_model") } else { None }
+        }
+        crate::jobs::JobKind::Face => {
+            let g = state.face_enabled.lock().map_err(|e| e.to_string())?;
+            if !*g { Some("人脸识别未启用，请先在设置中确认启用") } else { None }
+        }
+    };
+    if let Some(msg) = check {
+        return Err(msg.to_string());
+    }
+
+    let state_arc = state.inner().clone();
+    let started = start_runner(&state_arc, app, k)?;
+    Ok(serde_json::json!({ "started": started }))
+}
+
+#[tauri::command(async)]
+pub fn cancel_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    let cancelled = cancel_runner(&state, k)?;
+    Ok(serde_json::json!({ "cancelled": cancelled }))
+}
+
+#[tauri::command(async)]
+pub fn retry_failed_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let retried = crate::jobs::retry_failed(&conn, k)?;
+    Ok(serde_json::json!({ "retried": retried }))
+}
+
+/// 同步排空队列：取任务 → 调 handle → 结算。供三个旧命令的薄封装使用。
+///
+/// 与后台 runner 共用 `claim_next` / `settle`，所以"命令能处理的，队列也能处理"，
+/// 不会出现两条代码路径行为分叉。每次只在取/结算时短锁，处理期间不持锁。
+/// `limit` 是本次最多尝试的任务数（包括失败重试）。
+fn drain_jobs_sync<F>(
+    state: &AppState,
+    kind: crate::jobs::JobKind,
+    limit: usize,
+    mut handle: F,
+) -> Result<(usize, usize), String>
+where
+    F: FnMut(&AppState, &str, &str) -> Result<(), String>,
+{
+    let mut processed = 0usize;
+    let mut failed = 0usize;
+    for _ in 0..limit {
+        let job = {
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            crate::jobs::claim_next(&conn, kind)?
+        };
+        let Some(job) = job else { break };
+        let photo_id = job.photo_id.unwrap_or_default();
+        let path = {
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            primary_path_for_photo(&conn, &photo_id)
+        };
+        let outcome = match path {
+            Some(p) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle(state, &photo_id, &p)
+            }))
+            .unwrap_or_else(|_| Err("处理器 panic".to_string())),
+            None => Err(format!("照片 {} 没有主文件路径", photo_id)),
+        };
+        match &outcome {
+            Ok(()) => processed += 1,
+            Err(e) => {
+                failed += 1;
+                eprintln!("[jobs] 同步排空 {} 失败 {}: {}", kind.as_str(), photo_id, e);
+            }
+        }
+        {
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            crate::jobs::settle(&conn, &job.id, outcome)?;
+        }
+    }
+    Ok((processed, failed))
+}
+
+/// 旧命令薄封装的公共部分：补队 → 排空，直到达到 limit 或确实没有任务。
+/// `limit=None` 表示处理当前全部缺项（分批入队，单次入队上限仍受 jobs.rs 约束）。
+fn run_old_command<F>(
+    state: &AppState,
+    kind: crate::jobs::JobKind,
+    limit: Option<usize>,
+    handle: F,
+) -> Result<(usize, usize), String>
+where
+    F: FnMut(&AppState, &str, &str) -> Result<(), String>,
+{
+    let max = limit.unwrap_or(usize::MAX);
+    let mut processed = 0usize;
+    let mut failed = 0usize;
+    let mut handle = handle;
+    while processed + failed < max {
+        let inserted = {
+            let conn = state.conn.lock().map_err(|e| e.to_string())?;
+            crate::jobs::enqueue_missing(&conn, kind)?
+        };
+        let remaining = max - processed - failed;
+        let (p, f) = drain_jobs_sync(state, kind, remaining, &mut handle)?;
+        processed += p;
+        failed += f;
+        // 没有任务被取到：要么真没了，要么已被另一个 runner 取走，退出避免空转。
+        if p == 0 && f == 0 {
+            let _ = inserted;
+            break;
+        }
+    }
+    Ok((processed, failed))
+}
+
+// 三个旧命令的返回结构**不同构**，集中在这里构造并用单测钉住键名。
+fn embed_result(processed: usize, failed: usize, vectorized: i64) -> serde_json::Value {
+    serde_json::json!({
+        "processed": processed, "failed": failed,
+        "total": processed + failed, "vectorized": vectorized,
+    })
+}
+
+fn ocr_result(
+    processed: usize,
+    failed: usize,
+    with_text: usize,
+    ocr_docs: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "processed": processed, "failed": failed,
+        "total": processed + failed, "withText": with_text, "ocrDocs": ocr_docs,
+    })
+}
+
+fn face_result(
+    processed: usize,
+    failed: usize,
+    faces: usize,
+    rejected: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "processed": processed, "failed": failed,
+        "total": processed + failed, "faces": faces, "rejected": rejected,
+    })
+}
+
+/// 批量向量化（旧命令薄封装）：入队 → 走同一套 claim/settle 同步排空。
+/// 返回结构与改造前完全一致：`{ processed, failed, total, vectorized }`。
+///
+/// ⚠️ 必须 `async`：单张 CLIP 推理 + 全库遍历是分钟级操作，留在主线程会冻结窗口。
+#[tauri::command(async)]
+pub fn embed_photos(
+    state: State<'_, AppState>,
+    _app: tauri::AppHandle,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
-    // 确保模型已加载
     {
         let guard = state.clip.lock().map_err(|e| e.to_string())?;
         if guard.is_none() {
@@ -462,58 +1013,10 @@ pub fn embed_photos(
         }
     }
 
-    // 读取待向量化的照片（id + 原图路径）
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT p.id, f.path FROM photos p \
-             JOIN files f ON f.id = p.primary_file_id \
-             LEFT JOIN embeddings e ON e.photo_id = p.id AND e.model_version = ?1 \
-             WHERE e.photo_id IS NULL ORDER BY p.taken_at DESC",
-        )
-        .map_err(|e| format!("查询待向量化照片失败: {}", e))?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map([crate::model_registry::CLIP_MODEL_VERSION], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("读取照片失败: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
-    drop(stmt);
-    drop(conn);
-
-    let limit = limit.unwrap_or(rows.len());
-    let total = rows.len().min(limit);
-    let mut processed = 0usize;
-    let mut failed = 0usize;
-
-    for (idx, (photo_id, path)) in rows.into_iter().take(limit).enumerate() {
-        let encode_result = {
-            let mut clip_guard = state.clip.lock().map_err(|e| e.to_string())?;
-            let model = clip_guard.as_mut().ok_or("模型丢失")?;
-            model.encode_image(std::path::Path::new(&path))
-        };
-        match encode_result {
-            Ok(vector) => {
-                let conn = state.conn.lock().map_err(|e| e.to_string())?;
-                if let Err(e) = vector_store::upsert_embedding(
-                    &conn, &photo_id, crate::model_registry::CLIP_MODEL_VERSION, &vector,
-                ) {
-                    eprintln!("[embed] 写入失败 {}: {}", photo_id, e);
-                    failed += 1;
-                } else {
-                    processed += 1;
-                }
-            }
-            Err(e) => {
-                eprintln!("[embed] 编码失败 {} ({}): {}", photo_id, path, e);
-                failed += 1;
-            }
-        }
-        let _ = app.emit("embed-progress", serde_json::json!({
-            "processed": processed, "failed": failed, "current": idx + 1, "total": total
-        }));
-    }
+    let kind = crate::jobs::JobKind::Embed;
+    let (processed, failed) = run_old_command(&state, kind, limit, |s, photo_id, path| {
+        process_one(s, kind, photo_id, path)
+    })?;
 
     let final_conn = state.conn.lock().map_err(|e| e.to_string())?;
     let vectorized = vector_store::count_embeddings(
@@ -521,16 +1024,13 @@ pub fn embed_photos(
         crate::model_registry::CLIP_MODEL_VERSION,
     ).unwrap_or(0);
     drop(final_conn);
-    Ok(serde_json::json!({
-        "processed": processed,
-        "failed": failed,
-        "total": total,
-        "vectorized": vectorized,
-    }))
+    Ok(embed_result(processed, failed, vectorized))
 }
 
 /// 自然语言搜图：文本→向量→Top-K。返回照片 id + 相似度分数。
-#[tauri::command]
+///
+/// 文本编码 + 向量检索在后台线程执行（大库时 USearch 检索可能占几十毫秒）。
+#[tauri::command(async)]
 pub fn search_text(
     state: State<'_, AppState>,
     query: String,
@@ -585,7 +1085,8 @@ pub fn ocr_status(state: State<'_, AppState>) -> serde_json::Value {
 }
 
 /// 加载 OCR 模型（含 SHA256 校验，红线）。返回加载结果与耗时。
-#[tauri::command]
+/// 加载 OCR 模型（含 SHA256 校验，红线）。耗时操作，必须离开主线程。
+#[tauri::command(async)]
 pub fn load_ocr_model(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     // 已加载则直接返回
     {
@@ -620,15 +1121,14 @@ pub fn load_ocr_model(state: State<'_, AppState>) -> Result<serde_json::Value, S
     }
 }
 
-/// 批量 OCR：对尚未做 OCR 的照片识别文字并写入 ocr_docs + ocr_fts。
-/// 返回 {processed, skipped, failed, total, withText}。通过 Tauri event 推送进度。
-#[tauri::command]
+/// 批量 OCR（旧命令薄封装）：入队 → 队列排空。返回结构保持不变：
+/// `{ processed, failed, total, withText, ocrDocs }`（比 embed 多两个字段）。
+#[tauri::command(async)]
 pub fn ocr_photos(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
-    // 确保模型已加载
     {
         let guard = state.ocr.lock().map_err(|e| e.to_string())?;
         if guard.is_none() {
@@ -637,79 +1137,35 @@ pub fn ocr_photos(
     }
 
     let engine_version = crate::model_registry::OCR_ENGINE_VERSION;
-
-    // 读取待 OCR 的照片（id + 原图路径）：跳过已有 OCR 记录的照片
-    // 注意 ocr_docs.photo_id 是主键（每图一条），换引擎重跑即覆盖
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT p.id, f.path FROM photos p \
-             JOIN files f ON f.id = p.primary_file_id \
-             LEFT JOIN ocr_docs d ON d.photo_id = p.id \
-             WHERE d.photo_id IS NULL ORDER BY p.taken_at DESC",
-        )
-        .map_err(|e| format!("查询待 OCR 照片失败: {}", e))?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("读取照片失败: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
-    drop(stmt);
-    drop(conn);
-
-    let limit = limit.unwrap_or(rows.len());
-    let total = rows.len().min(limit);
-    let mut processed = 0usize;
-    let mut failed = 0usize;
+    let kind = crate::jobs::JobKind::Ocr;
     let mut with_text = 0usize;
-
-    for (idx, (photo_id, path)) in rows.into_iter().take(limit).enumerate() {
-        let result = {
-            let mut ocr_guard = state.ocr.lock().map_err(|e| e.to_string())?;
-            let engine = ocr_guard.as_mut().ok_or("OCR 模型丢失")?;
-            engine.recognize(std::path::Path::new(&path))
-        };
-        match result {
-            Ok(ocr) => {
-                // 写库：ocr_docs（内容表）+ ocr_fts（FTS5 影子表）
-                let conn = state.conn.lock().map_err(|e| e.to_string())?;
-                if let Err(e) = ocr_store::write_ocr_doc(&conn, &photo_id, &ocr, engine_version) {
-                    eprintln!("[ocr] 写入失败 {}: {}", photo_id, e);
-                    failed += 1;
-                } else {
-                    processed += 1;
-                    if !ocr.full_text.trim().is_empty() {
-                        with_text += 1;
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("[ocr] 识别失败 {} ({}): {}", photo_id, path, e);
-                failed += 1;
-            }
+    let (processed, failed) = run_old_command(&state, kind, limit, |s, photo_id, path| {
+        process_one(s, kind, photo_id, path)?;
+        // 保持旧返回结构：with_text 是"识别到非空文字"的张数
+        let conn = s.conn.lock().map_err(|e| e.to_string())?;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT text FROM ocr_docs WHERE photo_id=?1 AND engine_version=?2",
+                rusqlite::params![photo_id, engine_version],
+                |r| r.get(0),
+            )
+            .ok();
+        drop(conn);
+        if text.map_or(false, |t| !t.trim().is_empty()) {
+            with_text += 1;
         }
-        let _ = app.emit("ocr-progress", serde_json::json!({
-            "processed": processed, "failed": failed, "current": idx + 1, "total": total
-        }));
-    }
+        Ok(())
+    })?;
 
     let final_conn = state.conn.lock().map_err(|e| e.to_string())?;
     let ocr_count = ocr_store::count_ocr_docs(&final_conn, engine_version).unwrap_or(0);
     drop(final_conn);
-    Ok(serde_json::json!({
-        "processed": processed,
-        "failed": failed,
-        "total": total,
-        "withText": with_text,
-        "ocrDocs": ocr_count,
-    }))
+    Ok(ocr_result(processed, failed, with_text, ocr_count))
 }
 
 /// 按文件名/路径子串检索。文件名是用户亲手起的强信号（如「大宝.jpg」），
 /// OCR 与 CLIP 都覆盖不到它，单列一路。score 固定 1.0，仅用于 RRF 排名。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_by_name(
     state: State<'_, AppState>,
     query: String,
@@ -741,7 +1197,7 @@ pub fn search_by_name(
 }
 
 /// 图片内文字检索：FTS5 全文检索 OCR 文本，返回命中照片 id 与高亮片段。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_text_in_image(
     state: State<'_, AppState>,
     query: String,
@@ -909,7 +1365,9 @@ pub fn face_status(state: State<'_, AppState>) -> serde_json::Value {
 }
 
 /// 加载人脸模型（含 SHA256 校验，红线）。返回加载结果与耗时。
-#[tauri::command]
+///
+/// ⚠️ 必须 `async`：两个 ONNX Session 创建（YuNet + SFace）会占住主线程。
+#[tauri::command(async)]
 pub fn load_face_model(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     // 未启用则拒绝（隐私红线）
     {
@@ -952,9 +1410,10 @@ pub fn load_face_model(state: State<'_, AppState>) -> Result<serde_json::Value, 
 
 /// 批量人脸识别：对尚未识别的照片检测人脸、提取特征、评估质量并入库。
 ///
-/// 返回 {processed, faces, skipped, rejected, failed}，通过 Tauri event 推送进度。
+/// 人脸识别（旧命令薄封装）：入队 → 队列排空。返回结构保持不变：
+/// `{ processed, faces, rejected, failed, total }`（**没有** `vectorized` / `withText`）。
 /// 低质量人脸（FIQA 判定）只记录质量分但不参与聚类。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn face_photos(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
@@ -974,131 +1433,34 @@ pub fn face_photos(
         }
     }
 
-    let engine_version = crate::model_registry::FACE_ENGINE_VERSION;
-
-    // 读取待处理照片（跳过已有 face 记录的照片）
-    let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT p.id, f.path FROM photos p \
-             JOIN files f ON f.id = p.primary_file_id \
-             LEFT JOIN faces fa ON fa.photo_id = p.id AND fa.model_version = ?1 \
-             WHERE fa.id IS NULL ORDER BY p.taken_at DESC",
-        )
-        .map_err(|e| format!("查询待处理照片失败: {}", e))?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map([engine_version], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("读取照片失败: {}", e))?
-        .filter_map(|r| r.ok())
-        .collect();
-    drop(stmt);
-    drop(conn);
-
-    let limit = limit.unwrap_or(rows.len());
-    let total = rows.len().min(limit);
-    let mut processed = 0usize;
+    let kind = crate::jobs::JobKind::Face;
     let mut face_count = 0usize;
     let mut rejected = 0usize;
-    let mut failed = 0usize;
-
-    for (idx, (photo_id, path)) in rows.into_iter().take(limit).enumerate() {
-        let _ = app.emit(
-            "face-progress",
-            serde_json::json!({ "done": idx, "total": total, "photoId": photo_id }),
-        );
-
-        // 推理（引擎加锁，独占 ONNX 会话）
-        let detections = {
-            let mut guard = state.face.lock().map_err(|e| e.to_string())?;
-            let engine = guard.as_mut().ok_or("人脸模型未加载")?;
-            let img = match image::open(&path) {
-                Ok(i) => i,
-                Err(_) => {
-                    failed += 1;
-                    continue;
-                }
-            };
-            let dets = match engine.detect_image(&img) {
-                Ok(d) => d,
-                Err(_) => {
-                    failed += 1;
-                    continue;
-                }
-            };
-            // 提取每张脸的特征
-            let mut out = Vec::with_capacity(dets.len());
-            for d in &dets {
-                match engine.embed(&img, &d.landmarks) {
-                    Ok(v) => out.push((d.clone(), v)),
-                    Err(_) => continue,
-                }
-            }
-            out
+    let (processed, failed) = run_old_command(&state, kind, limit, |s, photo_id, path| {
+        let before = {
+            let conn = s.conn.lock().map_err(|e| e.to_string())?;
+            (
+                count_faces_of_photo(&conn, photo_id),
+                count_rejected_faces_of_photo(&conn, photo_id),
+            )
         };
+        process_one(s, kind, photo_id, path)?;
+        let conn = s.conn.lock().map_err(|e| e.to_string())?;
+        let after = count_faces_of_photo(&conn, photo_id);
+        let after_rejected = count_rejected_faces_of_photo(&conn, photo_id);
+        drop(conn);
+        face_count += after.saturating_sub(before.0);
+        rejected += after_rejected.saturating_sub(before.1);
+        Ok(())
+    })?;
 
-        // 质量评估 + 入库
-        {
-            let conn = state.conn.lock().map_err(|e| e.to_string())?;
-            let img = match image::open(&path) {
-                Ok(i) => i,
-                Err(_) => {
-                    failed += 1;
-                    continue;
-                }
-            };
-            for (d, vector) in detections {
-                let side = d.w.min(d.h);
-                let (gray, gw, gh) = crate::face_quality::crop_gray(
-                    &img,
-                    (
-                        d.x.max(0.0) as u32,
-                        d.y.max(0.0) as u32,
-                        d.w as u32,
-                        d.h as u32,
-                    ),
-                );
-                let q = crate::face_quality::evaluate(&gray, gw, gh, side);
-                let record = crate::face_store::FaceRecord {
-                    face_id: ulid::Ulid::new().to_string(),
-                    photo_id: photo_id.clone(),
-                    bbox_x: d.x,
-                    bbox_y: d.y,
-                    bbox_w: d.w,
-                    bbox_h: d.h,
-                    quality: Some(q.quality),
-                    blur_score: Some(q.blur_score),
-                    noise_score: Some(q.noise_score),
-                    quality_rejected: q.rejected,
-                    model_version: engine_version.to_string(),
-                    vector,
-                    is_excluded: false,
-                    assigned_round: 0,
-                };
-                if crate::face_store::upsert_face(&conn, &record).is_ok() {
-                    face_count += 1;
-                    if q.rejected {
-                        rejected += 1;
-                    }
-                }
-            }
-        }
-        processed += 1;
-    }
-
+    let total = processed + failed;
     let _ = app.emit(
         "face-progress",
         serde_json::json!({ "done": total, "total": total, "finished": true }),
     );
 
-    Ok(serde_json::json!({
-        "processed": processed,
-        "faces": face_count,
-        "rejected": rejected,
-        "failed": failed,
-        "total": total,
-    }))
+    Ok(face_result(processed, failed, face_count, rejected))
 }
 
 /// 执行一轮人脸聚类（增量 DBSCAN）。
@@ -1108,7 +1470,8 @@ pub fn face_photos(
 ///
 /// 真正的聚类与落库逻辑在 `face_cluster::run_round`，
 /// 命令层只做隐私开关校验与参数转换 —— E2E 测试跑的是同一份代码。
-#[tauri::command]
+/// 执行一轮人脸聚类（O(n²) 邻域计算）。必须在主线程之外跑。
+#[tauri::command(async)]
 pub fn cluster_faces(
     state: State<'_, AppState>,
     round: Option<String>,
@@ -1202,4 +1565,37 @@ pub fn set_face_excluded(
 ) -> Result<(), String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     crate::face_store::set_face_excluded(&conn, &face_id, excluded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(v: &serde_json::Value) -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    }
+
+    /// 回归 P0-1 评审 S1：三个旧命令返回结构不同构，薄封装后必须原样保留。
+    #[test]
+    fn legacy_command_results_keep_distinct_shapes() {
+        let embed = embed_result(1, 2, 3);
+        let ocr = ocr_result(1, 2, 3, 4);
+        let face = face_result(1, 2, 3, 4);
+        assert_eq!(
+            keys(&embed),
+            vec!["failed", "processed", "total", "vectorized"]
+        );
+        assert_eq!(
+            keys(&ocr),
+            vec!["failed", "ocrDocs", "processed", "total", "withText"]
+        );
+        assert_eq!(
+            keys(&face),
+            vec!["faces", "failed", "processed", "rejected", "total"]
+        );
+        assert_ne!(keys(&embed), keys(&ocr));
+        assert_ne!(keys(&ocr), keys(&face));
+    }
 }

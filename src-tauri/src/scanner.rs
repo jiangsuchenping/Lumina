@@ -388,7 +388,7 @@ mod tests {
         db::run_migrations(&conn).unwrap();
         let engine = RustThumbnailer;
 
-        let (added, skipped, errors) = scan_root(&conn, &img_dir, &thumb_dir, &engine, None);
+        let (added, _skipped, errors) = scan_root(&conn, &img_dir, &thumb_dir, &engine, None);
         assert_eq!(added, 3, "首次应入库 3 张");
         assert_eq!(errors, 0);
         assert_eq!(stats(&conn)["photos"], 3);

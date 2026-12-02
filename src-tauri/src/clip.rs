@@ -91,7 +91,9 @@ impl ClipModel {
 
     /// 图像 → 512 维归一化向量。
     pub fn encode_image(&mut self, path: &Path) -> Result<Vec<f32>, String> {
-        let img = image::open(path).map_err(|e| format!("无法读取图片 {}: {}", path.display(), e))?;
+        // 按内容魔数解码：库里存在扩展名与真实格式不符的文件，`image::open`
+        // 会按扩展名选解码器直接失败（这 2 张每次启动都重试、永远进不了索引）。
+        let img = crate::thumbnail::load_image_guess(path)?;
         // CN-CLIP 标准预处理：短边缩放到 224（保宽高比），再中心裁剪 224x224。
         // 之前用 resize_exact 硬拉正方形会压扁横竖幅照片，特征严重失真。
         let (w, h) = (img.width(), img.height());

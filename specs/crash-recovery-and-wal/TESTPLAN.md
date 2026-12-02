@@ -1,0 +1,151 @@
+# TESTPLAN · 崩溃恢复与 WAL 自愈
+
+> 上游：[`SPEC.md`](./SPEC.md) §7 验收标准。本文件把"标准"落成"可执行的用例"。
+> 验证命令统一见 [`../CONVENTIONS.md`](../CONVENTIONS.md) §8。
+
+| 项 | 值 |
+|---|---|
+| 对应规范 | P0-3 |
+| 用例总数 | 14（自动化 8 / 手工 6） |
+| 破坏性 | ⚠️ 6 个手工用例会改/坏数据目录，**每个都必须先备份** |
+| 最后更新 | 2026-12-02 |
+
+---
+
+## 1. 测试环境
+
+| 项 | 值 |
+|---|---|
+| 操作系统 | Windows 11 x64 |
+| 数据目录 | `%APPDATA%\com.lumina.app`（记为 `$D`） |
+| 备份命令 | `cp -r "$APPDATA/com.lumina.app" "$APPDATA/com.lumina.app.bak-$(date +%H%M)"` |
+| 真实库 | 266 张照片 / 266 向量 / 72 人脸 |
+
+⚠️ **每个破坏性用例前必须备份**，用例后必须还原。不还原会导致后续用例结果失真。
+
+---
+
+## 2. 用例表
+
+### 2.1 自动化
+
+| 用例 | 对应验收 | 前置 | 步骤 | 期望 |
+|---|---|---|---|---|
+| `with_retry_succeeds_after_busy` | C3 | mock 闭包：前 2 次返回 `SQLITE_BUSY`，第 3 次 `Ok(42)` | 调用 | 返回 `Ok(42)`，闭包被调用 3 次 |
+| `with_retry_gives_up_after_backoff` | C3 | mock 永远返回 BUSY | 调用 | 返回 `Err`，闭包被调用 **4** 次（1 首次 + 3 重试） |
+| `with_retry_does_not_retry_other_errors` | C3 | mock 返回 `ConstraintViolation` | 调用 | 返回 `Err`，闭包被调用 **1** 次 |
+| `quick_check_ok_on_fresh_db` | C5 | 内存库跑完迁移 | `quick_check` | `true` |
+| `quick_check_fails_on_truncated_db` | C5 | 临时库文件截断到 100 字节 | `quick_check` | `false`（或 `Err`） |
+| `wal_checkpoint_truncates` | C4 | 临时库写入 1000 行后检查 `-wal` 大小 > 0 | `wal_checkpoint` | `-wal` 大小为 **0** |
+| `lock_is_exclusive` | C6 | 同一路径 `acquire_lock` 两次 | 第二次调用 | 返回 `Err`，`raw_os_error() == Some(32)` |
+| `lock_released_on_drop` | C6 | 第一次的 `File` drop 后再获取 | 第三次调用 | 成功 |
+
+### 2.2 手工（破坏性）
+
+| 用例 | 对应验收 | 步骤 | 期望 / 阈值 |
+|---|---|---|---|
+| TC-C1 | C1 | 见 §3.1（用同名文件占位数据目录） | 窗口**正常出现**，显示「无法打开索引库」+ 数据目录路径 + 三个按钮；无 panic 闪退 |
+| TC-C2 | C2 | 见 §3.2（强杀后重启） | 重启后 `running=0`；`pending+running` = 中断时剩余数（±3）；任务继续跑完 |
+| TC-C3 | C3 | 见 §3.3（扫描 + 向量化并发） | 10 分钟内 stderr **零** `database is locked`；两任务都正常完成 |
+| TC-C4 | C4 | 1) 记 `-wal` 当前大小 2) 正常关闭 3) 启动 4) 立即测 `-wal` | 启动后 `-wal` < 1MB（通常为 0） |
+| TC-C5 | C5 | 见 §3.4（截断 DB） | 显示「索引库损坏」页；含「不影响原图」；点重建 → 提示需重启 → 重启后库新建、`lumina.db.corrupt-<时间戳>` 存在 |
+| TC-C6 | C6 | 1) 启动实例 A 2) 再启动实例 B | B 显示「已有一个 Lumina 在运行」，**无**"强制继续"按钮；A 不受影响；`lumina.db` mtime 不变 |
+
+---
+
+## 3. 手工验证步骤（具体到命令）
+
+### 3.1 TC-C1 强制初始化失败
+
+最可靠的办法不是改权限（Windows ACL 繁琐），而是**用一个同名文件占住数据目录**：
+
+```bash
+D="$APPDATA/com.lumina.app"
+mv "$D" "$D.bak"                 # 备份
+echo "blocker" > "$D"            # 同名文件占位 → create_dir_all / open 必然失败
+```
+
+启动应用 → 判定：窗口出现且显示错误页。
+
+还原：
+
+```bash
+rm "$D" && mv "$D.bak" "$D"
+```
+
+> 为什么不用"删权限"：Windows 上 `%APPDATA%` 的 ACL 继承复杂，改完容易忘了还原，且部分环境改不动。同名文件占位是确定性的、可秒还原的。
+
+### 3.2 TC-C2 强杀续跑
+
+```bash
+# 1) 制造 50 条待办
+sqlite3 "$D/lumina.db" "DELETE FROM embeddings WHERE photo_id IN (SELECT id FROM photos LIMIT 50);"
+```
+
+2. 启动，等状态栏出现 embed 进度。
+3. `taskkill /F /IM lumina.exe`。
+4. 重启，立刻查：
+
+```bash
+sqlite3 "$D/lumina.db" "SELECT status, COUNT(*) FROM jobs WHERE kind='embed' GROUP BY status;"
+```
+
+5. 判定：`running` 必须为 **0**；`pending + running` 与中断时剩余数相差 ≤3；等跑完后 `embeddings` 回到 266。
+
+### 3.3 TC-C3 并发写压测
+
+1. 添加一个含 ≥2000 张图的目录（或复用现有库所在目录）。
+2. 同时触发「扫描」与「开始索引」（两个按钮先后点，间隔 <1s）。
+3. 保持 10 分钟，期间正常切年份、搜图。
+4. 捕获 stderr（开发模式跑 `npm run tauri dev` 看终端）。
+5. 判定：stderr 中 `database is locked` 出现 **0 次**；两个任务都完成（扫描统计有结果、`embeddings` 计数增长）。
+
+### 3.4 TC-C5 截断数据库
+
+```bash
+D="$APPDATA/com.lumina.app"
+cp "$D/lumina.db" "$D/lumina.db.bak"          # 必须备份
+head -c 100 "$D/lumina.db.bak" > "$D/lumina.db"   # 截断到 100 字节
+```
+
+启动 → 判定：
+
+- 显示「索引库损坏」页；
+- 页面文字含「不影响原图」；
+- 点「重建索引」→ 二次确认 → 提示「已安排重建，重启后生效」；
+- 重启后：`lumina.db.corrupt-<时间戳>` 存在且大小 = 100 字节；新的 `lumina.db` 已创建；照片数为 0（需重新扫描）。
+
+还原：删除新库，把 `lumina.db.bak` 改回 `lumina.db`。
+
+### 3.5 TC-C6 双开
+
+1. 启动实例 A，停在主界面（不关闭）。
+2. 从开始菜单/快捷方式再启动一次。
+3. 判定：B 的窗口显示「已有一个 Lumina 在运行」；B 无「强制继续」按钮；A 仍可用。
+4. 关闭 A，再启动 B：应正常进入主界面（验证锁在进程退出后自动释放）。
+
+---
+
+## 4. 回归范围
+
+| 模块 | 必测项 |
+|---|---|
+| 启动速度 | 冷启动到首屏 < 3 秒；窗口可立即最大化 |
+| 索引 | 自动流水线仍能跑完（embed/ocr/face 计数正确） |
+| 搜索 | 搜「猫」2 张；弱相关角标不变 |
+| 人物相册 | 72 人脸 / 0 人物簇计数不变 |
+| 扫描 | 扫描期间切人物相册 ≤100ms 就绪 |
+
+---
+
+## 5. 证据留存
+
+| 类型 | 位置 | 命名 |
+|---|---|---|
+| 单测输出 | `TASKS.md`「完成记录」 | 原文 |
+| 错误页截图 | `C:\t\evidence\` | `2026-12-02-TC-C1.png` |
+| `jobs` 状态查询结果 | `TASKS.md` | 贴 `sqlite3` 原始输出 |
+| `-wal` 大小 | `TASKS.md` | 贴 `ls -l` 输出（启动前后各一次） |
+| stderr 日志 | `C:\t\evidence\` | `2026-12-02-TC-C3-stderr.txt`（全文，不截断） |
+
+**禁止**：把"没有报错"当成"通过"而不贴日志；用 `lumina.db.bak` 还原后忘记验证还原成功（后续用例会全错）。

@@ -114,9 +114,13 @@ impl OcrEngine {
 
     /// 对一张图片做 OCR。
     pub fn recognize(&mut self, path: &Path) -> Result<OcrImageResult, String> {
+        // 不用 `run_path`：它按扩展名选解码器，库里存在 .jpeg 实为 PNG /
+        // .png 实为 JPEG 的文件，会永远解码失败。自己按魔数解码后传 RgbImage。
+        let img = crate::thumbnail::load_image_guess(path)?;
+        let rgb = img.to_rgb8();
         let output = self
             .ocr
-            .run_path(path)
+            .run_image(&rgb)
             .map_err(|e| format!("OCR 识别失败 {}: {}", path.display(), e))?;
 
         let mut lines = Vec::with_capacity(output.lines.len());

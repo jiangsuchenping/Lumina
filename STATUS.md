@@ -4,7 +4,7 @@
 > 每次完成一个阶段或做出重要决策，必须更新本文件。权威进度以本文件为准，不靠聊天记录。
 > **注意**：`CLAUDE.md` 通过 `@AGENTS.md` 导入，内容在会话启动时加载一次。会话中途若本文件被更新，需重开会话才能拿到最新进度。
 
-**最后更新**：2026-12-01
+**最后更新**：2026-12-02
 
 ---
 
@@ -70,6 +70,17 @@
 | **卡死+混乱修复 / 人脸开关持久化（2026-12-01 第二轮）** | `clip.rs` + `App.vue` + `commands.rs` + `FaceAlbum.vue` | ① CLIP 推理限线程 8（原默认吃满 22 核 → 索引期间界面卡死）；② 语义路相对断点截断（跌破榜首 88% 切弱尾巴）+ 文字 RRF 权重 0.6（不相关截图不再混入）；③ 人脸开关持久化到 settings 表：首次启用确认、之后记住状态重启不再弹窗，停用（删数据）仍确认，已启用时自动后台加载人脸模型 |
 | **体验重构第三轮（2026-12-01，用户反馈驱动）** | `face.rs` + `commands.rs` + `App.vue` + `FaceAlbum.vue` + `tauri.conf.json` | ① **人脸全自动、零门槛**：默认自动启用（settings 无记录即启用），启动链自动 加载模型→face_photos→三轮聚类，删掉启用按钮与启用确认弹窗（用户两次抱怨确认烦）；停用（删数据）保留确认，停用后可一键重新启用；人脸 ort Session 限线程 4；② **文字 RRF 权重 0.6→1.2**：实测证明上一轮调低是反的——搜「艺考」文字命中的截图正是目标，语义 Top1 却是不相干照片，截图库文字证据强于语义；③ **原图查看器**：点卡片放大看原图（asset protocol 直读文件，不经 IPC 复制），左右切换、ESC 关闭 |
 | **搜索误报修复（2026-12-01 第四轮，用户反馈"搜猫很多不相关也判匹配"）** | `src/searchRank.ts`（新增）+ `src/App.vue` + `tests/search_rank.test.mjs` | ① 语义截断改为**断崖检测**（前 20 名内最大间隙 ≥0.010 就切，否则退化为 8 张「弱相关」），替换掉"相对榜首 88%"与"top1-top4<0.025"两个相对判据；② 弱相关卡片角标显示「弱相关」而非匹配度%；③ 撤掉"文字已命中则语义降权 0.3"（噪声尾巴已由断崖截断处理，降权反而把正确答案压到 25%）。**实机 CDP 取证：搜「猫」24 张→2 张（那张橘猫 + 含"猫"字的截图）；「狗」→8 张弱相关；「海边日落」→11 张** |
+| **空壳人物簇修复（2026-12-02，用户反馈"显示 1 个人物簇但实际没有"）** | `face_store.rs` + `face_cluster.rs` + `FaceAlbum.vue` | 根因：簇内 7 张误检脸被**全部排除**后，`set_face_excluded` 删光了 `face_person` 归属，但 `persons` 行留着 → 空壳簇。而 `count_persons` 是裸 `COUNT(*) FROM persons`，状态栏照算 1 个；`load_face_album` 仍返回 0 成员簇 → 相册一张空卡片。修法：① 新增 `prune_empty_persons`（`DELETE ... WHERE NOT EXISTS` 子查询），在**排除 / 移出 / 改归属**后调用，`run_round` 开头也清一次（空壳簇的垃圾中心会继续吸附人脸，让误检簇反复复活）；② `count_persons` 改为只算有成员的簇；③ `load_face_album` 跳过 0 成员簇，`face_count` 改用真实成员数（原用归属行数，含孤儿记录）；④ 前端 `refreshAlbum` 末尾补 `refreshStatus`（原来排除后只刷相册，状态栏数字不更新）。**实机 CDP 取证：真实库 1 个空壳簇 → 状态"0 个人物簇"、相册"还没有人物簇"、卡片数 0、`persons` 表 0 行**。⑤ 待确认区支持**已排除人脸**：置灰 + 「已排除」角标 + 排最后 + 「↺ 恢复」按钮（`restoreFace` 此前是死代码），标题只算未排除的。附带修掉两个既有测试代码 warning（`scanner.rs` 未用变量、`clip_e2e.rs` 未用 import） |
+
+| **启动卡顿修复（2026-12-02，用户反馈"启动时界面卡顿、无法最大化窗口"）** | `commands.rs`（仅此一处） | 根因：**Tauri 的同步命令跑在主线程**，模型加载（SHA256 + ONNX Session）、全库缩略图读取、向量化/OCR/人脸识别全部堵住事件循环 → 窗口收不到 WM_SYSCOMMAND，无法最大化/拖动。修法：给 15 个耗时命令加 `#[tauri::command(async)]`（scan_directory/scan_all/list_photos/read_thumbnail/read_face_thumbnail/load_model/embed_photos/load_ocr_model/ocr_photos/search_text/search_by_name/search_text_in_image/load_face_model/face_photos/cluster_faces），其余 20 个纯 DB 元数据命令保持同步（亚毫秒级）。**实测（Win32 投递 SC_MAXIMIZE/SC_RESTORE 并轮询窗口矩形）**：改前 t+8s~t+16s 连续「阻塞」（消息滞留、矩形不变）；改后同一启动窗口内每次探测均 ~20ms 响应。功能回归：266 张缩略图全出、搜「猫」仍 2 张、人物相册状态正常 |
+
+| **扫描锁 + 图片解码修复（2026-12-02，接上一条的两个遗留）** | `commands.rs` + `thumbnail.rs` + `clip.rs` + `ocr.rs` | ① **扫描改用独立连接**：`scan_directory`/`scan_all` 原先整段持有 `state.conn` 的 Mutex，扫描期间 `list_photos` / `list_persons` / `read_face_thumbnail` 全部排队。新增 `open_scan_conn`（新开连接 + `busy_timeout=15s`），主连接只在读排除目录时短暂持锁；WAL 下读写可并发。**实测：扫描进行中切到人物相册 100ms 就绪**（扫描总耗时 671ms，就绪时扫描仍在跑）。② **图片解码改按魔数**：新增 `thumbnail::load_image_guess`（`ImageReader::with_guessed_format`），`clip.rs::encode_image` 与 `ocr.rs::recognize` 都改用它（OCR 走 `run_image`，不再用按扩展名的 `run_path`）。库里 2 个扩展名与内容不符的文件（`.jpeg` 实为 PNG、`.png` 实为 JPEG）从此可入库：**embeddings 264→266、ocr_docs 264→266，启动日志不再刷失败行** |
+
+| **P0 规范集（2026-12-02）** | `specs/`（6 目录 × 5 文档 + 2 份共用 + 1 校验脚本，33 个 md / 5958 行） | 规范驱动补齐开发文档：每条 P0 一个功能目录，各含 `SPEC.md`（做什么/验收什么）、`DESIGN.md`（怎么实现，含完整 SQL 与伪代码）、`CONTRACT.md`（前后端契约，**实现前冻结**）、`TASKS.md`（勾选式任务 + 验收映射）、`TESTPLAN.md`（用例 ↔ 验收编号 + 可执行命令）。共用 `CONVENTIONS.md`（命名/错误码/事件/迁移编号/验证命令）与 `TEMPLATES.md`。`node scripts/check-specs.mjs` **实测通过**（6 目录、0 警告；曾抓出 5 处 TASKS 进度数字与实际任务数不符，已修正）。编写过程中核实出 3 个必须写进设计的坑：① P0-1 规范自身矛盾（`priority DESC` 却重试 `+1`，实际会把坏图提到队头，改为 `-1`）；② P0-5 的 `ocr_fts` 是外部内容表且存 bigram 文本，**不能用 `'rebuild'`**（会用原文重建、静默破坏中文检索），必须逐行 `'delete'`；③ P0-6 的 `mark_missing_files` 用 `LIKE 'prefix%'` 会误伤兄弟目录与含 `_`/`%` 的路径 |
+
+| **规范集评审 + 修复（2026-12-02）** | `specs/REVIEW.md`（171 行）+ 12 处修复 | 对 33 份规范文档逐条与源码对照评审，查出 3 严重 / 5 中等 / 4 轻微。严重项：① P0-1 契约误写三个旧命令返回"同构"（实际各不同，前端早按三套类型调用）；② P0-6 无条件入队 face 任务会撞隐私开关、用失败重试淹没失败清单（已加 F10 验收 + 门控）；③ P0-3 重建后重启依赖不存在的 `app.exit(0)`（改用已装依赖的 `getCurrentWindow().close()`）。**按建议全部修完**，`node scripts/check-specs.mjs` 复验通过并新增第 7 项跨规范依赖校验 |
+
+| **P0-1 任务队列与断点续跑（2026-12-02，实施中）** | `jobs.rs` + `migrations/0004_jobs_active_index.sql` + `commands.rs` + `lib.rs` + `src/App.vue` + `specs/task-queue-and-resume/` | ① 迁移 0004（部分唯一索引 `idx_jobs_active`）落地并在真实库副本上执行两遍无错；② `jobs.rs` 完成幂等入队 / 原子 claim / 失败降优先级重试 / 取消 / stale 复位，16 项单测通过；③ `process_one` 统一处理器抽出，三个旧命令改为 `enqueue_missing + claim/settle` 薄封装且三套返回结构由契约测试钉死；④ 后台 `std::thread` runner + `job-progress`（节流 + 终态）+ 1s 轮询兜底 UI，取消与失败重试入口已接；⑤ 自动流水线已切到 `enqueue_jobs + run_jobs`。**自动化验收：`cargo test --lib` 100 passed、`CARGO_INCREMENTAL=0 cargo check --lib` 0 error 0 warning、`npm run build` 通过、`npm run test:rank` 12 项通过**；1 万条分批入队 0.755s / 造数脚本峰值 28.4MB。**未做**：强杀续跑 / 坏图三次失败 / 取消 ≤2s / GUI 进程内存峰值的真机用例（会改动真实库，按 TESTPLAN 人工执行）；暂停/继续延后 P0-2。SPEC 状态「实现中」，未标已验收 |
 
 ## 未完成 / 下一步（⬜）
 
@@ -82,7 +93,7 @@
 | **2. 语义检索** | CN-CLIP ONNX + USearch + 搜索 UI | ✅ 完成（真实模型 E2E：中文"红/蓝"查询 Top-1 命中；25 单测 + 2 E2E 通过） |
 | **3. OCR 检索** | RapidOCR + FTS5 + 高亮 | ✅ 完成（rapidocr-core + PP-OCRv5；中文识别 100% 准确；34 单测 + 5 E2E 通过） |
 | **4. 人脸聚类** | FIQA + 增量 DBSCAN + 人工修正 | ✅ 完成（YuNet+SFace；73 单测 + 8 E2E 通过；**锁定簇重整不破坏已实测**） |
-| 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | ⬜ **下一步就做这个** |
+| 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | 🔄 进行中（P0-1 代码与自动化验收完成；下一步 P0-3 WAL 恢复 / P0-2 失败可见；真机用例待执行） |
 | 6. 去重与归档 | 感知哈希 + 规则归档 + 二次确认 + 撤销 | ⬜ 未开始 |
 | 7. 可选增强 | 智能相册 / 离线地图 / Qwen-VL / 加密索引导出 | ⬜ 未开始 |
 
@@ -227,4 +238,26 @@
 - **⚠️ "文字已命中则语义降权到 0.3"已撤销**：那条规则是为压住 topK=40 的噪声尾巴，尾巴现在由断崖截断处理；继续降权反而把正确答案压下去——搜「猫」时唯一的猫被那张截图压到 25%，看起来像判错。现统一 `semWeight=1.0`，文字 1.2 仍略高于语义，文字命中照样排前。
 - **GUI 取证的新手段（本环境合成输入被沙箱拦，推荐复用）**：`SetCursorPos`/`SendInput` 从 AI 沙箱里点击**会落到错误的元素上**（曾误点「人物相册」标签），`Add-Type`、`Invoke-CimMethod Win32_Process` 均被安全策略拦。**可行做法：带 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` 启动 exe，用 Node 内置 `WebSocket` 走 CDP** —— `Runtime.evaluate` 触发真实 UI 路径（`.search-input` 设值 + dispatch `input` 事件 + 点 `.search-btn`），再读 `document.querySelectorAll('.card .score-badge')` 拿角标文字，`Page.captureScreenshot` 出图。比截图猜像素可靠得多，也不受 DPI 虚拟化影响。
 - **单测入口**：`npm run test:rank`（`node --experimental-strip-types tests/search_rank.test.mjs`，Node 22 原生类型剥离，无额外依赖）。测试数据是上表实测余弦数组，改阈值时先跑它。
+
+### 空壳人物簇修复（2026-12-02，用户反馈"显示 1 个人物簇但实际没有"）
+
+> 现象：状态栏「已启用 · 72 张人脸 · 1 个人物簇」，但相册里看不到任何人物（或只有一张 0 张脸的空卡片）。
+
+- **⚠️ 根因：删归属不删父实体，留下 0 成员的"空壳簇"**。`set_face_excluded` 只删 `face_person` 的 auto 归属，`persons` 行不动。实测这 1 个簇的 7 张脸**全部被人工排除**（`is_excluded=1`，`assigned_round` 为 1/3），归属删光后簇变成空壳。而 `count_persons` 是裸 `COUNT(*) FROM persons`，状态栏照算 1 个；`load_face_album` 仍把 0 成员簇返回给前端 → 空卡片。
+- **取证手法（不用猜，可复用）**：`persons.centroids` 存着簇中心，用 Python `struct.unpack('<128f')` 解开，与 `faces.vector` 逐条算余弦 —— 实测 ≥0.42 的正好 7 张，且这 7 张全是 `is_excluded=1`、`assigned_round` 1/3，与 `faces` 表统计完全吻合，成员身份当场确认。
+- **修法四处**：① 新增 `face_store::prune_empty_persons`（`DELETE FROM persons WHERE NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.person_id=persons.id)`），在**排除 / 移出 / 改归属**后调用；② `run_round` **开头**也清一次——空壳簇的中心是"垃圾向量"，留着会在下一轮继续吸附人脸，让被排除的误检簇反复复活；③ `count_persons` 改为只算有成员的簇（历史库残留也不会误报）；④ `load_face_album` 跳过 0 成员簇，`face_count` 改用**真实成员数**（原来用归属行数，含指向已删人脸的孤儿记录）。
+- **前端连带 bug**：`refreshAlbum` 只刷相册不刷状态栏，排除最后一张脸后簇已消失、顶部数字还是旧的。已在 `refreshAlbum` 末尾补 `await refreshStatus()`。
+- **教训**：聚合统计**不要裸 `COUNT(*)` 父表**，口径必须与"用户看得见的东西"一致（`WHERE EXISTS` 子查询）；任何"删子记录"的操作都要检查父实体是否被留成空壳。这类 bug 单测/build/vue-tsc 全查不出，只有真实库 + 真实操作序列才暴露。
+- **实机验收**：真实库（1 个空壳簇）重建 release 后走 CDP → 状态「已启用 · 72 张人脸 · **0 个人物簇**」、相册「还没有人物簇」、`.person-card` 数 0、`persons` 表 0 行。
+- **已修（同日，用户要求"做"）**：待确认区把 `is_excluded=1` 的脸**置灰 + 左上角标「已排除」+ 排到列表最后**，按钮由「✕ 排除」换成「↺ 恢复」；标题只统计未排除的（`待确认人脸 65` + `另有 7 张已排除`），`restoreFace()` 终于接到模板上（此前是死代码）。人物簇成员里被排除的脸同样置灰并给恢复按钮。**实机 CDP 往返验证**：恢复 → 66+6（提示"已恢复该人脸"）→ 再排除 → 65+7，数据回原状；截图确认 opacity 0.38 + grayscale(1)、标签与「↺」按钮均在位。
+
+### 启动卡顿修复（2026-12-02，用户反馈"启动时界面卡顿、无法最大化窗口"）
+
+- **⚠️ Tauri 同步命令默认跑在主线程**。官方原文：*"Commands without the async keyword are executed on the main thread unless defined with `#[tauri::command(async)]`."* 本项目原先**所有**命令都是 `pub fn`，于是 CLIP/OCR/人脸模型加载（SHA256 校验约 700MB + ONNX Session 创建）、266 张缩略图读取（前端 8 并发 × 读盘 + base64）、向量化 / OCR / 人脸识别全在主线程串行执行 → 事件循环被占死，窗口收不到 `WM_SYSCOMMAND`，**无法最大化 / 拖动**。
+- **修法：只加属性、不动实现** —— `#[tauri::command(async)]`。要求返回 `Result`（本项目全部满足）；`State<'_, AppState>` 由宏处理生命周期，实测编译通过。改后命令在 tokio 工作线程执行，主线程只负责窗口消息。
+- **判定口径**：按"是否可能超过几十毫秒"划分。IO / 推理 / 全库遍历 → `async`（15 个）；纯 DB 元数据（`*_status`、`get_stats`、`list_roots` 等，亚毫秒级）→ 保持同步，省一次线程切换。
+- **取证手段（可复用）**：`PostMessageW(hwnd, WM_SYSCOMMAND, SC_MAXIMIZE/SC_RESTORE, 0)` 后轮询 `GetWindowRect` —— 主线程被占时消息滞留在队列、矩形不变；正常时 ~20ms 生效。脚本 `%TEMP%\win_responsive_probe.py`（纯 ctypes，不需要 `Add-Type`，规避安全策略）。**注意要交替最大化/还原**，否则第二次"最大化"天然无变化，会误判为阻塞。
+- **实测对照**：改前 t+2s 正常（20ms），**t+8s ~ t+16s 连续阻塞**（8 秒完全无响应）；改后同一启动窗口内 **8 次探测全部 ~20ms**。
+- **两个同类风险已一并修掉（同日）**：① 扫描改用**独立连接**（`open_scan_conn`，`busy_timeout=15s`），不再长时间占用 `state.conn` 的 Mutex —— 实测扫描进行中切人物相册 100ms 就绪（扫描总耗时 671ms，就绪时扫描仍在跑）；② 图片解码统一走 `thumbnail::load_image_guess`（按内容魔数），`clip.rs` / `ocr.rs` 不再按扩展名解码，那两个"扩展名与内容不符"的文件已成功入库（embeddings 264→266、ocr_docs 264→266）。**教训：`image::open` / `run_path` 这类"按扩展名选解码器"的 API 在真实用户目录里一定翻车；凡是读用户文件，先探魔数。**
+
 

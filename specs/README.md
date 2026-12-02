@@ -1,0 +1,93 @@
+# Lumina P0 规范集
+
+本目录是 **规范驱动（spec-driven）** 的落点：一条 P0 功能一个目录，目录名 = 功能名（kebab-case），每个目录内 **5 份文档**。
+规范先于代码存在——实现前先改规范，实现后按「验收标准」逐条核对。
+
+---
+
+## 文档地图
+
+每个功能目录固定 5 份，各回答一个问题，**内容不许互相抄**：
+
+| 文件 | 回答的问题 | 谁在看 | 什么时候改 |
+|---|---|---|---|
+| `SPEC.md` | 做什么、为什么、验收什么 | 所有人 | 需求变化时 |
+| `DESIGN.md` | 怎么实现（模块 / 数据流 / 完整 SQL / 伪代码 / 性能预算） | 后端 | 实现前定稿，实现中修正 |
+| `CONTRACT.md` | 前后端怎么对接（签名 / 类型 / 错误 / 事件） | 前后端同时 | **实现前冻结**，改要双方确认 |
+| `TASKS.md` | 按什么顺序做（勾选式，带文件路径与依赖） | 执行者 | 每完成一项就勾 |
+| `TESTPLAN.md` | 怎么证明做对了（用例 ↔ 验收编号映射，可执行命令） | 验收者 | 验收前补齐证据 |
+
+跨规范共用：
+
+| 文件 | 内容 |
+|---|---|
+| [`CONVENTIONS.md`](./CONVENTIONS.md) | 命名 / 错误码 / 事件 / 迁移编号 / 连接并发 / 前端约定 / 验证命令。**6 条规范共用的契约层** |
+| [`TEMPLATES.md`](./TEMPLATES.md) | 5 份文档的骨架，新建 P0 时直接复制 |
+| [`REVIEW.md`](./REVIEW.md) | 规范集评审报告：3 严重 / 5 中等 / 4 轻微，逐条附证据与修法。**实现前先看严重项** |
+
+---
+
+## 清单
+
+| 目录 | 功能 | 验收编号 | 依赖 | 对应路线图 |
+|---|---|---|---|---|
+| [`task-queue-and-resume/`](./task-queue-and-resume/SPEC.md) | 任务队列 + 断点续跑 | A1–A6 | 无（是 2/3/6 的前置） | 阶段 5 |
+| [`failure-visibility-and-retry/`](./failure-visibility-and-retry/SPEC.md) | 失败可见 + 可重试 | B1–B6 | P0-1 | 阶段 5 |
+| [`crash-recovery-and-wal/`](./crash-recovery-and-wal/SPEC.md) | 崩溃恢复 / WAL 自愈 | C1–C6 | P0-1 | 阶段 5 |
+| [`virtual-scroll-and-paging/`](./virtual-scroll-and-paging/SPEC.md) | 虚拟滚动 + 分页 | D1–D6 | 无 | 阶段 5（性能） |
+| [`index-diagnostics-and-rebuild/`](./index-diagnostics-and-rebuild/SPEC.md) | 索引诊断 + 手动重建 | E1–E6 | 无（可选展示 P0-2 的失败） | 阶段 5 |
+| [`file-watcher-incremental-index/`](./file-watcher-incremental-index/SPEC.md) | 文件监听 + 自动增量索引 | F1–F9 | P0-1 | 阶段 1 延伸 |
+
+**实现状态（2026-12-02）**：P0-1 = **实现中**（代码与自动化验收完成，真机 A2/A3/A4/A5 待执行）；其余 5 条仍为草案。
+
+**建议实现顺序**：P0-1 → P0-3 → P0-2 → P0-4 → P0-5 → P0-6。
+P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 stale running 与并发 BUSY）；P0-4 无依赖，可并行插队。
+
+---
+
+## 迁移编号分配（防并行开发撞号）
+
+| 编号 | 归属 | 内容 | 状态 |
+|---|---|---|---|
+| `0001`–`0003` | — | 已存在（init / scan_excludes / face_quality_rejected） | 已上线 |
+| `0004` | P0-1 | `idx_jobs_active`（部分唯一索引） | 已占用（2026-12-02 落地） |
+| `0005` | P0-6 | `idx_files_path_mtime` | 预留 |
+| `0006+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
+
+---
+
+## 统一约定（摘要，详见 CONVENTIONS.md）
+
+**状态机**：`草案` → `已评审` → `实现中` → `已验收`。改状态时同步改 SPEC.md 头部表格与本文清单表。
+
+**红线（任何 P0 都不得违反）**：
+
+1. 原图永不移动、重命名、删除；所有 P0 只处理衍生数据。
+2. 索引可抛弃：删掉 `jobs` / `embeddings` / `ocr_docs` / `faces` 后能从原图完整重建。
+3. Copyleft 代码零拷贝：只借鉴思路（Immich AGPL、digiKam GPL、Lap GPL、PhotoPrism AGPL）。
+4. 纯本地：不联网、不上传；任何网络能力默认关闭且需显式开启。
+5. 改 schema 只允许 `ALTER TABLE ADD COLUMN` / `CREATE INDEX`，**禁止重建表**（`face_person` 外键会连带删数据）。
+
+**完成定义（DoD）**：`cargo test --lib` / `npm run build` / `npm run test:rank` / `npm run test:lru`（P0-4 交付后）全过；`CARGO_INCREMENTAL=0 cargo check --lib` 0 error 0 warning；每条「验收标准」有对应实测证据（真实库或可复现测试），不接受"应该没问题"。
+
+---
+
+## 校验
+
+改完规范跑一次（只读，不改任何文件）：
+
+```bash
+node scripts/check-specs.mjs
+```
+
+它检查 6 项：目录下 5 份文档齐全且非空、SPEC.md 的 10 个章节标题齐全、验收编号唯一且从 1 连续、README 链接有效、TASKS.md 的「当前进度 x / y」与实际复选框数量一致、迁移编号无跨规范撞号。
+
+---
+
+## 规范编写原则
+
+1. **问题与证据必须可复现**：写 `文件:行号`、贴 `grep` 输出、给实测数字。禁止"一般来说"、"我觉得"。
+2. **设计要给出完整 SQL**，不能只写"建一个索引"——实现者不该再去猜列名。
+3. **契约要冻结**：`CONTRACT.md` 定稿后改字段要双方确认并升版本号，避免前后端各写一套。
+4. **验收标准必须带数字阈值**："响应快"不是标准，"`index_report` < 200ms" 是。
+5. **写清已知限制**：SPEC 末尾单独一段，把不覆盖的场景写明，防止实现完被当 bug 反复报。

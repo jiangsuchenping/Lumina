@@ -10,6 +10,7 @@ pub mod face_cluster;
 pub mod face_quality;
 pub mod face_store;
 pub mod hash;
+pub mod jobs;
 pub mod model_registry;
 pub mod ocr;
 pub mod ocr_store;
@@ -64,6 +65,11 @@ pub fn run() {
             commands::reassign_face,
             commands::unassign_face,
             commands::set_face_excluded,
+            commands::job_stats,
+            commands::enqueue_jobs,
+            commands::run_jobs,
+            commands::cancel_jobs,
+            commands::retry_failed_jobs,
         ])
         .run(tauri::generate_context!())
         .expect("Lumina 启动失败");

@@ -77,12 +77,98 @@ const searchResults = ref<UnifiedResult[] | null>(null); // null = 未搜索，�
 const searching = ref(false);
 const modelStatus = ref<ModelStatus | null>(null);
 const embedding = ref(false);
-const embedProgress = ref({ processed: 0, failed: 0, current: 0, total: 0 });
 
 // OCR 检索状态
 const ocrStatus = ref<OcrStatus | null>(null);
 const ocrRunning = ref(false);
-const ocrProgress = ref({ processed: 0, failed: 0, current: 0, total: 0 });
+
+// P0-1 队列状态：三种 kind 的进度 + 统计
+interface JobProgress { kind: string; done: number; failed: number; pending: number; current: string | null; finished?: boolean }
+interface QueueStats { kind: string; pending: number; running: number; done: number; failed: number; cancelled: number; total: number }
+interface EnqueueResult { inserted: number; backlog: number }
+interface RunResult { started: boolean }
+const jobProgress = ref<Record<string, JobProgress>>({});
+const jobStatsMap = ref<Record<string, QueueStats>>({});
+const queueKinds = ["embed", "ocr", "face"] as const;
+let queuePollTimer: number | null = null;
+const queueActive = computed(() => queueKinds.some((k) =>
+  (jobProgress.value[k]?.pending ?? 0) > 0 ||
+  (jobStatsMap.value[k]?.pending ?? 0) > 0 ||
+  (jobStatsMap.value[k]?.running ?? 0) > 0 ||
+  (jobStatsMap.value[k]?.failed ?? 0) > 0
+));
+const queueDone = computed(() => queueKinds.reduce((s, k) => s + (jobProgress.value[k]?.done ?? 0), 0));
+const queuePending = computed(() => queueKinds.reduce((s, k) => s + (jobProgress.value[k]?.pending ?? 0), 0));
+const queueFailed = computed(() => queueKinds.reduce((s, k) => s + (jobProgress.value[k]?.failed ?? 0), 0));
+const queueFailedKinds = computed(() => queueKinds.filter((k) => (jobStatsMap.value[k]?.failed ?? 0) > 0));
+const queueSummary = computed(() => {
+  const parts: string[] = [];
+  for (const k of queueKinds) {
+    const s = jobStatsMap.value[k];
+    if (!s || (s.pending === 0 && s.running === 0 && s.failed === 0)) continue;
+    const label = k === "embed" ? "语义索引" : k === "ocr" ? "文字索引" : "人脸识别";
+    parts.push(`${label} 已处理 ${s.done} · 待处理 ${s.pending + s.running}${s.failed ? ` · 失败 ${s.failed}` : ""}`);
+  }
+  return parts.join(" ｜ ");
+});
+
+async function refreshJobStats() {
+  for (const k of queueKinds) {
+    try {
+      jobStatsMap.value[k] = await invoke("job_stats", { kind: k });
+    } catch { /* 队列未启动时忽略 */ }
+  }
+}
+
+async function startQueue(kind: string, silent = false) {
+  const r = await invoke<RunResult>("run_jobs", { kind });
+  if (r.started && !silent) {
+    message.value = `已启动${kind === "embed" ? "语义索引" : kind === "ocr" ? "文字索引" : "人脸识别"}队列`;
+  }
+  return r.started;
+}
+
+/** 等某个 kind 排空；后台 runner 是异步的，自动流水线靠它保证阶段顺序。 */
+async function waitQueueIdle(kind: string, timeoutMs = 30 * 60 * 1000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    const s = await invoke<QueueStats>("job_stats", { kind });
+    if (s.pending === 0 && s.running === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`${kind} 队列等待超时`);
+}
+
+/** 旧命令的队列版：先补队，再拉起 runner 并等待排空。 */
+async function runQueueKind(kind: string) {
+  const enq = await invoke<EnqueueResult>("enqueue_jobs", { kind });
+  if (enq.backlog > 0) {
+    await startQueue(kind, true);
+    await waitQueueIdle(kind);
+  }
+  await refreshJobStats();
+  return enq;
+}
+
+async function retryQueueFailures(kind: string) {
+  try {
+    const r = await invoke<{ retried: number }>("retry_failed_jobs", { kind });
+    if (r.retried > 0) {
+      await startQueue(kind, true);
+      await waitQueueIdle(kind);
+    }
+    message.value = r.retried > 0 ? `已重试 ${r.retried} 条失败任务` : "当前没有失败任务";
+    await refreshJobStats();
+  } catch (e) { message.value = `重试失败队列失败: ${e}`; }
+}
+
+async function cancelQueue(kind: string) {
+  try {
+    await invoke("cancel_jobs", { kind });
+    message.value = `已取消 ${kind} 队列`;
+    await refreshJobStats();
+  } catch (e) { message.value = `取消队列失败: ${e}`; }
+}
 
 // 按年份分组，作为年份尺导航。只接受形如 "YYYY-…" 且前 4 位为数字的合法时间戳，
 // 跳过 EXIF 脏数据（如 '"2026-03-0T 11:14:3'），避免年份 tab 出现 '"202' 这类残值。
@@ -155,31 +241,31 @@ async function refreshModelStatus() {
   }
 }
 
-// 批量向量化（只处理缺当前版本向量的照片；换模型版本即自动全量重建）
+// 批量向量化：入队 → 后台 runner → 等排空（只处理缺当前版本向量的照片）
 async function runEmbedding(prefix: string) {
   embedding.value = true;
   message.value = `${prefix}正在生成语义向量...`;
   try {
-    await invoke<{ processed: number; failed: number; total: number; vectorized: number }>("embed_photos", {});
+    await runQueueKind("embed");
     await refreshModelStatus();
   } finally {
     embedding.value = false;
   }
 }
 
-// 批量 OCR 索引（识别图片内文字并建立全文索引）
+// 批量 OCR 索引：入队 → 后台 runner → 等排空
 async function runOcr() {
   ocrRunning.value = true;
   message.value = "正在识别图片内文字...";
   try {
-    await invoke<{ processed: number; failed: number; total: number; withText: number; ocrDocs: number }>("ocr_photos", {});
+    await runQueueKind("ocr");
     await refreshOcrStatus();
   } finally {
     ocrRunning.value = false;
   }
 }
 
-// 启动后台自动化链：加载模型 → 向量化 → 加载 OCR → 建全文索引。全程无手动按钮。
+// 启动后台自动化链：加载模型 → 队列索引 → 加载 OCR → 队列索引。全程无手动按钮。
 async function runAutoPipeline() {
   // 语义链：模型文件缺失（ready=false）时跳过并提示
   if (modelStatus.value?.ready) {
@@ -203,7 +289,7 @@ async function runAutoPipeline() {
       message.value = `文字索引失败: ${e}`;
     }
   }
-  // 人脸链：默认自动启用（用户显式停用过才跳过），自动加载模型 → 识别 → 三轮聚类。
+  // 人脸链：默认自动启用（用户显式停用过才跳过），自动加载模型 → 队列识别 → 三轮聚类。
   // 全程无启用门槛、无手动按钮（2026-12-01 依用户要求）。
   try {
     const fe = await invoke<{ enabled: boolean }>("get_face_enabled");
@@ -214,15 +300,13 @@ async function runAutoPipeline() {
         await invoke<{ loaded: boolean }>("load_face_model");
       }
       if (fs.ready) {
-        // face_photos 本身增量（跳过已识别照片）：库无新照片时秒完成。
-        // 只在确实识别了新照片时才重整聚类与提示——避免每次启动都显示
-        //「正在识别/识别完成」让用户以为识别被重启。
-        const fr = await invoke<{ processed: number; faces: number }>("face_photos", { limit: 500 });
-        if (fr.processed > 0) {
+        // 人脸任务以 jobs 表自身判断"已完成"：0 张脸的照片不会无限重跑。
+        const enq = await runQueueKind("face");
+        if (enq.backlog > 0) {
           for (const round of ["seed", "mid", "dense"]) {
             await invoke("cluster_faces", { round });
           }
-          message.value = `新增照片已识别人脸：处理 ${fr.processed} 张，检出 ${fr.faces} 张人脸`;
+          message.value = `新增照片已识别人脸：入队 ${enq.inserted} 张`;
         }
       }
     }
@@ -591,9 +675,13 @@ onMounted(async () => {
   await listen<{ scanned: number; indexed: number; root?: string; index?: number; total?: number }>("scan-progress", (event) => {
     progress.value = { ...progress.value, ...event.payload };
   });
-  await listen<{ processed: number; failed: number; current: number; total: number }>("ocr-progress", (event) => {
-    ocrProgress.value = { ...ocrProgress.value, ...event.payload };
+  await listen<JobProgress>("job-progress", (event) => {
+    jobProgress.value = { ...jobProgress.value, [event.payload.kind]: event.payload };
+    // 终态事件到达时刷新一次统计；平时靠 1s 轮询兜底（事件可能在监听前发出）
+    if (event.payload.finished) refreshJobStats();
   });
+  await refreshJobStats();
+  queuePollTimer = window.setInterval(() => { void refreshJobStats(); }, 1000);
   await refresh();
   await refreshModelStatus();
   await refreshOcrStatus();
@@ -608,6 +696,10 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onViewerKey);
   window.removeEventListener("wheel", onViewerWheel);
+  if (queuePollTimer !== null) {
+    window.clearInterval(queuePollTimer);
+    queuePollTimer = null;
+  }
 });
 </script>
 
@@ -730,6 +822,11 @@ onBeforeUnmount(() => {
 
       <div v-if="message && !faceMode" class="message">{{ message }}</div>
       <div v-if="scanning && progress.root" class="progress">当前目录：{{ progress.root }} · 已遍历 {{ progress.scanned }} · 新入库 {{ progress.indexed }}</div>
+      <div v-if="queueActive && !faceMode" class="queue-bar">
+        <span class="queue-text">{{ queueSummary || `后台索引中… 已完成 ${queueDone}` }}</span>
+        <button v-for="k in queueFailedKinds" :key="`retry-${k}`" class="queue-cancel" :title="`重试失败的 ${k} 任务`" @click="retryQueueFailures(k)">重试失败 {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
+        <button v-for="k in queueKinds" :key="k" class="queue-cancel" :title="`取消 ${k} 队列`" @click="cancelQueue(k)">取消 {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
+      </div>
 
       <!-- 人物相册模式：阶段 4 人脸聚类 -->
       <FaceAlbum v-if="faceMode" @open-photo="openViewerById" />
@@ -1012,6 +1109,19 @@ body { margin: 0; }
 .search-btn { background: #4b7bec; color: #fff; }
 .search-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .model-actions { display: flex; align-items: center; gap: 10px; }
+/* P0-1 队列进度条 */
+.queue-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 0 24px 8px; padding: 7px 12px;
+  background: #eff6ff; border: 1px solid #dbeafe; border-radius: 6px;
+  font-size: 12px; color: #1e40af;
+}
+.queue-text { flex: 1; min-width: 200px; }
+.queue-cancel {
+  background: transparent; border: 1px solid #bfdbfe; border-radius: 4px;
+  padding: 2px 8px; color: #1e40af; cursor: pointer; font-size: 11px;
+}
+.queue-cancel:hover { background: #dbeafe; }
 /* 后台索引状态文字（自动化链，无手动按钮） */
 .pipe-status { font-size: 12px; color: #8a93a5; white-space: nowrap; }
 .pipe-status.ok { color: #27ae60; }
