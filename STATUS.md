@@ -86,6 +86,8 @@
 
 | **P0-2 失败可见与可重试（2026-12-02，实施中）** | `job_errors.rs`（新增）+ `jobs.rs` + `commands.rs` + `lib.rs` + `src/App.vue` + `src/components/JobFailures.vue`（新增）+ `specs/failure-visibility-and-retry/` | ① `job_errors.rs` 错误分类：`classify(error_msg)` 现算 6 类（decode/missing/permission/unsupported/busy/unknown，与 CONVENTIONS §4.2 逐字对齐并由单测钉死顺序）+ 中文 `hint_zh`；分类不入库、原文不翻译。② `jobs.rs` 新增 `list_failures`（LEFT JOIN photos/files + COALESCE 兜空 + finished_at DESC + 分页）、`counts_by_kind`（单条 GROUP BY）、`dismiss_failed`（failed→cancelled）；`retry_failed` 签名改 `Option<JobKind>`（None=全部）、`retry_job` 返回 kind。③ 命令 5 个：`list_job_failures`/`failure_counts`(sync)/`retry_job`(成功后自动拉起 runner，模型未加载静默降级)/`retry_failed_jobs`(kind 可选)/`dismiss_failures`。④ 前端：`JobFailures.vue` 抽屉（kind Tab、行内重试、全部重试、忽略全部二次确认、原始错误折叠、limit=50 滚动分页、空态）；App.vue `.fail-badge` 徽标（total>0 才渲染）+ `.fail-hint` 首屏提示条（本会话可关闭）。**自动化验收：`cargo test --lib` 125 passed（job_errors 8 + jobs 新增 6）、`cargo check --lib` 0 error 0 warning、`npm run build` ✓、`npm run test:rank` 12 项通过；TASKS 15/17。未做：真机 TC-B1–B6（坏图造数 + CDP 读数，见 TESTPLAN §7.2）** |
 
+| **P0-4 虚拟滚动与分页（2026-12-02，实施中）** | `scanner.rs` + `commands.rs` + `lib.rs` + `src/lruCache.ts`（新增）+ `src/components/PhotoGrid.vue`（新增）+ `src/App.vue` + `tests/lruCache.test.mjs`（新增）+ `specs/virtual-scroll-and-paging/` | ① 后端 3 命令：`list_photos_page`（ORDER BY taken_at DESC, id DESC + total + exhausted，offset≥total 返回空+exhausted 非 Err）、`list_years`（窗口函数一次算 year/count/offset，`WHERE taken_at IS NOT NULL`）、`photo_offset_for_year`（sync，两条 COUNT + 越界 Err）；6 单测（排序稳定性/offset 累加/越界/limit clamp/exhausted/NULL 排除）。② `src/lruCache.ts`（Map 实现，get 提升顺序，4 单测）+ `PhotoGrid.vue`（行级虚拟化：CSS 变量唯一真相 + ResizeObserver 去抖 100ms + 渲染窗口 ±2 行 + 骨架占位 + 运行时高度自检）。③ App.vue：页缓存 Map（MAX_PAGES=5 手动 LRU）+ inflight 去重 + 异步填充不阻塞滚动；缩略图 LRU 容量 300 接入（虚拟模式跳过 loadAllThumbs，避免 60–120MB 常驻内存）；浏览态走 PhotoGrid、搜索态保留全量 v-for（DESIGN §0.1）；年份尺改走 list_years + jumpToYear→scrollToIndex；扫描期 scanningStale 提示。**自动化验收：`cargo test --lib` 132 passed（P0-4 新增 7）、`cargo check --lib` 0 源码 warning、`npm run build` ✓、`npm run test:rank` 12、`npm run test:lru` 4 全过；TASKS 17/19。未做：真机 D1–D6（造数 2 万条 + CDP 帧采样 + 266 张回归，见 TESTPLAN §2.2/§4）** |
+
 ## 未完成 / 下一步（⬜）
 
 按 `docs/Lumina-技术评审与修订方案.md` 第 10 章的 8 阶段路线图执行：
@@ -97,7 +99,7 @@
 | **2. 语义检索** | CN-CLIP ONNX + USearch + 搜索 UI | ✅ 完成（真实模型 E2E：中文"红/蓝"查询 Top-1 命中；25 单测 + 2 E2E 通过） |
 | **3. OCR 检索** | RapidOCR + FTS5 + 高亮 | ✅ 完成（rapidocr-core + PP-OCRv5；中文识别 100% 准确；34 单测 + 5 E2E 通过） |
 | **4. 人脸聚类** | FIQA + 增量 DBSCAN + 人工修正 | ✅ 完成（YuNet+SFace；73 单测 + 8 E2E 通过；**锁定簇重整不破坏已实测**） |
-| 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | 🔄 进行中（P0-1、P0-2、P0-3 代码与自动化验收完成；剩真机用例：A2–A5 / B2·B6 / C1–C6，见各自 TESTPLAN） |
+| 5. 任务与稳定性 | 任务队列 + 断点续跑 + WAL 恢复 | 🔄 进行中（P0-1、P0-2、P0-3、P0-4 代码与自动化验收完成；剩真机用例：A2–A5 / B2·B6 / C1–C6 / P0-4 D1–D6，见各自 TESTPLAN） |
 | 6. 去重与归档 | 感知哈希 + 规则归档 + 二次确认 + 撤销 | ⬜ 未开始 |
 | 7. 可选增强 | 智能相册 / 离线地图 / Qwen-VL / 加密索引导出 | ⬜ 未开始 |
 

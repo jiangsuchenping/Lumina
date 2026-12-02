@@ -6,6 +6,8 @@ import { listen } from "@tauri-apps/api/event";
 import FaceAlbum from "./components/FaceAlbum.vue";
 import StartupError, { type StartupStatus } from "./components/StartupError.vue";
 import JobFailures from "./components/JobFailures.vue";
+import PhotoGrid from "./components/PhotoGrid.vue";
+import { LruCache } from "./lruCache";
 import { kneeCut } from "./searchRank";
 
 interface Photo {
@@ -224,7 +226,14 @@ async function loadThumbsByIds(ids: string[]) {
       chunk.map(async (id) => {
         if (thumbUrls.value[id]) return;
         try {
-          thumbUrls.value[id] = await invoke<string>("read_thumbnail", { photoId: id });
+          const url = await invoke<string>("read_thumbnail", { photoId: id });
+          thumbUrls.value[id] = url;
+          // P0-4：记录进 LRU，超容量淘汰最旧，并同步从渲染源 thumbUrls 删掉，
+          // 保证"缩略图缓存 ≤ 300"（SPEC 目标 D3 / DESIGN §4）
+          thumbLru.set(id, url);
+          if (thumbLru.size > 300) {
+            for (const k of thumbLru.oldest(thumbLru.size - 300)) delete thumbUrls.value[k];
+          }
         } catch {
           /* 缩略图缺失：保留占位 */
         }
@@ -244,10 +253,126 @@ async function refresh() {
     roots.value = await invoke<Root[]>("list_roots");
     excludes.value = await invoke<Exclude[]>("list_excludes");
     stats.value = await invoke<Stats>("get_stats");
-    await loadAllThumbs(photos.value);
+    // P0-4：虚拟模式下不整包拉 2000 张缩略图（那是 60–120MB 常驻内存，D3 目标）；
+    // 网格按可见行 ±1 预取、LRU 上限 300。非虚拟（回退/搜索）模式保留全量加载。
+    if (!USE_VIRTUAL_GRID) await loadAllThumbs(photos.value);
   } catch (e) {
     message.value = `加载失败: ${e}`;
   }
+}
+
+// ===== P0-4 虚拟滚动 + 分页 =====
+// 回滚开关（CONTRACT §5）：false 时网格回退全量 v-for 渲染（保留旧路径到验收后一月再删）
+const USE_VIRTUAL_GRID = true;
+
+interface YearBucket { year: number; count: number; offset: number; }
+interface YearOffset { offset: number; exists: boolean; }
+const PAGE = 200;            // 每页元数据条数（DESIGN §3.1）
+const MAX_PAGES = 5;        // 页 LRU 上限：保留最近 5 页（≈1000 条元数据）
+const pageCache = new Map<number, Photo[]>();
+let pageOrder: number[] = [];              // 页访问顺序（手动 LRU）
+const inflightPages = new Set<number>();
+const pageTotal = ref(0);
+const pageReady = ref(false);
+const scanningStale = ref(false);         // 扫描期间提示"列表将在扫描结束后刷新"（SPEC §10）
+const yearBuckets = ref<YearBucket[]>([]);
+const activeYearNum = ref<number | null>(null);   // null = 全部
+// 缩略图 LRU（容量 300，SPEC 目标 D3）；thumbUrls 仍是渲染源，超容量时同步淘汰
+const thumbLru = new LruCache<string>(300);
+
+function getPhotoAt(i: number): Photo | undefined {
+  const arr = pageCache.get(Math.floor(i / PAGE));
+  return arr ? arr[i % PAGE] : undefined;
+}
+
+async function ensurePages(from: number, to: number) {
+  if (!USE_VIRTUAL_GRID || to < 0) return;
+  const pFrom = Math.floor(from / PAGE);
+  const pTo = Math.floor(to / PAGE);
+  for (let p = pFrom; p <= pTo; p++) {
+    if (pageCache.has(p) || inflightPages.has(p)) continue;
+    inflightPages.add(p);
+    try {
+      const page = await invoke<{ items: Photo[]; total: number }>("list_photos_page", { limit: PAGE, offset: p * PAGE });
+      pageCache.set(p, page.items);
+      pageTotal.value = page.total;
+      pageReady.value = true;
+      pageOrder = [p, ...pageOrder.filter((x) => x !== p)];
+      while (pageOrder.length > MAX_PAGES) pageCache.delete(pageOrder.pop()!);
+    } catch {
+      /* 该页暂不渲染，骨架占位；滚动回来重试一次（DESIGN §8） */
+    } finally {
+      inflightPages.delete(p);
+    }
+  }
+}
+
+async function resetPaging() {
+  pageCache.clear();
+  pageOrder = [];
+  inflightPages.clear();
+  pageReady.value = false;
+  scanningStale.value = false;
+}
+
+// 年份尺：后端一次聚合出 year/count/offset（DESIGN §5.1），失败则隐藏年份尺（CONTRACT §3）
+async function loadYears() {
+  if (!USE_VIRTUAL_GRID) return;
+  try {
+    yearBuckets.value = await invoke<YearBucket[]>("list_years");
+  } catch {
+    yearBuckets.value = [];
+  }
+}
+
+// 年份点击 → 用后端 offset 直接定位（O(1)，不走前端 filter）
+async function jumpToYear(year: number) {
+  activeYearNum.value = year;
+  const grid = gridRef.value;
+  if (!grid) return;
+  try {
+    const { offset } = await invoke<YearOffset>("photo_offset_for_year", { year });
+    grid.scrollToIndex(offset);
+  } catch {
+    /* 年份越界/无照片：忽略本次跳转（CONTRACT §3） */
+  }
+}
+const gridRef = ref<InstanceType<typeof PhotoGrid> | null>(null);
+
+// 虚拟网格"浏览模式"可见的卡片数据源（交给 PhotoGrid 的 getAt）
+function browseGetAt(i: number): Photo | undefined {
+  return getPhotoAt(i);
+}
+// 浏览模式的 total：页面未就绪前用 stats.photos 兜底，避免滚动条高度塌缩
+const browseTotalEffective = computed(() =>
+  pageReady.value ? pageTotal.value : stats.value.photos
+);
+
+// P0-4：是否用虚拟网格渲染浏览模式（开搜索或回退时退回全量 v-for）
+const useVirtualBrowse = computed(() =>
+  USE_VIRTUAL_GRID && searchResults.value === null && !faceMode.value
+);
+// 浏览模式下"是否空"（搜索/人物模式各有自己的空态，这里只看浏览）
+const browsingEmpty = computed(() => !useVirtualBrowse.value ? false : browseTotalEffective.value === 0);
+
+// PhotoGrid 可见范围 → 换算要加载的页 + 预取可见行缩略图（DESIGN §3.1/§4.2，并发 8）
+function onGridRange(r: { from: number; to: number }) {
+  ensurePages(r.from, r.to);
+  // 预取：把可见范围内的已加载照片缩略图拉进来（缺的走占位，失败不重试）
+  const ids: string[] = [];
+  for (let i = Math.max(0, r.from); i <= Math.min(r.to, browseTotalEffective.value - 1); i++) {
+    const p = getPhotoAt(i);
+    if (p && !thumbUrls.value[p.id]) ids.push(p.id);
+  }
+  if (ids.length) loadThumbsByIds(ids);
+}
+
+// 扫描后/首屏：清空旧页 → 重新拉第 0 页 + 刷新年份尺
+async function initVirtualGrid() {
+  if (!USE_VIRTUAL_GRID) return;
+  await resetPaging();
+  await loadYears();
+  await ensurePages(0, PAGE - 1);
 }
 
 // 加载模型就绪状态
@@ -650,13 +775,16 @@ async function removeExclude(ex: Exclude) {
 async function scanRoot(path: string) {
   if (scanning.value) return;
   scanning.value = true;
+  scanningStale.value = true; // P0-4：扫描期间浏览列表可能过期，计数区提示"结束后刷新"
   progress.value = { scanned: 0, indexed: 0, root: path, index: 1, total: 1 };
   message.value = `正在扫描：${path}`;
   try {
     const result = await invoke<{ added: number; skipped: number; errors: number }>("scan_directory", { path });
     message.value = `扫描完成：新增 ${result.added}，跳过 ${result.skipped}，错误 ${result.errors}`;
     thumbUrls.value = {};
+    thumbLru.clear();
     await refresh();
+    await initVirtualGrid(); // P0-4：扫描后清旧页、重拉第 0 页 + 刷新年份尺
     autoIndexNewPhotos(); // 后台补量索引新照片
   } catch (e) {
     message.value = `扫描失败: ${e}`;
@@ -674,7 +802,9 @@ async function scanAll() {
     const result = await invoke<{ added: number; skipped: number; errors: number; rootsScanned: number }>("scan_all");
     message.value = `全部扫描完成：${result.rootsScanned} 个目录，新增 ${result.added}，跳过 ${result.skipped}，错误 ${result.errors}`;
     thumbUrls.value = {};
+    thumbLru.clear();
     await refresh();
+    await initVirtualGrid(); // P0-4：扫描后清旧页、重拉第 0 页 + 刷新年份尺
     autoIndexNewPhotos(); // 后台补量索引新照片
   } catch (e) {
     message.value = `扫描失败: ${e}`;
@@ -721,6 +851,7 @@ onMounted(async () => {
   await refreshFailureCounts();
   queuePollTimer = window.setInterval(() => { void refreshJobStats(); }, 1000);
   await refresh();
+  await initVirtualGrid(); // P0-4：首屏拉第 0 页 + 年份尺
   await refreshModelStatus();
   await refreshOcrStatus();
   if (roots.value.length === 0) {
@@ -867,10 +998,22 @@ onBeforeUnmount(() => {
       </div>
 
       <header v-if="!faceMode" class="topbar">
-        <div class="year-rail">
+        <!-- P0-4：虚拟浏览模式下年份尺走后端 list_years，点击用 offset 直接定位 -->
+        <div class="year-rail" v-if="USE_VIRTUAL_GRID && searchResults === null">
+          <button :class="['year-btn', 'year-item', { active: activeYearNum === null }]" @click="activeYearNum = null">全部</button>
+          <button
+            v-for="b in yearBuckets" :key="b.year"
+            :class="['year-btn', 'year-item', { active: activeYearNum === b.year }]"
+            @click="jumpToYear(b.year)"
+          >{{ b.year }}</button>
+        </div>
+        <div v-else class="year-rail">
           <button v-for="y in years" :key="y" :class="['year-btn', { active: activeYear === y }]" @click="activeYear = y">{{ y }}</button>
         </div>
-        <span class="count">{{ visiblePhotos.length }} 张</span>
+        <span class="count">
+          <template v-if="USE_VIRTUAL_GRID && searchResults === null && !scanningStale">{{ browseTotalEffective }} 张</template>
+          <template v-else>{{ visiblePhotos.length }} 张</template>
+        </span>
       </header>
 
       <div v-if="message && !faceMode" class="message">{{ message }}</div>
@@ -885,13 +1028,25 @@ onBeforeUnmount(() => {
       <FaceAlbum v-if="faceMode" @open-photo="openViewerById" />
 
       <template v-else>
-        <div v-if="visiblePhotos.length === 0" class="empty-state">
+        <div v-if="browsingEmpty" class="empty-state">
           <div class="empty-icon">▦</div>
           <p>{{ searchResults !== null ? "没有匹配的照片" : "还没有照片" }}</p>
           <span v-if="searchResults !== null">换个描述试试；若索引仍在后台生成，稍后再搜会有更多结果</span>
           <span v-else>添加目录并扫描后，照片会显示在这里</span>
         </div>
 
+        <!-- P0-4 浏览模式：行级虚拟化网格（骨架占位 + 分页填充 + LRU 缩略图） -->
+        <PhotoGrid
+          v-else-if="useVirtualBrowse"
+          ref="gridRef"
+          :get-at="browseGetAt"
+          :thumb-urls="thumbUrls"
+          :total="browseTotalEffective"
+          @select="openViewer"
+          @range="onGridRange"
+        />
+
+        <!-- P0-4 搜索/回退模式：全量 v-for（结果 ≤100 条，不需虚拟化；DESIGN §0.1） -->
         <div v-else class="grid">
           <div v-for="photo in visiblePhotos" :key="photo.id" class="card" :title="photo.filePath" @click="openViewer(photo)">
             <div class="thumb-wrap">

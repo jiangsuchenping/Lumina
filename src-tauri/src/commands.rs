@@ -252,6 +252,38 @@ pub fn list_photos(state: State<'_, AppState>, limit: i64, offset: i64) -> Resul
     Ok(scanner::list_photos(&conn, limit, offset))
 }
 
+/// 分页列出照片（P0-4）。`limit` 默认 200、上限 500（超过截断，不报错）；
+/// `offset` 默认 0、负数按 0。`offset >= total` 时返回空数组 + `exhausted=true`（契约 §3）。
+#[tauri::command(async)]
+pub fn list_photos_page(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<scanner::PhotoPage, String> {
+    let limit = limit.unwrap_or(200).clamp(1, 500);
+    let offset = offset.unwrap_or(0).max(0);
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    scanner::list_photos_page(&conn, limit, offset)
+}
+
+/// 年份桶（P0-4，`list_years`）：一次窗口函数算出 year/count/offset。
+#[tauri::command(async)]
+pub fn list_years(state: State<'_, AppState>) -> Result<Vec<scanner::YearBucket>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    scanner::list_years(&conn)
+}
+
+/// 某年起始偏移（P0-4，`photo_offset_for_year`）。单条 COUNT，亚毫秒，保持 sync（契约 §1）。
+/// 年份越界（<1900 或 >2200）返回 Err，前端忽略本次跳转。
+#[tauri::command]
+pub fn photo_offset_for_year(
+    state: State<'_, AppState>,
+    year: i64,
+) -> Result<scanner::YearOffset, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    scanner::photo_offset_for_year(&conn, year)
+}
+
 /// 索引统计
 #[tauri::command]
 pub fn get_stats(state: State<'_, AppState>) -> Result<serde_json::Value, String> {

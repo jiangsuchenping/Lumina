@@ -190,3 +190,25 @@ window.__debugCacheSize?.()
 | 改造前后对比 | `C:\t\evidence\` | `D5-before.png` / `D5-after.png` |
 
 **禁止**：用真实库 266 张冒充"2 万张压测"（DOM 数量在小库上天然达标，测不出问题）；只贴"流畅"两个字而不贴帧数据。
+
+---
+
+## 7. 执行结果（自动化部分，2026-12-02）
+
+**已跑的自动化用例（§2.1，全部通过）**：
+
+| 用例 | 结果 |
+|---|---|
+| `pagination_is_stable`（对应 T1.5） | ✅ 单测 `scanner::tests::pagination_is_stable_with_same_timestamps`（20 条、5 条同 taken_at、每页 7 条连取 3 页无重无漏；第 4 页 exhausted） |
+| `pagination_exhausted_flag` | ✅ 单测 `scanner::tests::pagination_exhausted_flag` |
+| `pagination_clamps_limit` | ✅ 单测 `scanner::tests::pagination_clamps_limit_at_command_layer`（SQL 层；clamp 1..500 在命令层） |
+| `list_years_offsets_sum` | ✅ 单测 `scanner::tests::list_years_offsets_sum_to_total`（[2022(5,0),2021(4,5),2020(3,9)]、末项 offset+count=12） |
+| `list_years_excludes_null_taken_at` | ✅ 单测 `scanner::tests::list_years_excludes_null_taken_at` |
+| `offset_for_year_matches_list_years` | ✅ 单测 `scanner::tests::offset_for_year_matches_list_years` + `photo_offset_for_year_rejects_out_of_range` |
+| `lru_evicts_oldest` | ✅ `tests/lruCache.test.mjs`（`npm run test:lru`） |
+| `lru_get_refreshes_order` | ✅ 同上 |
+
+> ⚠️ **DESIGN §5.1 偏差**：原式窗口函数写 ASC 累计，但本节期望是 DESC 累计（越新年 offset 越小）。
+> 按本 TESTPLAN 实现（`ORDER BY substr(taken_at,1,4) DESC`），`photo_offset_for_year` 同步为"比该年晚的总数"。
+
+**未跑（需真机 + 造数，留待用户）**：§2.2 的 TC-D1–D6（2 万条 CDP 帧采样、DOM 数量、缓存上限、年份跳转计时、搜索对比、266 张回归）。

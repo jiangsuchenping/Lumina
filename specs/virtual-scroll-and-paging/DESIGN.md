@@ -181,6 +181,11 @@ ORDER BY year DESC;
 
 `SUM(...) OVER (...)` 是窗口函数（SQLite ≥ 3.25，bundled 满足），比在 Rust 里累加少一轮遍历。
 
+> **实施期偏差（2026-12-02）**：本节 SQL 原文写的是 `ORDER BY substr(taken_at,1,4)`（ASC 累计），
+> 但 TESTPLAN §2.1 期望 `[2022(5,0), 2021(4,5), 2020(3,9)]` 是**越新的年 offset 越小**（DESC 累计，
+> 顶部 = 最新年 = offset 0）。按 TESTPLAN 实现：窗口改 `ORDER BY substr(taken_at,1,4) DESC`，
+> `photo_offset_for_year` 同步为"比该年**晚**（年号更大）的照片总数"。两条命令的 offset 语义保持一致。
+
 ⚠️ `WHERE taken_at IS NOT NULL`：现有数据 `taken_at` 由 `scanner` 用 `unwrap_or(&now)` 兜底，理论上非空；但历史库可能有 NULL，NULL 会单独成组并让年份显示成 `null`，必须排除。
 
 ### 5.2 前端

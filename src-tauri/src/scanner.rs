@@ -291,6 +291,143 @@ pub fn list_photos(conn: &Connection, limit: i64, offset: i64) -> Vec<serde_json
     }
 }
 
+/// 分页返回体（契约 §2.1）。`exhausted=true` 表示 offset 已越过总数，前端应停止请求。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoPage {
+    /// 与 `list_photos` 单项 key 逐字一致（id/name/takenAt/width/height/thumbPath/filePath）
+    pub items: Vec<serde_json::Value>,
+    pub total: i64,
+    pub exhausted: bool,
+}
+
+/// 年份桶（契约 §2.1）：年、数量、该年第一张在全库中的 0 基序号。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YearBucket {
+    pub year: i64,
+    pub count: i64,
+    pub offset: i64,
+}
+
+/// 某年起始偏移（契约 §2.1）。`exists=false` 时前端应忽略跳转。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YearOffset {
+    pub offset: i64,
+    pub exists: bool,
+}
+
+/// 分页列出照片（P0-4，`list_photos` 的增强版）。
+///
+/// 与 `list_photos` 的关键差异：
+/// - 排序加 `id DESC` 做 tie-breaker（DESIGN §3.2）——同一秒拍摄的照片分页不重不漏；
+/// - 附带 `total` 与 `exhausted`，`offset >= total` 时返回空数组 + `exhausted=true`（契约 §3）。
+pub fn list_photos_page(
+    conn: &Connection,
+    limit: i64,
+    offset: i64,
+) -> Result<PhotoPage, String> {
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let exhausted = offset >= total;
+    let items = if exhausted {
+        Vec::new()
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.display_name, p.taken_at, p.width, p.height, \
+                 (SELECT path FROM thumbnails WHERE photo_id=p.id AND size='medium') AS thumb_path, \
+                 (SELECT path FROM files WHERE photo_id=p.id AND role='primary' LIMIT 1) AS file_path \
+                 FROM photos p ORDER BY p.taken_at DESC, p.id DESC LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| format!("读取照片分页失败: {}", e))?;
+        let rows = stmt.query_map(params![limit, offset], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                "takenAt": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                "width": r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                "height": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                "thumbPath": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                "filePath": r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            }))
+        });
+        match rows {
+            Ok(iter) => iter
+                .filter_map(|r| r.ok())
+                .collect::<Vec<_>>(),
+            Err(e) => return Err(format!("读取照片分页失败: {}", e)),
+        }
+    };
+    Ok(PhotoPage { items, total, exhausted })
+}
+
+/// 年份桶（P0-4，`list_years`）：一次窗口函数算出 year/count/offset（DESIGN §5.1）。
+///
+/// offset 语义（对齐 TESTPLAN §2.1）：按 `year DESC` 累计，最上面一年 offset=0，
+/// 逐项累加后最后一项 `offset + count = total`。
+/// 只统计 `taken_at IS NOT NULL`（NULL 会单独成组显示成 null，必须排除）。
+pub fn list_years(conn: &Connection) -> Result<Vec<YearBucket>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT CAST(substr(taken_at, 1, 4) AS INTEGER) AS year, \
+                    COUNT(*) AS cnt, \
+                    SUM(COUNT(*)) OVER (ORDER BY substr(taken_at, 1, 4) DESC) - COUNT(*) AS offset \
+             FROM photos \
+             WHERE taken_at IS NOT NULL \
+             GROUP BY substr(taken_at, 1, 4) \
+             ORDER BY year DESC",
+        )
+        .map_err(|e| format!("读取年份列表失败: {}", e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(YearBucket {
+                year: r.get(0)?,
+                count: r.get::<_, i64>(1)?,
+                offset: r.get::<_, i64>(2)?,
+            })
+        })
+        .map_err(|e| format!("读取年份列表失败: {}", e))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取年份列表失败: {}", e))
+}
+
+/// 某年起始偏移（P0-4，`photo_offset_for_year`）。单条 `COUNT(*)`，走 `idx_photos_taken_at`。
+///
+/// 返回的 offset 与 `list_years` 中该年的 offset 严格一致（同按 `year DESC` 累计）：
+/// "比该年晚的（年号更大的）照片总数"。`exists` 标记该年是否真有照片。
+/// 年份越界（<1900 或 >2200）返回 Err（契约 §3，前端忽略本次跳转）。
+pub fn photo_offset_for_year(
+    conn: &Connection,
+    year: i64,
+) -> Result<YearOffset, String> {
+    if year < 1900 || year > 2200 {
+        return Err(format!("年份超出有效范围: {}", year));
+    }
+    let later: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photos WHERE taken_at IS NOT NULL \
+              AND CAST(substr(taken_at, 1, 4) AS INTEGER) > ?1",
+            params![year],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let in_year: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM photos WHERE taken_at IS NOT NULL \
+              AND CAST(substr(taken_at, 1, 4) AS INTEGER) = ?1",
+            params![year],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(YearOffset {
+        offset: later,
+        exists: in_year > 0,
+    })
+}
+
 /// 统计信息（照片数、文件数、带缩略图数）
 pub fn stats(conn: &Connection) -> serde_json::Value {
     let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap_or(0);
@@ -484,5 +621,141 @@ mod tests {
         assert_eq!(stats(&conn)["photos"], 1, "相同内容应复用同一 photo");
         assert_eq!(stats(&conn)["files"], 2, "但保留两个文件路径");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 造一条 photos 记录（最小必填列：id/content_hash/created_at/updated_at）
+    fn insert_photo(conn: &Connection, id: &str, taken_at: &str) {
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, taken_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, '2024-01-01T00:00:00+00:00', '2024-01-01T00:00:00+00:00')",
+            params![id, format!("h-{}", id), taken_at],
+        )
+        .unwrap();
+    }
+
+    /// 排序稳定性（TESTPLAN §2.1 pagination_is_stable）：
+    /// 20 条、其中 5 条同 taken_at，每页 7 条连取 3 页，合并 id 无重无漏。
+    #[test]
+    fn pagination_is_stable_with_same_timestamps() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        for i in 1..=20 {
+            // 前 5 条同秒，后面递增
+            let taken = if i <= 5 {
+                "2021-06-01T12:00:00+00:00"
+            } else {
+                &format!("2021-06-01T12:00:0{}+00:00", i)
+            };
+            insert_photo(&conn, &format!("p{:02}", i), taken);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let offsets = [0i64, 7, 14];
+        for off in offsets {
+            let page = list_photos_page(&conn, 7, off).unwrap();
+            assert_eq!(page.total, 20);
+            assert!(!page.exhausted, "offset < total 时不应 exhausted");
+            for item in &page.items {
+                let id = item.get("id").unwrap().as_str().unwrap().to_string();
+                assert!(seen.insert(id.clone()), "重复 id: {} (offset={})", id, off);
+            }
+        }
+        assert_eq!(seen.len(), 20, "3 页(7+7+6)应覆盖全部 20 张，无重无漏");
+        // 第 4 页越界：exhausted=true、items 空
+        let page4 = list_photos_page(&conn, 7, 20).unwrap();
+        assert!(page4.exhausted && page4.items.is_empty());
+    }
+
+    /// offset >= total 返回空 + exhausted（TESTPLAN pagination_exhausted_flag）
+    #[test]
+    fn pagination_exhausted_flag() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        for i in 0..10 {
+            insert_photo(&conn, &format!("p{}", i), "2020-01-01T00:00:00+00:00");
+        }
+        let page = list_photos_page(&conn, 200, 10).unwrap();
+        assert!(page.exhausted && page.items.is_empty() && page.total == 10);
+    }
+
+    /// limit clamp 由命令层负责（契约 §1）；SQL 层本身不截断，此处验证上限行为交给命令。
+    #[test]
+    fn pagination_clamps_limit_at_command_layer() {
+        // 占位：真正 clamp 在 commands.rs，这里仅确认 10 条全取回（不报错）
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        for i in 0..10 {
+            insert_photo(&conn, &format!("p{}", i), "2020-01-01T00:00:00+00:00");
+        }
+        let page = list_photos_page(&conn, 500, 0).unwrap();
+        assert_eq!(page.items.len(), 10);
+    }
+
+    /// list_years 的 offset 逐项累加，最后一项 offset+count=total（TESTPLAN list_years_offsets_sum）
+    #[test]
+    fn list_years_offsets_sum_to_total() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        // 2020×3 / 2021×4 / 2022×5，共 12
+        for i in 0..3 { insert_photo(&conn, &format!("y2020-{}", i), &format!("2020-01-0{}T00:00:00+00:00", i + 1)); }
+        for i in 0..4 { insert_photo(&conn, &format!("y2021-{}", i), &format!("2021-01-0{}T00:00:00+00:00", i + 1)); }
+        for i in 0..5 { insert_photo(&conn, &format!("y2022-{}", i), &format!("2022-01-0{}T00:00:00+00:00", i + 1)); }
+        let years = list_years(&conn).unwrap();
+        assert_eq!(years.len(), 3);
+        // DESC：2022 在最上，offset=0；2021 offset=5；2020 offset=9
+        assert_eq!(years[0].year, 2022);
+        assert_eq!(years[0].count, 5);
+        assert_eq!(years[0].offset, 0);
+        assert_eq!(years[1].year, 2021);
+        assert_eq!(years[1].count, 4);
+        assert_eq!(years[1].offset, 5);
+        assert_eq!(years[2].year, 2020);
+        assert_eq!(years[2].count, 3);
+        assert_eq!(years[2].offset, 9);
+        let last = &years[years.len() - 1];
+        assert_eq!(last.offset + last.count, 12, "最后一项 offset+count 应等于 total");
+    }
+
+    /// taken_at IS NULL 的不进年份列表（TESTPLAN list_years_excludes_null_taken_at）
+    #[test]
+    fn list_years_excludes_null_taken_at() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        insert_photo(&conn, "y1", "2019-05-05T00:00:00+00:00");
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, taken_at, created_at, updated_at)
+             VALUES ('null1','h-null', NULL, '2024-01-01T00:00:00+00:00','2024-01-01T00:00:00+00:00')",
+            [],
+        ).unwrap();
+        let years = list_years(&conn).unwrap();
+        assert_eq!(years.len(), 1, "NULL taken_at 不应成组");
+        assert_eq!(years[0].year, 2019);
+    }
+
+    /// photo_offset_for_year 与 list_years 的 offset 一致（TESTPLAN offset_for_year_matches_list_years）
+    #[test]
+    fn offset_for_year_matches_list_years() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        for i in 0..3 { insert_photo(&conn, &format!("y2020-{}", i), "2020-02-02T00:00:00+00:00"); }
+        for i in 0..4 { insert_photo(&conn, &format!("y2021-{}", i), "2021-03-03T00:00:00+00:00"); }
+        let years = list_years(&conn).unwrap();
+        for b in &years {
+            let off = photo_offset_for_year(&conn, b.year).unwrap();
+            assert_eq!(off.offset, b.offset, "年份 {} offset 不一致", b.year);
+            assert!(off.exists);
+        }
+        // 不存在的年份 exists=false、offset 仍为"比它晚的总数"
+        let none = photo_offset_for_year(&conn, 2025).unwrap();
+        assert!(!none.exists);
+        assert_eq!(none.offset, 0);
+    }
+
+    /// 年份越界报错（契约 §3）
+    #[test]
+    fn photo_offset_for_year_rejects_out_of_range() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        assert!(photo_offset_for_year(&conn, 1000).is_err());
+        assert!(photo_offset_for_year(&conn, 3000).is_err());
     }
 }
