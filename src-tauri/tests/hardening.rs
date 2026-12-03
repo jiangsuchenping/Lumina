@@ -39,7 +39,18 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("PhotoPage", &["exhausted", "items", "total"]),
     ("SearchHit", &["photoId", "score"]),
     ("TextSearchHit", &["photoId", "score", "snippet", "text"]),
-    ("DuplicateGroup", &["contentHash", "count", "name", "paths", "photoId"]),
+    ("DuplicateGroup", &["contentHash", "count", "files", "name", "paths", "photoId"]),
+    ("DedupeApplyInput", &[
+        "confirm", "groupKey", "keepFileId", "keepPhotoId", "kind",
+        "removeFileIds", "removePhotoIds",
+    ]),
+    ("DedupeUndoInput", &["actionId", "confirm"]),
+    ("DedupeTarget", &["targetId", "targetKind"]),
+    ("DedupeAction", &[
+        "createdAt", "groupKey", "id", "keepId", "keepKind", "kind", "targets", "undoneAt",
+    ]),
+    ("DedupeApplyResult", &["actionId", "removed"]),
+    ("DedupeUndoResult", &["restored"]),
     ("BackfillResult", &["computed", "failed", "skipped"]),
     ("TagInfo", &["color", "id", "kind", "name", "photoCount"]),
     ("TagChange", &["changed"]),
@@ -105,11 +116,60 @@ fn contract_snapshot_queue_and_failures() {
     });
     assert_keys("DuplicateGroup", &DuplicateGroup {
         content_hash: "h".into(), photo_id: "p".into(), name: "n".into(),
-        paths: vec!["a".into()], count: 1,
+        paths: vec!["a".into()],
+        files: vec![lumina_lib::commands::DuplicateFile {
+            file_id: "f1".into(), path: "a".into(),
+        }],
+        count: 1,
     });
     assert_keys("BackfillResult", &BackfillResult {
         computed: 1, skipped: 2, failed: 0,
     });
+}
+
+/// P1-6：去重决策与撤销闭环的输入/输出类型键名快照。
+#[test]
+fn contract_snapshot_dedupe_types() {
+    use lumina_lib::dedupe::{
+        DedupeAction, DedupeApplyInput, DedupeApplyResult, DedupeTarget, DedupeUndoInput,
+        DedupeUndoResult,
+    };
+
+    assert_keys("DedupeApplyInput", &DedupeApplyInput {
+        group_key: "exact:h".into(),
+        kind: "exact".into(),
+        keep_file_id: Some("f1".into()),
+        remove_file_ids: vec!["f2".into()],
+        keep_photo_id: None,
+        remove_photo_ids: vec![],
+        confirm: true,
+    });
+    assert_keys("DedupeUndoInput", &DedupeUndoInput {
+        action_id: "a1".into(),
+        confirm: true,
+    });
+    assert_keys("DedupeTarget", &DedupeTarget {
+        target_kind: "file".into(),
+        target_id: "f1".into(),
+    });
+    assert_keys("DedupeAction", &DedupeAction {
+        id: "a1".into(),
+        group_key: "exact:h".into(),
+        kind: "exact".into(),
+        keep_kind: "file".into(),
+        keep_id: "f1".into(),
+        targets: vec![DedupeTarget {
+            target_kind: "file".into(),
+            target_id: "f2".into(),
+        }],
+        created_at: "2026-12-04T00:00:00Z".into(),
+        undone_at: None,
+    });
+    assert_keys("DedupeApplyResult", &DedupeApplyResult {
+        action_id: "a1".into(),
+        removed: 2,
+    });
+    assert_keys("DedupeUndoResult", &DedupeUndoResult { restored: 2 });
 }
 
 #[test]
@@ -338,7 +398,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第一次：空库跑全链
     db::run_migrations(&conn).unwrap();
     let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v, 7, "空库迁移后 user_version 应为 7");
+    assert_eq!(v, 8, "空库迁移后 user_version 应为 8");
 
     // 造一行数据，验证重复迁移不破坏它
     conn.execute(
@@ -349,7 +409,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第二次：重复执行必须幂等（ALTER TABLE ADD COLUMN 曾在此踩坑）
     db::run_migrations(&conn).unwrap();
     let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v2, 7, "重复迁移后 user_version 不应变化");
+    assert_eq!(v2, 8, "重复迁移后 user_version 不应变化");
 
     // 完整性检查
     let integrity: String = conn

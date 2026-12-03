@@ -101,6 +101,13 @@ const PAIRS = [
   ['src/App.vue', 'DeleteTagResult', 'DeleteTagResult'],
   ['src/App.vue', 'ColorBackfillResult', 'ColorBackfillResult'],
   ['src/App.vue', 'ColorReport', 'ColorReport'],
+  ['src/components/DuplicateFinder.vue', 'ExactGroup', 'DuplicateGroup'],
+  ['src/components/DuplicateFinder.vue', 'DedupeApplyInput', 'DedupeApplyInput'],
+  ['src/components/DuplicateFinder.vue', 'DedupeUndoInput', 'DedupeUndoInput'],
+  ['src/components/DuplicateFinder.vue', 'DedupeTarget', 'DedupeTarget'],
+  ['src/components/DuplicateFinder.vue', 'DedupeAction', 'DedupeAction'],
+  ['src/components/DuplicateFinder.vue', 'DedupeApplyResult', 'DedupeApplyResult'],
+  ['src/components/DuplicateFinder.vue', 'DedupeUndoResult', 'DedupeUndoResult'],
   // PhotoPage 的 items 是 Photo[]，前端无顶层 interface，由 Rust 侧 list_photos 测试单独钉死
 ];
 

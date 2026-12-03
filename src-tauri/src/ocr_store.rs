@@ -217,12 +217,15 @@ pub fn search_text_in_image(
         None => return Ok(Vec::new()),
     };
 
-    let mut stmt = conn.prepare(
+    // P1-6：关联 photos 走统一可见性规则，隐藏照片的 OCR 命中不返回。
+    let visible = crate::dedupe::photo_visible_where("p");
+    let mut stmt = conn.prepare(&format!(
         "SELECT d.photo_id, d.text, bm25(ocr_fts) AS score \
          FROM ocr_fts JOIN ocr_docs d ON d.rowid = ocr_fts.rowid \
-         WHERE ocr_fts MATCH ?1 \
+         JOIN photos p ON p.id = d.photo_id \
+         WHERE ocr_fts MATCH ?1 AND {visible} \
          ORDER BY score LIMIT ?2",
-    )?;
+    ))?;
     let rows = stmt.query_map(rusqlite::params![match_query, limit.clamp(1, 200)], |r| {
         let photo_id: String = r.get(0)?;
         let text: String = r.get(1)?;

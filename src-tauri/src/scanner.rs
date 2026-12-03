@@ -413,12 +413,14 @@ pub(crate) fn reconcile_missing_files(conn: &Connection) -> (usize, usize) {
 
 /// 列出照片（按拍摄时间倒序，分页），供 Vue 网格浏览
 pub fn list_photos(conn: &Connection, limit: i64, offset: i64) -> Vec<serde_json::Value> {
-    let mut stmt = match conn.prepare(
+    let visible = crate::dedupe::photo_visible_where("p");
+    let file_path = crate::dedupe::visible_file_path_select("p");
+    let mut stmt = match conn.prepare(&format!(
         "SELECT p.id, p.display_name, p.taken_at, p.width, p.height, \
                 (SELECT path FROM thumbnails WHERE photo_id=p.id AND size='medium') AS thumb_path, \
-                (SELECT path FROM files WHERE photo_id=p.id AND role='primary' LIMIT 1) AS file_path \
-         FROM photos p ORDER BY p.taken_at DESC LIMIT ?1 OFFSET ?2",
-    ) {
+                {file_path} AS file_path \
+         FROM photos p WHERE {visible} ORDER BY p.taken_at DESC LIMIT ?1 OFFSET ?2",
+    )) {
         Ok(s) => s,
         Err(_) => return vec![],
     };
@@ -476,20 +478,27 @@ pub fn list_photos_page(
     limit: i64,
     offset: i64,
 ) -> Result<PhotoPage, String> {
+    let visible = crate::dedupe::photo_visible_where("p");
+    let file_path = crate::dedupe::visible_file_path_select("p");
     let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+        .query_row(
+            &format!("SELECT COUNT(*) FROM photos p WHERE {visible}"),
+            [],
+            |r| r.get(0),
+        )
         .map_err(|e| e.to_string())?;
     let exhausted = offset >= total;
     let items = if exhausted {
         Vec::new()
     } else {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT p.id, p.display_name, p.taken_at, p.width, p.height, \
                  (SELECT path FROM thumbnails WHERE photo_id=p.id AND size='medium') AS thumb_path, \
-                 (SELECT path FROM files WHERE photo_id=p.id AND role='primary' LIMIT 1) AS file_path \
-                 FROM photos p ORDER BY p.taken_at DESC, p.id DESC LIMIT ?1 OFFSET ?2",
-            )
+                 {file_path} AS file_path \
+                 FROM photos p WHERE {visible} \
+                 ORDER BY p.taken_at DESC, p.id DESC LIMIT ?1 OFFSET ?2",
+            ))
             .map_err(|e| format!("读取照片分页失败: {}", e))?;
         let rows = stmt.query_map(params![limit, offset], |r| {
             Ok(serde_json::json!({
@@ -518,16 +527,17 @@ pub fn list_photos_page(
 /// 逐项累加后最后一项 `offset + count = total`。
 /// 只统计 `taken_at IS NOT NULL`（NULL 会单独成组显示成 null，必须排除）。
 pub fn list_years(conn: &Connection) -> Result<Vec<YearBucket>, String> {
+    let visible = crate::dedupe::photo_visible_where("p");
     let mut stmt = conn
-        .prepare(
-            "SELECT CAST(substr(taken_at, 1, 4) AS INTEGER) AS year, \
+        .prepare(&format!(
+            "SELECT CAST(substr(p.taken_at, 1, 4) AS INTEGER) AS year, \
                     COUNT(*) AS cnt, \
-                    SUM(COUNT(*)) OVER (ORDER BY substr(taken_at, 1, 4) DESC) - COUNT(*) AS offset \
-             FROM photos \
-             WHERE taken_at IS NOT NULL \
-             GROUP BY substr(taken_at, 1, 4) \
+                    SUM(COUNT(*)) OVER (ORDER BY substr(p.taken_at, 1, 4) DESC) - COUNT(*) AS offset \
+             FROM photos p \
+             WHERE p.taken_at IS NOT NULL AND {visible} \
+             GROUP BY substr(p.taken_at, 1, 4) \
              ORDER BY year DESC",
-        )
+        ))
         .map_err(|e| format!("读取年份列表失败: {}", e))?;
     let rows = stmt
         .query_map([], |r| {
@@ -554,18 +564,23 @@ pub fn photo_offset_for_year(
     if year < 1900 || year > 2200 {
         return Err(format!("年份超出有效范围: {}", year));
     }
+    let visible = crate::dedupe::photo_visible_where("p");
     let later: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM photos WHERE taken_at IS NOT NULL \
-              AND CAST(substr(taken_at, 1, 4) AS INTEGER) > ?1",
+            &format!(
+                "SELECT COUNT(*) FROM photos p WHERE p.taken_at IS NOT NULL \
+                  AND CAST(substr(p.taken_at, 1, 4) AS INTEGER) > ?1 AND {visible}"
+            ),
             params![year],
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
     let in_year: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM photos WHERE taken_at IS NOT NULL \
-              AND CAST(substr(taken_at, 1, 4) AS INTEGER) = ?1",
+            &format!(
+                "SELECT COUNT(*) FROM photos p WHERE p.taken_at IS NOT NULL \
+                  AND CAST(substr(p.taken_at, 1, 4) AS INTEGER) = ?1 AND {visible}"
+            ),
             params![year],
             |r| r.get(0),
         )
@@ -577,10 +592,38 @@ pub fn photo_offset_for_year(
 }
 
 /// 统计信息（照片数、文件数、带缩略图数）
+///
+/// P1-6：三个计数都走统一可见性规则 —— 隐藏照片及其文件/缩略图不计入。
 pub fn stats(conn: &Connection) -> serde_json::Value {
-    let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap_or(0);
-    let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap_or(0);
-    let thumbs: i64 = conn.query_row("SELECT COUNT(*) FROM thumbnails", [], |r| r.get(0)).unwrap_or(0);
+    let visible = crate::dedupe::photo_visible_where("p");
+    let photos: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM photos p WHERE {visible}"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let files: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM files vf \
+                 WHERE vf.dedupe_removed=0 AND EXISTS \
+                 (SELECT 1 FROM photos p WHERE p.id=vf.photo_id AND {visible})"
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let thumbs: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM thumbnails th \
+                 WHERE EXISTS (SELECT 1 FROM photos p WHERE p.id=th.photo_id AND {visible})"
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let roots: i64 = conn.query_row("SELECT COUNT(*) FROM scan_roots", [], |r| r.get(0)).unwrap_or(0);
     serde_json::json!({ "photos": photos, "files": files, "thumbnails": thumbs, "roots": roots })
 }

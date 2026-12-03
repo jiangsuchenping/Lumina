@@ -4,6 +4,7 @@
 pub mod clip;
 pub mod commands;
 pub mod db;
+pub mod dedupe;
 pub mod dominant_color;
 pub mod exif_reader;
 pub mod face;
@@ -162,6 +163,10 @@ pub fn run() {
             commands::duplicate_groups,
             commands::similar_groups,
             commands::backfill_image_hashes,
+            // 去重决策与撤销（P1-6）
+            commands::dedupe_apply,
+            commands::dedupe_undo,
+            commands::dedupe_history,
             commands::job_stats,
             commands::enqueue_jobs,
             commands::run_jobs,

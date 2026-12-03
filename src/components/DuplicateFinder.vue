@@ -6,11 +6,16 @@ import { openPhotoMenu } from "../photoContextMenu";
 // 「完全重复 / 几乎相同」检测面板（2026-12-03）
 // 完全重复：content_hash 相同（扫描时已复用 photo_id，这里按 photo 分组列出所有路径）
 // 几乎相同：pHash 汉明距离 ≤ threshold（默认 8/64），只提示不合并、不删除
+interface DuplicateFile {
+  fileId: string;
+  path: string;
+}
 interface ExactGroup {
   contentHash: string;
   photoId: string;
   name: string;
   paths: string[];
+  files: DuplicateFile[];
   count: number;
 }
 interface SimilarMatch {
@@ -24,6 +29,48 @@ interface SimilarGroup {
   name: string;
   path: string;
   matches: SimilarMatch[];
+}
+
+// —— 去重决策与撤销闭环（P1-6，CONTRACT.md §2）——
+
+export interface DedupeApplyInput {
+  groupKey: string;
+  kind: "exact" | "similar";
+  keepFileId?: string;
+  removeFileIds: string[];
+  keepPhotoId?: string;
+  removePhotoIds: string[];
+  confirm: boolean;
+}
+
+export interface DedupeUndoInput {
+  actionId: string;
+  confirm: boolean;
+}
+
+export interface DedupeTarget {
+  targetKind: "file" | "photo";
+  targetId: string;
+}
+
+export interface DedupeAction {
+  id: string;
+  groupKey: string;
+  kind: "exact" | "similar";
+  keepKind: "file" | "photo";
+  keepId: string;
+  targets: DedupeTarget[];
+  createdAt: string;
+  undoneAt: string | null;
+}
+
+export interface DedupeApplyResult {
+  actionId: string;
+  removed: number;
+}
+
+export interface DedupeUndoResult {
+  restored: number;
 }
 interface BackfillResult { computed: number; skipped: number; failed: number }
 

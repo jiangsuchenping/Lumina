@@ -474,9 +474,12 @@ pub fn load_face_album(
     conn: &Connection,
     model_version: &str,
 ) -> Result<FaceAlbum, String> {
+    // P1-6：人物相册成员必须遵守统一可见性规则 —— 隐藏照片的人脸不出现在相册。
+    let visible = crate::dedupe::visible_photo_ids(conn)?;
     let persons = load_persons(conn)?;
     let assignments = load_assignments(conn)?;
-    let faces = load_faces(conn, model_version)?;
+    let mut faces = load_faces(conn, model_version)?;
+    faces.retain(|f| visible.contains(&f.photo_id));
 
     // face_id -> FaceRecord
     let face_map: HashMap<String, &FaceRecord> =
@@ -519,6 +522,11 @@ pub fn load_face_album(
         if members.is_empty() {
             continue;
         }
+        // P1-6：封面指向隐藏照片时回退到首个可见成员，避免相册卡片展示隐藏图。
+        let cover = p
+            .cover_photo_id
+            .filter(|c| visible.contains(c))
+            .or_else(|| member_photo_ids.first().cloned());
         out.push(PersonWithMembers {
             person_id: p.person_id.clone(),
             display_name: p.display_name.clone(),
@@ -526,7 +534,7 @@ pub fn load_face_album(
             is_hidden: p.is_hidden,
             // 用真实渲染出的成员数，而不是归属行数：后者可能含指向已删人脸的孤儿记录
             face_count: members.len() as i64,
-            cover_photo_id: p.cover_photo_id.clone(),
+            cover_photo_id: cover,
             member_photo_ids,
             members,
         });
@@ -606,11 +614,24 @@ mod tests {
     use super::*;
 
     /// 建立阶段 0 迁移里人脸相关的三张表（最小可用集）。
+    /// P1-6：补 `photos.dedupe_removed` 列与 `files` 表 —— 人物相册要走统一可见性 SQL。
     fn setup() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE photos (id TEXT PRIMARY KEY, content_hash TEXT, display_name TEXT, \
-                 width INT, height INT, taken_at TEXT, primary_file_id TEXT, updated_at TEXT, created_at TEXT); \
+                 width INT, height INT, taken_at TEXT, primary_file_id TEXT, updated_at TEXT, created_at TEXT, \
+                 dedupe_removed INTEGER NOT NULL DEFAULT 0); \
+             CREATE TABLE files ( \
+                 id TEXT PRIMARY KEY, \
+                 photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE, \
+                 path TEXT NOT NULL UNIQUE, \
+                 size_bytes INTEGER NOT NULL, \
+                 mtime TEXT NOT NULL, \
+                 file_type TEXT NOT NULL, \
+                 role TEXT DEFAULT 'primary', \
+                 is_missing INTEGER DEFAULT 0, \
+                 indexed_at TEXT, \
+                 dedupe_removed INTEGER NOT NULL DEFAULT 0); \
              CREATE TABLE faces ( \
                  id TEXT PRIMARY KEY, \
                  photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE, \

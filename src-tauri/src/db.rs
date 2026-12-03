@@ -19,7 +19,10 @@ pub const MIGRATION_0005: &str = include_str!("../../migrations/0005_files_path_
 pub const MIGRATION_0006: &str = include_str!("../../migrations/0006_tag_schema.sql");
 /// 0007 主色：回填状态表/索引/初始行。photos 三列由下方守卫 ALTER。
 pub const MIGRATION_0007: &str = include_str!("../../migrations/0007_dominant_color.sql");
-const SCHEMA_VERSION: u32 = 7;
+/// 0008 去重操作：dedupe_actions / dedupe_action_targets 两表 + 索引。
+/// files / photos 的 dedupe_removed 两列由下方守卫 ALTER。
+pub const MIGRATION_0008: &str = include_str!("../../migrations/0008_dedupe_actions.sql");
+const SCHEMA_VERSION: u32 = 8;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -98,6 +101,16 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         add_column_if_missing(&tx, "photos", "color_bucket", "TEXT")?;
         add_column_if_missing(&tx, "photos", "color_version", "TEXT")?;
         tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
+    if current < 8 {
+        // 0008 自身原子：两表、两索引、两列、user_version 同一事务。
+        // 失败时 Transaction 丢弃即回滚（L2 失败注入用同名表制造索引冲突）。
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_0008)?;
+        add_column_if_missing(&tx, "files", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(&tx, "photos", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0")?;
+        tx.pragma_update(None, "user_version", 8)?;
         tx.commit()?;
     }
     Ok(())
@@ -426,6 +439,17 @@ mod tests {
         .unwrap();
     }
 
+    /// 真实 v7 状态：批次 1–7 + 0006/0007 的守卫 ALTER（复刻 run_migrations 的 v7 分支）。
+    fn open_v7() -> Connection {
+        let conn = open_v6();
+        conn.execute_batch(MIGRATION_0007).unwrap();
+        add_column_if_missing(&conn, "photos", "dominant_color", "TEXT").unwrap();
+        add_column_if_missing(&conn, "photos", "color_bucket", "TEXT").unwrap();
+        add_column_if_missing(&conn, "photos", "color_version", "TEXT").unwrap();
+        conn.pragma_update(None, "user_version", 7u32).unwrap();
+        conn
+    }
+
     fn column_def(conn: &Connection, table: &str, column: &str) -> (String, i64, Option<String>) {
         conn.query_row(
             &format!(
@@ -492,7 +516,7 @@ mod tests {
 
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
     }
 
     /// G6：0006 事务中途失败 → 索引 / 三列 / user_version 全部回滚（故障注入）。
@@ -727,7 +751,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. 正常迁移：3 列 + 2 表 + 索引 + 初始行 + 版本 7
+        // 1. 正常迁移：3 列 + 2 表 + 索引 + 初始行 + 版本推进到最新
         run_migrations(&conn).unwrap();
         for col in ["dominant_color", "color_bucket", "color_version"] {
             let (ty, notnull, dflt) = column_def(&conn, "photos", col);
@@ -757,7 +781,7 @@ mod tests {
             .unwrap();
         assert_eq!((sid, cancelled), (1, 0), "初始状态行 id=1 cancelled=0");
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, SCHEMA_VERSION);
 
         // 2. 幂等 + 数据不丢：跑两遍，行数与字段不变
         run_migrations(&conn).unwrap();
@@ -803,13 +827,107 @@ mod tests {
             .unwrap();
         assert_eq!(color_cols, 0, "回滚不得留下 0007 的半成品列");
 
-        // 4. 清除故障 → 正常升到 7，数据完好
+        // 4. 清除故障 → 正常升到最新，数据完好
         f.execute_batch("DROP TABLE idx_color_backfill_status").unwrap();
         run_migrations(&f).unwrap();
         let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "清除故障后应升到 7");
+        assert_eq!(v, SCHEMA_VERSION, "清除故障后应升到最新版");
         let tags: i64 = f.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
         assert_eq!(tags, 0, "恢复后 fresh 库可正常迁移");
+    }
+
+    /// L2：v7 → v8 加两表 + 两列，幂等且数据不丢；
+    /// 故障注入（同名占位表撞索引名）时整体回滚、版本不推进。
+    #[test]
+    fn migration_0008_from_v7_adds_dedupe_schema() {
+        let conn = open_v7();
+        insert_photo(&conn, "p1", "h1");
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type) \
+             VALUES ('f1','p1','/a.png',1,'t','image/png')",
+            [],
+        )
+        .unwrap();
+
+        // 1. 正常迁移：2 表 + 2 索引 + 2 列 + 版本 8
+        run_migrations(&conn).unwrap();
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+                 AND name IN ('dedupe_actions','dedupe_action_targets')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2, "两张操作表必须建成");
+        for name in ["idx_dedupe_actions_undone", "idx_dedupe_targets_active_target"] {
+            let idx: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    rusqlite::params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx, 1, "应建立索引 {name}");
+        }
+        for (table, col) in [("files", "dedupe_removed"), ("photos", "dedupe_removed")] {
+            let (ty, notnull, dflt) = column_def(&conn, table, col);
+            assert_eq!(ty, "INTEGER", "{table}.{col} 应为 INTEGER");
+            assert_eq!(notnull, 1, "{table}.{col} NOT NULL");
+            assert_eq!(dflt.as_deref(), Some("0"), "{table}.{col} 默认 0（历史行全部可见）");
+        }
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 8);
+
+        // 2. 幂等 + 数据不丢：跑两遍，行数与列数不变
+        run_migrations(&conn).unwrap();
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!((photos, files), (1, 1), "重复迁移不得丢数据");
+        let cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name='dedupe_removed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 1, "重复迁移不得重复加列");
+
+        // 3. 故障注入（独立 fresh v7 连接）：占位表撞索引名 → 0008 事务整体回滚
+        let f = open_v7();
+        f.execute_batch("CREATE TABLE idx_dedupe_targets_active_target(x)").unwrap();
+        let err = run_migrations(&f).unwrap_err();
+        assert!(
+            err.to_string().contains("idx_dedupe_targets_active_target"),
+            "错误应指向冲突对象，实际: {err}"
+        );
+        let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 7, "失败后版本不得推进");
+        let tables: i64 = f
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+                 AND name IN ('dedupe_actions','dedupe_action_targets')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "回滚不得留下 0008 的半成品表");
+        let cols: i64 = f
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name='dedupe_removed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 0, "回滚不得留下 0008 的半成品列");
+
+        // 4. 清除故障 → 正常升到 8，数据完好
+        f.execute_batch("DROP TABLE idx_dedupe_targets_active_target").unwrap();
+        run_migrations(&f).unwrap();
+        let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 8, "清除故障后应升到 8");
+        let photos: i64 = f.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 0, "恢复后 fresh 库可正常迁移");
     }
 
     /// G4：加列之后，删标签清关联但留照片；删照片清关联但留标签。

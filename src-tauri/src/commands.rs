@@ -1690,7 +1690,13 @@ pub fn search_text(
     let records: Vec<VecRecord> = vector_store::load_embeddings(
         &conn, crate::model_registry::CLIP_MODEL_VERSION,
     )?;
+    // P1-6：语义搜索候选先按统一可见性规则过滤，隐藏照片不出现在结果里。
+    let visible = crate::dedupe::visible_photo_ids(&conn)?;
     drop(conn);
+    let records: Vec<VecRecord> = records
+        .into_iter()
+        .filter(|r| visible.contains(&r.photo_id))
+        .collect();
     let mut store = vector_store::BruteForceStore::default();
     store.build(&records)?;
     // 返回按余弦相似度降序的 topK 结果，不做阈值过滤：前端卡片显示相似度百分比，
@@ -1821,13 +1827,16 @@ pub fn search_by_name(
     }
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let pattern = format!("%{}%", q.replace('%', ""));
+    // P1-6：路径匹配只落在未隐藏文件上，且照片本身须可见。
+    let visible = crate::dedupe::photo_visible_where("p");
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT p.id FROM photos p \
-             JOIN files f ON f.id = p.primary_file_id \
-             WHERE f.path LIKE ?1 OR p.display_name LIKE ?1 \
+             WHERE {visible} AND (p.display_name LIKE ?1 \
+               OR EXISTS (SELECT 1 FROM files vf \
+                          WHERE vf.photo_id = p.id AND vf.dedupe_removed = 0 AND vf.path LIKE ?1)) \
              ORDER BY p.taken_at DESC LIMIT ?2",
-        )
+        ))
         .map_err(|e| format!("查询文件名失败: {}", e))?;
     let hits: Vec<SearchHit> = stmt
         .query_map(
@@ -2495,13 +2504,23 @@ pub fn autostart_watch(app: &tauri::AppHandle, state: &AppState) {
 // 完全重复 / 几乎相同（2026-12-03）
 // ---------------------------------------------------------------------------
 
+/// exact 组内单个文件副本（P1-6 T1.4）：file_id 是去重操作的最小粒度。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateFile {
+    pub file_id: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DuplicateGroup {
     pub content_hash: String,
     pub photo_id: String,
     pub name: String,
+    /// 保留字段兼容旧前端；新代码请用 `files`（含 file_id，可直接喂 dedupe_apply）
     pub paths: Vec<String>,
+    pub files: Vec<DuplicateFile>,
     pub count: usize,
 }
 
@@ -2553,19 +2572,26 @@ fn duplicate_groups_core(conn: &Connection) -> Result<Vec<DuplicateGroup>, Strin
     for row in rows {
         let (photo_id, hash, name) = row.map_err(|e| e.to_string())?;
         let mut ps = conn
-            .prepare("SELECT path FROM files WHERE photo_id=?1 ORDER BY path")
+            .prepare("SELECT id, path FROM files WHERE photo_id=?1 ORDER BY path")
             .map_err(|e| e.to_string())?;
-        let paths: Vec<String> = ps
-            .query_map(params![photo_id], |r| r.get::<_, String>(0))
+        let files: Vec<DuplicateFile> = ps
+            .query_map(params![photo_id], |r| {
+                Ok(DuplicateFile {
+                    file_id: r.get::<_, String>(0)?,
+                    path: r.get::<_, String>(1)?,
+                })
+            })
             .map_err(|e| e.to_string())?
             .filter_map(|r| r.ok())
             .collect();
+        let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
         let count = paths.len();
         out.push(DuplicateGroup {
             content_hash: hash,
             photo_id,
             name,
             paths,
+            files,
             count,
         });
     }
@@ -2705,6 +2731,38 @@ fn backfill_image_hashes_core(conn: &Connection) -> Result<BackfillResult, Strin
 pub fn backfill_image_hashes(state: State<'_, AppState>) -> Result<BackfillResult, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     backfill_image_hashes_core(&conn)
+}
+
+// ---------------------------------------------------------------------------
+// 去重决策与撤销闭环（P1-6，2026-12-04）
+// ---------------------------------------------------------------------------
+
+/// 应用一次去重（exact 按文件 / similar 按照片）。`confirm=true` 是硬门槛，
+/// 未确认在 core 内直接拒绝且零副作用（CONTRACT §1）。
+#[tauri::command(async)]
+pub fn dedupe_apply(
+    state: State<'_, AppState>,
+    input: crate::dedupe::DedupeApplyInput,
+) -> Result<crate::dedupe::DedupeApplyResult, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::dedupe::apply_core(&conn, &input)
+}
+
+/// 撤销一条去重操作：整批恢复，但仍被其他未撤销操作引用的目标跳过。
+#[tauri::command(async)]
+pub fn dedupe_undo(
+    state: State<'_, AppState>,
+    input: crate::dedupe::DedupeUndoInput,
+) -> Result<crate::dedupe::DedupeUndoResult, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::dedupe::undo_core(&conn, &input)
+}
+
+/// 去重操作历史（按时间倒序，含规范化目标列表）。
+#[tauri::command(async)]
+pub fn dedupe_history(state: State<'_, AppState>) -> Result<Vec<crate::dedupe::DedupeAction>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::dedupe::history_core(&conn)
 }
 
 #[cfg(test)]
@@ -3020,6 +3078,58 @@ mod tests {
         assert_eq!(groups[0].photo_id, "p1");
         assert_eq!(groups[0].count, 2);
         assert!(groups[0].paths.contains(&"y:/a-copy.jpg".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L7：exact 组造数必须走真实扫描器（禁止手工插重复 content_hash）——
+    /// 3 个字节完全相同的 PNG → 1 个 photoId、3 个 fileId，组返回完整 files 列表。
+    #[test]
+    fn duplicate_groups_exact_fixture_uses_scanner() {
+        use crate::thumbnail::RustThumbnailer;
+        let dir = std::env::temp_dir().join(format!("lumina-l7-{}", ulid::Ulid::new()));
+        let img_dir = dir.join("photos");
+        std::fs::create_dir_all(&img_dir).unwrap();
+
+        // 3 个字节完全相同的 PNG（不同文件名）
+        let bytes = {
+            let mut buf = Vec::new();
+            image::DynamicImage::new_rgb8(48, 48)
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+        for n in ["orig.png", "copy-1.png", "copy-2.png"] {
+            std::fs::write(img_dir.join(n), &bytes).unwrap();
+        }
+
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let engine = RustThumbnailer;
+        crate::scanner::scan_root(&conn, &img_dir, &dir.join("thumbs"), &engine, None);
+
+        // 造数断言：1 photoId、3 fileIds（同 content_hash 复用）
+        let (photos, files): (i64, i64) = conn
+            .query_row("SELECT (SELECT COUNT(*) FROM photos), (SELECT COUNT(*) FROM files)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(photos, 1, "字节相同应复用同一 photoId");
+        assert_eq!(files, 3, "应保留 3 个 fileId");
+
+        let groups = duplicate_groups_core(&conn).unwrap();
+        assert_eq!(groups.len(), 1, "应产出 1 个 exact 组");
+        assert_eq!(groups[0].count, 3, "组内 3 个文件");
+        assert_eq!(groups[0].paths.len(), 3);
+        assert_eq!(groups[0].files.len(), 3, "组必须返回 files（P1-6 契约）");
+        for f in &groups[0].files {
+            assert!(!f.file_id.is_empty(), "files[].fileId 不得为空");
+            assert!(f.path.ends_with(".png"), "files[].path 应为真实路径");
+        }
+        let mut ids: Vec<&str> = groups[0].files.iter().map(|f| f.file_id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "fileId 应互不相同");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
