@@ -196,9 +196,47 @@ macro_rules! log_error {
     };
 }
 
+/// 性能埋点：统一输出 `[perf] op=<名称> elapsed_ms=<耗时> [extra]`。
+///
+/// 设计要点：
+/// - 用 `Instant` 而非墙钟差（单调、不受系统时间调整影响）；
+/// - **DEBUG 级**：既能在开发/实测时全量留样，`LUMINA_LOG_LEVEL=info` 又能整体关掉，
+///   避免高频路径（如 index_one ×500）在生产常态产生额外 flush 开销；
+/// - 纯附加行，不改动任何既有日志格式（兼容既有解析脚本）。
+///
+/// 用法：`let t0 = Instant::now(); ... log_duration!("index_one", t0, "photo={}", id);`
+#[macro_export]
+macro_rules! log_duration {
+    ($op:expr, $start:expr) => {
+        $crate::logging::log(
+            $crate::logging::Level::Debug,
+            module_path!(),
+            line!(),
+            &format!("[perf] op={} elapsed_ms={}", $op, $start.elapsed().as_millis()),
+        )
+    };
+    ($op:expr, $start:expr, $($arg:tt)*) => {
+        $crate::logging::log(
+            $crate::logging::Level::Debug,
+            module_path!(),
+            line!(),
+            &format!(
+                "[perf] op={} elapsed_ms={} {}",
+                $op,
+                $start.elapsed().as_millis(),
+                format!($($arg)*)
+            ),
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 两个写全局 STATE 的测试必须串行：并行 init 会互相覆盖日志目录，
+    /// 且各自收尾把 STATE 置 None，导致对方读不到自己写的文件。
+    static GLOBAL_STATE_TEST: Mutex<()> = Mutex::new(());
 
     #[test]
     fn level_parse_and_order() {
@@ -216,6 +254,7 @@ mod tests {
     /// 唯一会写全局 STATE 的用例：验证真能落盘、含级别/模块/消息。
     #[test]
     fn init_writes_log_file() {
+        let _guard = GLOBAL_STATE_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("lumina-log-test-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
         init(&dir);
@@ -234,7 +273,34 @@ mod tests {
     }
 
     #[test]
+    fn duration_macro_writes_parseable_perf_line() {
+        let _guard = GLOBAL_STATE_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("lumina-perf-test-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        init(&dir);
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        log_duration!("index_one", t0, "photo={}", "p1");
+
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let text = std::fs::read_to_string(dir.join("logs").join(format!("lumina-{}.log", date))).unwrap();
+        let perf = text.lines().find(|l| l.contains("[perf] op=index_one")).unwrap();
+        assert!(perf.contains("[DEBUG]"), "perf 行应为 DEBUG 级: {}", perf);
+        assert!(perf.contains("op=index_one"), "缺 op: {}", perf);
+        assert!(perf.contains("elapsed_ms="), "缺 elapsed_ms: {}", perf);
+        assert!(perf.contains("photo=p1"), "缺 extra: {}", perf);
+        // 耗时数值必须能解析（报告脚本依赖这个格式）
+        let ms: u128 = perf.split("elapsed_ms=").nth(1).unwrap()
+            .split_whitespace().next().unwrap().parse().unwrap();
+        assert!(ms >= 3, "3ms sleep 后耗时应 >=3ms，实际 {}", ms);
+
+        *state_lock() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn frontend_log_sanitizes_newlines() {
+        let _guard = GLOBAL_STATE_TEST.lock().unwrap();
         // 不能让前端消息伪造出新的日志行 / 级别标签
         frontend_log("error", "第一行\n[ERROR ] 伪造".to_string(), Some("src\nevil".to_string()));
         // 仅验证不 panic（未初始化时走 stderr 分支；真正内容校验在落盘用例里）

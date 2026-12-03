@@ -269,10 +269,13 @@ pub fn list_photos_page(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<scanner::PhotoPage, String> {
+    let t0 = std::time::Instant::now();
     let limit = limit.unwrap_or(200).clamp(1, 500);
     let offset = offset.unwrap_or(0).max(0);
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
-    scanner::list_photos_page(&conn, limit, offset)
+    let result = scanner::list_photos_page(&conn, limit, offset);
+    crate::log_duration!("list_photos_page", t0, "limit={} offset={}", limit, offset);
+    result
 }
 
 /// 年份桶（P0-4，`list_years`）：一次窗口函数算出 year/count/offset。
@@ -704,6 +707,7 @@ pub fn load_model(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
             if let Ok(mut err) = state.clip_error.lock() {
                 *err = None;
             }
+            crate::log_duration!("model_load_clip", start);
             Ok(serde_json::json!({
                 "loaded": true,
                 "cached": false,
@@ -711,6 +715,7 @@ pub fn load_model(state: State<'_, AppState>) -> Result<serde_json::Value, Strin
             }))
         }
         Err(e) => {
+            crate::log_duration!("model_load_clip", start, "result=failed");
             if let Ok(mut err) = state.clip_error.lock() {
                 *err = Some(e.clone());
             }
@@ -1516,6 +1521,7 @@ pub fn search_text(
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
+    let t0 = std::time::Instant::now();
     // 文本编码
     let vector = {
         let mut guard = state.clip.lock().map_err(|e| e.to_string())?;
@@ -1533,7 +1539,9 @@ pub fn search_text(
     // 返回按余弦相似度降序的 topK 结果，不做阈值过滤：前端卡片显示相似度百分比，
     // 由用户按分数自行判断。CLIP 余弦只保证排序不保证"相关"，分数连续分布没有
     // 天然分界线（实测「艺考」对 264 张真实向量：0.26~0.43 连续，Top-1 0.43 命中）。
-    store.search(&vector, top_k.unwrap_or(20).min(200))
+    let hits = store.search(&vector, top_k.unwrap_or(20).min(200))?;
+    crate::log_duration!("search_text", t0, "query_len={} hits={}", query.len(), hits.len());
+    Ok(hits)
 }
 
 // ===== 阶段 3：OCR 检索 =====
@@ -1583,6 +1591,7 @@ pub fn load_ocr_model(state: State<'_, AppState>) -> Result<serde_json::Value, S
             if let Ok(mut err) = state.ocr_error.lock() {
                 *err = None;
             }
+            crate::log_duration!("model_load_ocr", start);
             Ok(serde_json::json!({
                 "loaded": true,
                 "cached": false,
@@ -1590,6 +1599,7 @@ pub fn load_ocr_model(state: State<'_, AppState>) -> Result<serde_json::Value, S
             }))
         }
         Err(e) => {
+            crate::log_duration!("model_load_ocr", start, "result=failed");
             if let Ok(mut err) = state.ocr_error.lock() {
                 *err = Some(e.clone());
             }
@@ -1870,6 +1880,7 @@ pub fn load_face_model(state: State<'_, AppState>) -> Result<serde_json::Value, 
             if let Ok(mut err) = state.face_error.lock() {
                 *err = None;
             }
+            crate::log_duration!("model_load_face", start);
             Ok(serde_json::json!({
                 "loaded": true,
                 "cached": false,
@@ -1877,6 +1888,7 @@ pub fn load_face_model(state: State<'_, AppState>) -> Result<serde_json::Value, 
             }))
         }
         Err(e) => {
+            crate::log_duration!("model_load_face", start, "result=failed");
             if let Ok(mut err) = state.face_error.lock() {
                 *err = Some(e.clone());
             }

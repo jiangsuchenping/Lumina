@@ -166,6 +166,7 @@ fn apply_pending_rebuild(data_dir: &Path) -> Result<bool, String> {
 /// 1 锁 → 2 重建标记 → 3 打开库 → 4 迁移 → 5 quick_check → 6 stale 复位
 /// → 7 checkpoint → 8 组装 AppState。corrupted 时跳过 6–8，只返回错误状态。
 pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
+    let t0 = std::time::Instant::now();
     crate::log_info!("[startup] try_init 开始 data_dir={}", data_dir.display());
     // 1. 单实例锁必须最先：拿不到锁就绝不碰 DB，否则会把另一实例的活跃任务复位。
     let lock = acquire_lock(&data_dir).map_err(|e| {
@@ -249,6 +250,7 @@ pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
     let app_state = crate::commands::build_state(conn, data_dir.clone())
         .map_err(|e| fail("dbOpenFailed", e, &data_dir))?;
     let status = StartupStatus::ok(&data_dir);
+    crate::log_duration!("startup_try_init", t0, "data_dir={}", data_dir.display());
     crate::log_info!("[startup] try_init 成功 data_dir={}", data_dir.display());
     Ok(Initialized {
         app_state,

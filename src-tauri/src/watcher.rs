@@ -321,6 +321,7 @@ pub(crate) fn flush(
     batch: HashMap<PathBuf, PendingOp>,
     face_enabled: bool,
 ) -> FlushStats {
+    let t0 = std::time::Instant::now();
     let mut stats = FlushStats::default();
     let mut scan_dirs: Vec<PathBuf> = Vec::new();
     let mut upserts: Vec<PathBuf> = Vec::new();
@@ -361,6 +362,8 @@ pub(crate) fn flush(
             stats.deleted,
             stats.scans
         );
+        crate::log_duration!("watch_flush", t0,
+            "upserted={} deleted={} scans={}", stats.upserted, stats.deleted, stats.scans);
     }
     stats
 }

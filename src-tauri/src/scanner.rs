@@ -146,6 +146,7 @@ pub(crate) fn index_one(
     thumb_dir: &Path,
     engine: &dyn Thumbnailer,
 ) -> Result<bool, String> {
+    let t0 = std::time::Instant::now();
     let path_str = path.to_string_lossy().to_string();
     let mtime = mtime_iso(path)?;
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len() as i64;
@@ -250,6 +251,7 @@ pub(crate) fn index_one(
 
     // 感知哈希（重复/相似检测）：只算一次，已存在则不重算（缩略图生成已够重）
     ensure_phash(conn, &photo_id, path);
+    crate::log_duration!("index_one", t0, "photo={}", photo_id);
     Ok(true)
 }
 

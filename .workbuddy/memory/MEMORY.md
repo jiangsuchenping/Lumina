@@ -30,6 +30,8 @@
 - **全量回归入口 = `bash scripts/test-all.sh`**（11 组：lib 186 + hardening 9 + 启动 E2E 2 + 前端 4 组 + 真实模型 E2E 13 + 真机监听 E2E 3 + check-specs + doctor）——新增测试要接进去，`--no-e2e` 也要跑 hardening / 启动 E2E（都不依赖模型）。`cargo test --lib` **不跑** `tests/` 下的集成测试，别拿它冒充全量。
 - **真机非破坏用例的做法**：`data_dir` 无环境变量覆盖（Tauri `app_data_dir()` 固定），启动 GUI 必碰真实库 → 用 `start_watch` + 真实 notify OS 事件 + **临时 SQLite 库**跑完整 worker→flush 链路（`tests/watch_e2e.rs`）。`start_watch` 返回后 worker 才异步建 OS watcher，测试须等 ~400ms 再写首文件；Windows notify 批量创建不保证每文件一个 Upsert 事件（`upserted` 会波动，目录级事件走 ScanDir 兜底），断言钉 files 行数而非 upserted。CDP 9222 实测不可达，GUI 首屏渲染时刻测不了，**不得拿后端 `try_init` 耗时冒充首屏**。
 - **WAL 并发测试的主连接不能提前 drop**：多线程 claim 同一文件库时，最后一个连接关闭会 checkpoint 并删 `-shm`/`-wal`，此时并发打开会报 `attempt to write a readonly database`；setup 连接要活到所有子线程 join 完。
+- **日志性能监控的定稿做法**：`log_duration!`（`logging.rs`）统一输出 `[perf] op=.. elapsed_ms=.. extra`，DEBUG 级（生产 `LUMINA_LOG_LEVEL=info` 可整体关掉高频打点）；热点 = 启动/三个模型加载/index_one/watch_flush/list_photos_page/search_text。聚合用 `scripts/perf-report.py`（`npm run perf:report`）。**现有日志只是取证日志**：模型加载的 `Instant` 原本只塞返回 JSON 没落盘，靠时间戳差只能算单点间隔，无 request ID 串不成链路。实测证据走 `tests/perf_e2e.rs` 临时库真实扫描，别拿合成数据当证据。
+- **进程级全局状态的单测必须串行**：logging 是 `Mutex<Option<LogState>>` 全局单例，多个测试同时 init/置 None 会互相覆盖目录导致随机失败；用 `static Mutex<()>` 守卫所有写全局 STATE 的用例。
 
 ## 实机取证纪律（本项目血泪）
 

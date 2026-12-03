@@ -2,8 +2,9 @@
 # Lumina 全功能自动化测试一键入口。
 #
 # 按层执行，全部来自真实运行（不 mock、不伪造）：
-#   L1-Rust   lib 单测（186）+ 加固集成测试（9：契约快照/属性/迁移/并发）
+#   L1-Rust   lib 单测（187）+ 加固集成测试（9：契约快照/属性/迁移/并发）
 #             + 启动性能 E2E（2：冷/温启动 <3s，临时库）
+#             + 埋点 E2E（1：真实扫描产出 [perf] 日志，perf-report.py 可聚合）
 #             + 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
 #             + 真机监听 E2E（3：TC-F1/F2/F4，真实 notify + 临时库，不碰真实照片）
 #   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑 + 契约交叉校验
@@ -73,6 +74,15 @@ if [ "$ONLY_E2E" -eq 0 ]; then
   else
     bad "启动性能存在失败（详见 /tmp/lumina-startup-e2e.log）"
     grep -E "FAILED|panicked" /tmp/lumina-startup-e2e.log | head -10
+  fi
+
+  head1 "L1-Rust 性能埋点 E2E（真实扫描产出 [perf] 日志）"
+  (cd src-tauri && cargo test --test perf_e2e > /tmp/lumina-perf-e2e.log 2>&1)
+  if [ $? -eq 0 ]; then
+    ok "性能埋点全过（1 项，证据 C:\\t\\evidence\\perf-sample.log）"
+  else
+    bad "性能埋点存在失败（详见 /tmp/lumina-perf-e2e.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-perf-e2e.log | head -10
   fi
 
   head1 "L2-前端纯逻辑 + 契约交叉校验"
