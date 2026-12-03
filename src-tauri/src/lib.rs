@@ -20,6 +20,7 @@ pub mod ocr_store;
 pub mod perceptual_hash;
 pub mod scanner;
 pub mod startup;
+pub mod tags;
 pub mod thumbnail;
 pub mod vector_store;
 pub mod watcher;
@@ -116,6 +117,13 @@ pub fn run() {
             commands::remove_scan_exclude,
             commands::read_thumbnail,
             commands::read_face_thumbnail,
+            commands::list_tags,
+            commands::create_tag,
+            commands::rename_tag,
+            commands::delete_tag,
+            commands::tag_photos,
+            commands::untag_photos,
+            commands::tags_for_photo,
             commands::verify_thumbnails,
             commands::regenerate_thumbs,
             commands::index_report,

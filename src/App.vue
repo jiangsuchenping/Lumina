@@ -405,6 +405,18 @@ const USE_VIRTUAL_GRID = true;
 
 interface YearBucket { year: number; count: number; offset: number; }
 interface YearOffset { offset: number; exists: boolean; }
+
+// P1-2 标签 CRUD（specs/tag-crud/CONTRACT.md §2，键名由 contract.test.mjs 钉死）
+interface TagInfo {
+  id: string;
+  name: string;
+  kind: "manual" | "auto";
+  color: string | null;
+  photoCount: number;
+}
+interface TagChange { changed: number }
+interface DeleteTagResult { removedRelations: number }
+
 const PAGE = 200;            // 每页元数据条数（DESIGN §3.1）
 const MAX_PAGES = 5;        // 页 LRU 上限：保留最近 5 页（≈1000 条元数据）
 /**

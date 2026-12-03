@@ -607,6 +607,112 @@ pub fn rebuild_index_core(
     Ok(serde_json::json!({ "deleted": deleted, "enqueued": enqueued }))
 }
 
+// ===== P1-2 标签增删改（验收 H1–H6）=====
+//
+// 分层：confirm 门槛在本文件（未确认不得查库/写库），数据访问在 `tags.rs`。
+// 两个 checked core 抽出来是为了让 T2.3 能直接断言「未确认零副作用」。
+
+/// `delete_tag` 带 confirm 门槛的核心（T2.3 断言零副作用用）。
+pub fn delete_tag_checked(
+    conn: &Connection,
+    id: &str,
+    confirm: bool,
+) -> Result<crate::tags::DeleteTagResult, String> {
+    if !confirm {
+        return Err("删除标签需二次确认".into());
+    }
+    crate::tags::delete_tag(conn, id)
+}
+
+/// `untag_photos` 带 confirm 门槛的核心（H6 / T2.3）。
+pub fn untag_photos_checked(
+    conn: &Connection,
+    ids: &[String],
+    tag_id: &str,
+    source: Option<&str>,
+    confirm: bool,
+) -> Result<crate::tags::TagChange, String> {
+    if !confirm {
+        return Err("移除标签关联需二次确认".into());
+    }
+    crate::tags::untag_photos(conn, ids, tag_id, source)
+}
+
+/// 列出全部标签及各自关联照片数（sync，只读短锁）。
+#[tauri::command]
+pub fn list_tags(state: State<'_, AppState>) -> Result<Vec<crate::tags::TagInfo>, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::tags::list_tags(&c)
+}
+
+/// 新建标签。`kind` 缺省 `auto`（0001 的表默认值）。重名报错。
+#[tauri::command(async)]
+pub fn create_tag(
+    state: State<'_, AppState>,
+    name: String,
+    kind: Option<String>,
+) -> Result<crate::tags::TagInfo, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::tags::create_tag(&c, &name, kind.as_deref().unwrap_or("auto"))
+}
+
+/// 重命名标签（不存在 / 空名 / 与他人重名均拒绝）。
+#[tauri::command(async)]
+pub fn rename_tag(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<crate::tags::TagInfo, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::tags::rename_tag(&c, &id, &name)
+}
+
+/// 删除标签并级联删关联。`confirm=false` 零副作用。
+#[tauri::command(async)]
+pub fn delete_tag(
+    state: State<'_, AppState>,
+    id: String,
+    confirm: bool,
+) -> Result<crate::tags::DeleteTagResult, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    delete_tag_checked(&c, &id, confirm)
+}
+
+/// 打标（批量）。`source` 缺省 `manual`；auto 不得覆盖已有来源（H4）。
+#[tauri::command(async)]
+pub fn tag_photos(
+    state: State<'_, AppState>,
+    photo_ids: Vec<String>,
+    tag_id: String,
+    source: Option<String>,
+) -> Result<crate::tags::TagChange, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::tags::tag_photos(&c, &photo_ids, &tag_id, source.as_deref().unwrap_or("manual"))
+}
+
+/// 去标（批量）。`confirm=false` 零副作用；`source` 给定时只删该来源（H6）。
+#[tauri::command(async)]
+pub fn untag_photos(
+    state: State<'_, AppState>,
+    photo_ids: Vec<String>,
+    tag_id: String,
+    source: Option<String>,
+    confirm: bool,
+) -> Result<crate::tags::TagChange, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    untag_photos_checked(&c, &photo_ids, &tag_id, source.as_deref(), confirm)
+}
+
+/// 单张照片的标签（sync，只读短锁）。
+#[tauri::command]
+pub fn tags_for_photo(
+    state: State<'_, AppState>,
+    photo_id: String,
+) -> Result<Vec<crate::tags::TagInfo>, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::tags::tags_for_photo(&c, &photo_id)
+}
+
 /// 导出索引诊断报告为纯文本（P0-5 T4.3 / E1，DESIGN §3.5）。
 ///
 /// 把 `index_report` 转成人类可读文本（不含文件路径，除非 `include_paths`），
@@ -2560,6 +2666,71 @@ mod tests {
         let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
         k.sort();
         k
+    }
+
+    /// P1-2 最小三表（外键级联必须开，否则删标签不带关联）。
+    fn tag_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE photos (id TEXT PRIMARY KEY);
+             CREATE TABLE tags (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                 kind TEXT DEFAULT 'auto', source TEXT, confidence REAL,
+                 color TEXT, created_at TEXT NOT NULL DEFAULT '');
+             CREATE TABLE photo_tags (
+                 photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+                 tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                 confidence REAL, source TEXT, created_at TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (photo_id, tag_id));",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO photos (id) VALUES ('p1')", []).unwrap();
+        conn.execute("INSERT INTO tags (id, name, kind) VALUES ('t1','标签','manual')", []).unwrap();
+        crate::tags::tag_photos(&conn, &["p1".to_string()], "t1", "manual").unwrap();
+        conn
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// T2.1：delete_tag 未确认必须零副作用（标签与关联都还在）。
+    #[test]
+    fn delete_tag_requires_confirm_with_no_side_effects() {
+        let conn = tag_fixture();
+        let err = delete_tag_checked(&conn, "t1", false).unwrap_err();
+        assert_eq!(err, "删除标签需二次确认");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM tags"), 1, "标签不得被删");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM photo_tags"), 1, "关联不得被删");
+
+        // 确认后才执行，且级联带走关联
+        let r = delete_tag_checked(&conn, "t1", true).unwrap();
+        assert_eq!(r.removed_relations, 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM tags"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM photo_tags"), 0, "级联删关联");
+    }
+
+    /// T2.3 / H6：去标未确认被拒（零副作用），确认后按 source 过滤删除。
+    #[test]
+    fn untag_requires_confirm_and_filters_source() {
+        let conn = tag_fixture();
+        let ids = vec!["p1".to_string()];
+
+        // 未确认：拒绝且不碰数据
+        let err = untag_photos_checked(&conn, &ids, "t1", None, false).unwrap_err();
+        assert_eq!(err, "移除标签关联需二次确认");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM photo_tags"), 1, "零副作用");
+
+        // 确认 + source 不匹配：0 变化，关联保留
+        let r = untag_photos_checked(&conn, &ids, "t1", Some("auto"), true).unwrap();
+        assert_eq!(r.changed, 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM photo_tags"), 1);
+
+        // 确认 + source 匹配：删除
+        let r2 = untag_photos_checked(&conn, &ids, "t1", Some("manual"), true).unwrap();
+        assert_eq!(r2.changed, 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM photo_tags"), 0);
     }
 
     /// 回归 P0-1 评审 S1：三个旧命令返回结构不同构，薄封装后必须原样保留。

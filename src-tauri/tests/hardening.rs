@@ -41,6 +41,9 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("TextSearchHit", &["photoId", "score", "snippet", "text"]),
     ("DuplicateGroup", &["contentHash", "count", "name", "paths", "photoId"]),
     ("BackfillResult", &["computed", "failed", "skipped"]),
+    ("TagInfo", &["color", "id", "kind", "name", "photoCount"]),
+    ("TagChange", &["changed"]),
+    ("DeleteTagResult", &["removedRelations"]),
     // 注：model_status / ocr_status / face_status 命令返回的是手工 json!，
     // 前端 interface 是其子集（且带 loaded/error/paths 等附加键），
     // 结构体本身带 snake_case 路径字段，不直接序列化给前端，故不进快照。
@@ -163,6 +166,22 @@ fn contract_snapshot_startup_search_and_model_status() {
     assert_keys("TextSearchHit", &TextSearchHit {
         photo_id: "p".into(), text: "t".into(), snippet: "s".into(), score: 1.0,
     });
+}
+
+/// P1-2 标签 CRUD 的三个返回结构（H7）。
+#[test]
+fn contract_snapshot_tags() {
+    use lumina_lib::tags::{DeleteTagResult, TagChange, TagInfo};
+
+    assert_keys("TagInfo", &TagInfo {
+        id: "t".into(),
+        name: "n".into(),
+        kind: "manual".into(),
+        color: None,
+        photo_count: 3,
+    });
+    assert_keys("TagChange", &TagChange { changed: 1 });
+    assert_keys("DeleteTagResult", &DeleteTagResult { removed_relations: 5 });
 }
 
 #[test]
