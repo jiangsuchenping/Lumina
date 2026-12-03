@@ -267,6 +267,11 @@ const indexAnomalyCount = ref(0);
 const showIndexHealth = ref(false);
 // 完全重复 / 几乎相同检测面板
 const showDuplicateFinder = ref(false);
+/** P1-7（M5）：去重 apply/undo 成功后刷新主视图（虚拟网格重拉第 0 页 + 统计）。 */
+async function onDuplicatesChanged() {
+  await initVirtualGrid();
+  await refresh();
+}
 // P1-4 多维筛选：草稿为 null 或无生效条件时走原 list_photos_page（J5）
 const showFilterPanel = ref(false);
 const filterDraft = ref<FilterDraft | null>(null);
@@ -1442,8 +1447,12 @@ onBeforeUnmount(() => {
         @changed="refreshIndexAnomaly"
       />
 
-      <!-- 重复与相似照片面板：点侧栏入口才挂载（2026-12-03） -->
-      <DuplicateFinder v-if="showDuplicateFinder" @close="showDuplicateFinder = false" />
+      <!-- 重复与相似照片面板：点侧栏入口才挂载（2026-12-03；P1-7 加 apply/undo 后刷新主视图） -->
+      <DuplicateFinder
+        v-if="showDuplicateFinder"
+        @close="showDuplicateFinder = false"
+        @changed="onDuplicatesChanged"
+      />
       <FilterPanel
         v-if="showFilterPanel"
         :options="filterOptions"

@@ -6,8 +6,8 @@
 |---|---|
 | 对应规范 | P1-7 |
 | 设计版本 | v2（2026-12-03） |
-| 新增文件 | `src/components/DuplicatesPanel.vue`、`src/dedupeLogic.ts`、`tests/dedupeLogic.test.mjs` |
-| 修改文件 | `src/App.vue`、前端类型、契约测试 |
+| 新增文件 | `src/dedupeLogic.ts`、`tests/dedupeLogic.test.mjs`（`DuplicatesPanel.vue` 改为扩展 `DuplicateFinder.vue`，见 SPEC §11 偏差记录） |
+| 修改文件 | `src/components/DuplicateFinder.vue`、`src/App.vue`、`package.json`、`scripts/test-all.sh`、前端类型、契约测试 |
 | 新增依赖 | 无 |
 
 ---
@@ -17,7 +17,7 @@
 | 文件 | 职责 |
 |---|---|
 | `dedupeLogic.ts` | exact/similar 入参构造、分页、取消状态纯函数 |
-| `DuplicatesPanel.vue` | 分组展示、保留选择、确认流程、历史 |
+| `DuplicateFinder.vue` | 分组展示、保留选择、确认流程、历史（原 DuplicatesPanel 职责，见 SPEC §11） |
 | `ConfirmDialog.vue` | 复用，不修改 |
 | `App.vue` | 入口与刷新 |
 

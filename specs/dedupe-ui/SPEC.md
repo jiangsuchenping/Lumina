@@ -3,11 +3,11 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P1-7 |
-| 状态 | 草案（2026-12-03 按深度评审修订，待实现） |
+| 状态 | 已验收（2026-12-04：TASKS 12 / 12，test-all 14 组 0 失败；真机 TC-M* 留用户） |
 | 优先级 | P1（去重链前端） |
 | 依赖 | P1-6 |
 | 参考 | imgdd / digiKam（交互思路，不拷贝代码） |
-| 影响模块 | `src/components/DuplicatesPanel.vue`（新增）、`src/App.vue`、`ConfirmDialog.vue`、前端类型 |
+| 影响模块 | `src/components/DuplicateFinder.vue`（原定新建 DuplicatesPanel.vue，实现时经用户确认扩展现有面板，见 §11）、`src/dedupeLogic.ts`（新增）、`src/App.vue`、`ConfirmDialog.vue`（复用不改）、前端类型 |
 | 迁移编号 | 无 |
 | 验收编号 | M1–M6 |
 
@@ -114,3 +114,10 @@ P1-6 已定义 exact 文件级、similar 照片级两种去重契约。前端必
 | 回滚 | 删组件/入口，后端命令保留 |
 
 **已知限制**：不显示完整文件路径，避免误导用户物理删文件；磁盘空间由用户自行管理。
+
+## 11. 实现偏差记录（2026-12-04）
+
+规范写定时仓库尚无重复检测面板，原定新建 `DuplicatesPanel.vue`。实现时 `DuplicateFinder.vue`
+已存在（检测 + 缩略图 + 灯箱），且 P1-6 的 6 个去重 TS interface 与契约 PAIRS 均指向它。
+经用户确认：**不新建面板，在 DuplicateFinder.vue 内扩展**（保留选择、双层分页、apply/undo
+二次确认、操作历史 Tab），避免两块重复分组 UI。`dedupeLogic.ts` 纯逻辑与全部验收标准不变。
