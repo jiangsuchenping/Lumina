@@ -4,7 +4,7 @@
 > 每次完成一个阶段或做出重要决策，必须更新本文件。权威进度以本文件为准，不靠聊天记录。
 > **注意**：`CLAUDE.md` 通过 `@AGENTS.md` 导入，内容在会话启动时加载一次。会话中途若本文件被更新，需重开会话才能拿到最新进度。
 
-**最后更新**：2026-12-03
+**最后更新**：2026-12-03（P1-1 tag-schema 11/11 收口）
 
 ---
 
@@ -28,7 +28,7 @@
 
 ## 一句话现状
 
-**阶段 0~4 已完成并实测通过。产品核心链路：添加目录 → 扫描 → 缩略图网格浏览 → 统一搜索（语义 CN-CLIP + 图片内文字 OCR/FTS5 RRF 融合）→ 人物相册（YuNet + SFace + 增量 DBSCAN）。模型加载/向量化/OCR 全后台自动化，无手动按钮。下一步是阶段 5：任务与稳定性。**
+**阶段 0~4 已完成并实测通过，阶段 5（任务与稳定性）进行中（P0-1~P0-6 自动化验收完成，剩真机用例）。产品核心链路：添加目录 → 扫描 → 缩略图网格浏览 → 统一搜索（语义 CN-CLIP + 图片内文字 OCR + 文件名四路 RRF 融合，查询扩展与语义区分度自适应）→ 人物相册（YuNet + SFace + 增量 DBSCAN，全后台自动、人脸裁剪显示、点头像看原图）。模型加载/向量化/OCR/人脸识别全后台自动化，无手动按钮。**
 
 ## 已完成（✅）
 
@@ -102,7 +102,7 @@
 | **B 组真机非破坏用例（2026-12-03，用户「按建议继续」）** | `src-tauri/tests/watch_e2e.rs`（新增，3 项）+ `src-tauri/tests/startup_e2e.rs`（新增，2 项）+ `specs/file-watcher-incremental-index/TESTPLAN.md` + `scripts/test-all.sh` | 先复现 CDP 9222 仍不可达 → 定稿「F1/F2/F4 绕开 GUI，用真实 OS 事件 + 临时库直查 DB」：① `watch_e2e.rs` 用 `start_watch` + 真实 `notify::RecommendedWatcher` + 临时 SQLite 库 + 真实缩略图，跑完整 worker→flush 链路，**不碰真实照片/真实库**；TC-F1 单文件新增 256~382ms（≤3s）、embed 入队；TC-F2 500 张内容唯一 PNG 拷入 ~3.2s、flush **1 批次**、files 恰好 500 行无重复；TC-F4 改名保 photo_id、旧路径 is_missing=1；连跑 3 轮全过。② 踩坑并修正两处**测试侧**问题：`start_watch` 返回后 worker 异步建 OS watcher，须等 ~400ms 再写首文件（否则事件丢失，F1 首轮踩）；Windows notify 批量创建不保证每文件一个 Upsert 事件（upserted 0~500 波动，目录级事件走 ScanDir 兜底），断言改「upserted≤500 + files=500」而非硬钉 500——均非产品 bug。③ `startup_e2e.rs` 临时库测冷/温启动 <3s（实测 51ms / 6ms），并附真实运行 8 次 `try_init` 日志耗时 20~371ms；**GUI 首屏渲染因 CDP 未开放未验证，不冒充**。④ TESTPLAN §2.2 执行状态从「全部未执行」更新为 F1/F2/F4/F8 ✅、F3/F6/F7/F9 ⬜ 留用户。**实测** `bash scripts/test-all.sh` **11 组 0 失败**（新增启动 2 + 真机 3 段） |
 | **日志性能监控（2026-12-03，用户问「日志能否监控性能？」→ 选轻量埋点+实测）** | `src-tauri/src/logging.rs`（加 `log_duration!` 宏 + 单测）+ `commands.rs`/`startup.rs`/`scanner.rs`/`watcher.rs`（5 类热点埋点）+ `scripts/perf-report.py`（新增，P50/P95/Top10）+ `src-tauri/tests/perf_e2e.rs`（新增）+ `test-all.sh`/`package.json` | 先取证现状：日志有毫秒时间戳能事后算间隔（实测 pHash 265 样本 avg 46ms/max 1330ms），但**显式耗时字段 0 条**——模型加载的 `Instant` 只塞进返回 JSON 没落盘，且无 request ID 串不成链路，结论「取证日志不是性能监控」。落地：① `log_duration!` 统一输出 `[perf] op=.. elapsed_ms=.. extra`，**DEBUG 级**（`LUMINA_LOG_LEVEL=info` 可整体关掉，避免高频路径生产开销），纯附加行不改既有格式；② 5 类热点：`startup_try_init` / `model_load_clip,ocr,fail`（含失败）/ `index_one` / `watch_flush` / `list_photos_page,search_text`；③ `perf-report.py` 离线聚合，用法 `python scripts/perf-report.py [日志] [--op 名] [--top N]`（package.json 加 `perf:report`）；④ `perf_e2e.rs` 临时库真实扫描 20 张 → 断言 20 条 perf 行可解析 → 证据留存 `C:\t\evidence\perf-sample.log`。**实测聚合**：20 张 index_one，min 53ms / **P50 67ms / P95 77ms** / max 77ms。修测试隔离 bug：logging 单测并行写全局 STATE 互相覆盖 → 加 `GLOBAL_STATE_TEST` 串行锁（lib 187 passed）。**实测** `test-all.sh` **12 组 0 失败**、`npm run build` ✓、`cargo check --lib` 0 源码 warning。⚠️ 高频 `index_one` 每条 DEBUG flush 有开销，生产建议 `LUMINA_LOG_LEVEL=info` 关闭 |
 | **第一梯队规范拆分（2026-12-03，用户「将第一梯队按规范驱动模式拆分成非常细小的功能模块」）** | `specs/` 新增 8 个模块目录（共 40 份文档 / 3932 行）+ 更新 `specs/README.md`、`specs/CONVENTIONS.md` | 把参考项目差距评估的第一梯队 4 项能力拆成 8 个可独立验收模块：P1-1 `tag-schema`（G1–G5，迁移 0006）、P1-2 `tag-crud`（H1–H6）、P1-3 `dominant-color`（I1–I5，迁移 0007）、P1-4 `multi-filter`（J1–J6）、P1-5 `nightly-face-backfill`（K1–K5）、P1-6 `dedupe-operations`（L1–L6，迁移 0008）、P1-7 `dedupe-ui`（M1–M5）、P1-8 `xmp-sidecar`（N1–N7，迁移 0009）。每目录严格 5 份文档（SPEC 10 章节 / DESIGN / CONTRACT / TASKS 勾选式 / TESTPLAN 用例↔验收映射），全部状态 **草案**、未写任何实现代码。三条链（标签/去重/独立项）互不依赖可分别验收；红线内化：P1-6 去重只改 `photos.dedupe_removed` 标记**绝不碰原图** + apply/undo 双确认、P1-8 sidecar 默认关闭 + 写回/导入双确认 + 不覆盖人工字段、P1-7 复用已验证的 ConfirmDialog（取消/Esc/遮罩 0 次命令调用）。迁移 0006–0009 登记入 README/CONVENTIONS 防撞号。**实测** `node scripts/check-specs.mjs` 14 目录 0 error 0 warning（校验抓出 8 处 TASKS 进度声明手数错误并修正）、`test-all.sh` 12 组 0 失败 |
-| **P1-1 标签迁移 0006（2026-12-03，T1.1–T1.5）** | `migrations/0006_tag_schema.sql` + `src-tauri/src/db.rs` | 只加 `idx_tags_name` / `idx_photo_tags_tag`，不建表。`SCHEMA_VERSION` 5→6；`user_version < 6` 时单事务执行索引 + 三个 `table_has_column` 加列守卫（`tags.color`、`tags.created_at`、`photo_tags.created_at`，时间列 `TEXT NOT NULL DEFAULT ''`）+ `user_version=6`。单测 4 条：G1/G3、G2、G5，以及原先不存在的 G4 `photo_tags_cascade_both_directions`。**实测** `cargo test --lib migration_0006_` 3 passed、级联 1 passed、`cargo check --lib` 0 error。TASKS **7/11**。未做 T1.6 故障注入与 T2.x；`hardening.rs` 仍断言 `user_version==5`，全量回归会红。SPEC 仍为草案。 |
+| **P1-1 标签迁移 0006（2026-12-03，T1.1–T1.5）** | `migrations/0006_tag_schema.sql` + `src-tauri/src/db.rs` | 只加 `idx_tags_name` / `idx_photo_tags_tag`，不建表。`SCHEMA_VERSION` 5→6；`user_version < 6` 时单事务执行索引 + 三个 `table_has_column` 加列守卫（`tags.color`、`tags.created_at`、`photo_tags.created_at`，时间列 `TEXT NOT NULL DEFAULT ''`）+ `user_version=6`。单测 4 条：G1/G3、G2、G5，以及原先不存在的 G4 `photo_tags_cascade_both_directions`。**实测** `cargo test --lib migration_0006_` 3 passed、级联 1 passed、`cargo check --lib` 0 error。TASKS **11/11 收口**：T1.6 G6 故障注入（`migration_0006_rolls_back_on_failure`，v5 库预建同名表制造第二条索引失败，断言 user_version 停 5 / 两索引回滚 / 三列未加 / 表数据完好，清障后能正常升 v6）+ T2.1–T2.3 回归收口（`hardening.rs` 断言 5→6、`startup_e2e` 无需改、`test-all.sh` **12 组 0 失败**、`check-specs` 14 目录 0 警告）。commit `2ea7bf9` + `f95ee80`（未推）。SPEC 仍为草案。⚠️ `test-all.sh` 必须用 **Git Bash** 跑：PowerShell 里 `bash` 会解析到 WSL，进 `/mnt/c` 环境产生 8 组假红。 |
 
 ## 未完成 / 下一步（⬜）
 
