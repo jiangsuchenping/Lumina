@@ -508,9 +508,10 @@ mod tests {
     fn report_handles_empty_db() {
         let conn = Connection::open_in_memory().unwrap();
         db::run_migrations(&conn).unwrap();
-        // 用全新空目录做 data_dir：无 lumina.db / 无 models →
-        // storage 文件 metadata 走 unwrap_or(0)、model_dir_ok 走 is_file()（false），
-        // 既不该 panic，也保证 db_bytes 断言是确定性的（不依赖共享 temp 里有没有残留文件）。
+        // 用全新空目录做 data_dir：无 lumina.db → storage 文件 metadata 走 unwrap_or(0)，
+        // db_bytes 断言确定性（不依赖共享 temp 里有没有残留文件）。
+        // 注意 model_dir_ok 会被 LUMINA_MODELS_DIR 环境变量覆盖，不能硬编码 false；
+        // 改为断言它忠实反映 models_dir 解析出的路径下 vision 模型是否存在。
         let dir = std::env::temp_dir().join(format!("lumina-empty-test-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
         let report = build_index_report(&conn, &dir).unwrap();
@@ -529,7 +530,13 @@ mod tests {
         assert_eq!(report.jobs.failed, 0);
         assert_eq!(report.storage.db_bytes, 0, "空 data_dir 下无 lumina.db → 0");
         assert!(report.last_scan_at.is_none(), "无 scan_roots 时 last_scan_at=None");
-        assert!(!report.model_dir_ok, "无 models 目录 → model_dir_ok=false");
+        // model_dir_ok 随环境变量 LUMINA_MODELS_DIR 变化：自动化 E2E 会设它指向真实模型，
+        // 此断言必须与被测函数同一语义（reports 反映 models_dir 下 vision 是否就绪），
+        // 才能在「裸机无 env」和「E2E 带 env」两种环境下都稳定通过。
+        let expect_ok = model_registry::models_dir(&dir)
+            .join(model_registry::vision_expected().name)
+            .is_file();
+        assert_eq!(report.model_dir_ok, expect_ok, "model_dir_ok 应反映 vision 模型是否就绪");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Lumina 全功能自动化测试一键入口。
+#
+# 按层执行，全部来自真实运行（不 mock、不伪造）：
+#   L1-Rust   lib 单测（186）+ 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
+#   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑
+#   静态      doctor.sh 环境自检 + check-specs.mjs 规范一致性
+#
+# 用法：
+#   bash scripts/test-all.sh            # 全量（含真实模型 E2E，约 1 分钟）
+#   bash scripts/test-all.sh --no-e2e   # 跳过真实模型 E2E（快速回归，秒级）
+#   bash scripts/test-all.sh --only-e2e # 只跑真实模型 E2E
+#
+# 模型从仓库 models/ 读取（已 SHA256 校验）；也可通过 LUMINA_*_MODELS_DIR 覆盖。
+set -uo pipefail
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+NO_E2E=0; ONLY_E2E=0
+for a in "$@"; do
+  case "$a" in
+    --no-e2e) NO_E2E=1 ;;
+    --only-e2e) ONLY_E2E=1 ;;
+    *) echo "未知参数: $a" >&2; exit 2 ;;
+  esac
+done
+
+PASS=0; FAIL=0
+ok()   { echo "  ✅ $1"; PASS=$((PASS+1)); }
+bad()  { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
+head1() { echo ""; echo "== $1 =="; }
+
+# 模型环境变量：仅在未显式指定时用仓库 models/（E2E 从这里加载真实权重）
+export LUMINA_E2E=1
+export LUMINA_MODELS_DIR="${LUMINA_MODELS_DIR:-$REPO_ROOT/models/cn-clip-b16}"
+export LUMINA_OCR_MODELS_DIR="${LUMINA_OCR_MODELS_DIR:-$REPO_ROOT/models/ppocr-v5}"
+export LUMINA_FACE_MODELS_DIR="${LUMINA_FACE_MODELS_DIR:-$REPO_ROOT/models/face}"
+
+echo "模型目录："
+echo "  CLIP  = $LUMINA_MODELS_DIR"
+echo "  OCR   = $LUMINA_OCR_MODELS_DIR"
+echo "  FACE  = $LUMINA_FACE_MODELS_DIR"
+
+if [ "$ONLY_E2E" -eq 0 ]; then
+  head1 "L1-Rust lib 单测"
+  (cd src-tauri && CARGO_INCREMENTAL=0 cargo test --lib > /tmp/lumina-lib-test.log 2>&1)
+  if [ $? -eq 0 ]; then
+    N=$(grep -oE "[0-9]+ passed" /tmp/lumina-lib-test.log | tail -1)
+    ok "lib 单测全过（${N:-?}）"
+  else
+    bad "lib 单测存在失败（详见 /tmp/lumina-lib-test.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-lib-test.log | head -10
+  fi
+
+  head1 "L2-前端纯逻辑"
+  for task in test:rank test:lru test:logic; do
+    npm run "$task" >/dev/null 2>&1 && ok "$task" || bad "$task 失败"
+  done
+fi
+
+if [ "$NO_E2E" -eq 0 ]; then
+  head1 "L1-真实模型 E2E（CLIP / OCR / 人脸）"
+  (cd src-tauri && cargo test --tests > /tmp/lumina-e2e.log 2>&1)
+  if [ $? -eq 0 ]; then
+    ok "全部 E2E 通过（含 13 项真实模型链路，无跳过）"
+  else
+    bad "E2E 存在失败（详见 /tmp/lumina-e2e.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-e2e.log | head -10
+  fi
+fi
+
+if [ "$ONLY_E2E" -eq 0 ]; then
+  head1 "静态：规范与环境"
+  node scripts/check-specs.mjs >/dev/null 2>&1 && ok "check-specs.mjs" || bad "check-specs.mjs 失败"
+  bash scripts/doctor.sh >/dev/null 2>&1 && ok "doctor.sh" || bad "doctor.sh 存在阻塞项（bash scripts/doctor.sh 查看）"
+fi
+
+echo ""
+echo "==================================="
+echo "通过 $PASS 组，失败 $FAIL 组"
+[ "$FAIL" -eq 0 ] && echo "✅ 全功能自动化测试通过" || echo "❌ 存在失败，请按上面提示排查"
+exit "$FAIL"

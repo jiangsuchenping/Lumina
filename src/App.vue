@@ -14,6 +14,13 @@ import { openPhotoMenu } from "./photoContextMenu";
 import { logFrontend } from "./frontendLog";
 import { LruCache } from "./lruCache";
 import { kneeCut } from "./searchRank";
+import {
+  buildYears,
+  queueSummary as buildQueueSummary,
+  decideSemanticUse,
+  fuseHits,
+  rankFused,
+} from "./appLogic";
 import appIcon from "./assets/app-icon.png";
 
 interface Photo {
@@ -120,16 +127,7 @@ const queueFailedKinds = computed(() => queueKinds.filter((k) => (jobStatsMap.va
 // T5.4：有 worker 线程在跑的 kind 才显示「暂停/继续」（未运行时不显示，避免误导）
 const queueRunningKinds = computed(() => queueKinds.filter((k) => runnerStates.value[k]?.running));
 const queuePausedAny = computed(() => queueKinds.some((k) => runnerStates.value[k]?.paused));
-const queueSummary = computed(() => {
-  const parts: string[] = [];
-  for (const k of queueKinds) {
-    const s = jobStatsMap.value[k];
-    if (!s || (s.pending === 0 && s.running === 0 && s.failed === 0)) continue;
-    const label = k === "embed" ? "语义索引" : k === "ocr" ? "文字索引" : "人脸识别";
-    parts.push(`${label} 已处理 ${s.done} · 待处理 ${s.pending + s.running}${s.failed ? ` · 失败 ${s.failed}` : ""}`);
-  }
-  return parts.join(" ｜ ");
-});
+const queueSummary = computed(() => buildQueueSummary(queueKinds, jobStatsMap.value));
 
 async function refreshJobStats() {
   for (const k of queueKinds) {
@@ -339,17 +337,8 @@ async function onWatchProgress(payload: { upserted: number; deleted: number; sca
 }
 
 
-// 按年份分组，作为年份尺导航。只接受形如 "YYYY-…" 且前 4 位为数字的合法时间戳，
-// 跳过 EXIF 脏数据（如 '"2026-03-0T 11:14:3'），避免年份 tab 出现 '"202' 这类残值。
-const years = computed(() => {
-  const set = new Set<string>();
-  for (const p of photos.value) {
-    if (!p.takenAt) continue;
-    const y = p.takenAt.slice(0, 4);
-    if (/^\d{4}$/.test(y)) set.add(y);
-  }
-  return ["全部", ...Array.from(set).sort((a, b) => b.localeCompare(a))];
-});
+// 按年份分组，作为年份尺导航。过滤逻辑（跳过 EXIF 脏时间戳）抽到 appLogic.ts 并有单测覆盖。
+const years = computed(() => buildYears(photos.value.map((p) => p.takenAt)));
 
 const visiblePhotos = computed(() => {
   // 人物相册模式：主区域交给 FaceAlbum 组件渲染
@@ -673,56 +662,23 @@ async function doSearch() {
     // 两者都是相对判据，在窄带分布上等于没设：实测搜「猫」榜首 0.3972，
     // 88% = 0.3495，而噪声底噪本身就有 0.35 → 23 张无关图照样通过；同一个库
     // 搜「狗」却因落差只有 0.0035 被整段丢弃。同样"库里没有"的概念，处理相反。
+    // 断崖判定 + 弱相关丢弃 + RRF 融合 + 归一化均抽到 appLogic.ts 并有单测覆盖。
     const cut = kneeCut(semHits?.map((h) => h.score) ?? []);
-    // 已有文字/文件名命中（强证据）时，弱相关语义只会把无关图混进来 → 整段丢弃。
-    const semWeakDropped = cut.weak && (textHits.length > 0 || nameHits.length > 0);
-    const semWeak = cut.weak && !semWeakDropped;
-    const semList = semWeakDropped ? [] : (semHits?.slice(0, cut.count) ?? []);
-
-    // RRF 融合：每个列表按排名贡献 weight/(60+rank)，同张照片多路命中分数叠加。
-    // 权重：文件名 1.5 > 文字主词 1.2 > 语义 1.0 > 扩展词 0.5。
-    // 语义不再因"文字已命中"而整体降权：那条 0.3 的降权是为压住语义 Top40 的
-    // 噪声尾巴（「有限公司」实测混入无关图），现在尾巴已由断崖截断处理，再降权
-    // 反而把真正的答案压下去——搜「猫」时唯一的猫会被那张"把狗标成猫"的截图
-    // 压到 25%，视觉上像判错了。弱相关结果在"已有文字命中"时已被整段丢弃，
-    // 不存在"弱语义挤进文字结果"的问题。
-    const semWeight = 1.0;
-    const fused = new Map<string, { score: number; sources: Set<string>; snippet: string; reasons: string[] }>();
-    const bump = (photoId: string, rank: number, tag: string, label: string, weight: number, detail: string, snippet?: string) => {
-      const e = fused.get(photoId) ?? { score: 0, sources: new Set<string>(), snippet: "", reasons: [] };
-      e.score += weight / (60 + rank + 1);
-      e.sources.add(tag);
-      e.reasons.push(`${label}#${rank + 1} ${detail}`);
-      if (snippet && !e.snippet) e.snippet = snippet;
-      fused.set(photoId, e);
-    };
-    semList.forEach((h, i) =>
-      bump(h.photoId, i, "语义", "语义", semWeight, `余弦${h.score.toFixed(3)}`)
+    const { semList, semWeak, semWeakDropped } = decideSemanticUse(
+      semHits,
+      cut,
+      textHits.length + nameHits.length
     );
-    textHits.forEach((h, i) => bump(h.photoId, i, "文字", "文字", 1.2, `fts${h.score.toFixed(2)}`, h.snippet));
-    nameHits.forEach((h, i) => bump(h.photoId, i, "文件名", "文件名", 1.5, "文件名匹配"));
-    extGroups.forEach(({ word, hits }) =>
-      hits.forEach((h, i) => bump(h.photoId, i, "扩展", `扩展·${word}`, 0.5, `fts${h.score.toFixed(2)}`, h.snippet))
-    );
-
-    // 归一化：榜首 100%，其余按相对比例展示
-    const byId = new Map(photos.value.map((p) => [p.id, p]));
-    const ranked = [...fused.entries()].sort((a, b) => b[1].score - a[1].score);
-    const top = ranked[0]?.[1].score ?? 0;
-    // 弱相关标记只作用于"仅由弱相关语义命中"的照片；同时有文字/文件名命中的不算弱。
+    const fused = fuseHits({ semList, textHits, nameHits, extGroups });
     const weakIds = new Set(semWeak ? semList.map((h) => h.photoId) : []);
+    const byId = new Map(photos.value.map((p) => [p.id, p]));
+    const ranked = rankFused(fused, new Set(byId.keys()), weakIds);
     searchResults.value = ranked
-      .map(([id, e]) => {
-        const photo = byId.get(id);
+      .map((r) => {
+        const photo = byId.get(r.photoId);
         if (!photo) return null;
-        return {
-          photo,
-          pct: top > 0 ? Math.round((e.score / top) * 100) : 0,
-          sources: [...e.sources],
-          snippet: e.snippet,
-          reason: e.reasons.join(" · "),
-          weak: weakIds.has(id) && e.sources.size === 1,
-        };
+        const { photoId: _id, ...rest } = r;
+        return { photo, ...rest };
       })
       .filter((r): r is UnifiedResult => !!r);
 
