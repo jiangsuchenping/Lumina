@@ -51,6 +51,11 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ]),
     ("DedupeApplyResult", &["actionId", "removed"]),
     ("DedupeUndoResult", &["restored"]),
+    ("FilterInput", &[
+        "cameraMake", "cameraModel", "colorBucket", "lensModel", "limit", "offset",
+        "tagIds", "takenFrom", "takenTo", "year",
+    ]),
+    ("FilterOptions", &["cameras", "colorBuckets", "lenses", "tags", "years"]),
     ("BackfillResult", &["computed", "failed", "skipped"]),
     ("TagInfo", &["color", "id", "kind", "name", "photoCount"]),
     ("TagChange", &["changed"]),
@@ -170,6 +175,32 @@ fn contract_snapshot_dedupe_types() {
         removed: 2,
     });
     assert_keys("DedupeUndoResult", &DedupeUndoResult { restored: 2 });
+}
+
+/// P1-4 多维筛选的入参与选项类型键名快照（J7 契约）。
+#[test]
+fn contract_snapshot_filter_types() {
+    use lumina_lib::filter::{FilterInput, FilterOptions};
+
+    assert_keys("FilterInput", &FilterInput {
+        year: Some(2025),
+        camera_make: Some("Sony".into()),
+        camera_model: None,
+        lens_model: None,
+        color_bucket: Some("blue".into()),
+        tag_ids: vec!["t1".into()],
+        taken_from: Some("2025-01-01".into()),
+        taken_to: None,
+        limit: 200,
+        offset: 0,
+    });
+    assert_keys("FilterOptions", &FilterOptions {
+        years: vec![],
+        cameras: vec![],
+        lenses: vec![],
+        color_buckets: vec![],
+        tags: vec![],
+    });
 }
 
 #[test]

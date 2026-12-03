@@ -10,6 +10,7 @@
     "test:rank": "node --experimental-strip-types tests/search_rank.test.mjs",
     "test:lru": "node --experimental-strip-types tests/lruCache.test.mjs",
     "test:logic": "node --experimental-strip-types tests/appLogic.test.mjs",
+    "test:filter": "node --experimental-strip-types tests/filterLogic.test.mjs",
     "test:contract": "node --experimental-strip-types tests/contract.test.mjs",
     "test:all": "bash scripts/test-all.sh",
     "perf:report": "python scripts/perf-report.py",

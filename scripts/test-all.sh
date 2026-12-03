@@ -86,7 +86,7 @@ if [ "$ONLY_E2E" -eq 0 ]; then
   fi
 
   head1 "L2-前端纯逻辑 + 契约交叉校验"
-  for task in test:rank test:lru test:logic test:contract; do
+  for task in test:rank test:lru test:logic test:filter test:contract; do
     npm run "$task" >/dev/null 2>&1 && ok "$task" || bad "$task 失败"
   done
 fi

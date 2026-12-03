@@ -2765,6 +2765,28 @@ pub fn dedupe_history(state: State<'_, AppState>) -> Result<Vec<crate::dedupe::D
     crate::dedupe::history_core(&conn)
 }
 
+// ---------------------------------------------------------------------------
+// 多维筛选（P1-4，2026-12-04）
+// ---------------------------------------------------------------------------
+
+/// 多维筛选（P1-4）：任意 AND 组合，tagIds 内部 OR；空条件与 `list_photos_page` 等价。
+/// 短锁内完成 total + items，避免并发扫描导致总数漂移（DESIGN §3.3）。
+#[tauri::command(async)]
+pub fn filter_photos(
+    state: State<'_, AppState>,
+    input: crate::filter::FilterInput,
+) -> Result<scanner::PhotoPage, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::filter::filter_photos_core(&conn, input)
+}
+
+/// 筛选面板下拉选项（P1-4）：年份 / 相机 / 镜头 / 色桶 / 标签计数。
+#[tauri::command(async)]
+pub fn filter_options(state: State<'_, AppState>) -> Result<crate::filter::FilterOptions, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::filter::filter_options_core(&conn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

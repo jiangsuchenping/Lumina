@@ -11,6 +11,7 @@ pub mod face;
 pub mod face_cluster;
 pub mod face_quality;
 pub mod face_store;
+pub mod filter;
 pub mod hash;
 pub mod index_report;
 pub mod jobs;
@@ -167,6 +168,9 @@ pub fn run() {
             commands::dedupe_apply,
             commands::dedupe_undo,
             commands::dedupe_history,
+            // 多维筛选（P1-4）
+            commands::filter_photos,
+            commands::filter_options,
             commands::job_stats,
             commands::enqueue_jobs,
             commands::run_jobs,

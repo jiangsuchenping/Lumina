@@ -8,6 +8,7 @@ import StartupError, { type StartupStatus } from "./components/StartupError.vue"
 import JobFailures from "./components/JobFailures.vue";
 import IndexHealth from "./components/IndexHealth.vue";
 import DuplicateFinder from "./components/DuplicateFinder.vue";
+import FilterPanel from "./components/FilterPanel.vue";
 import PhotoGrid from "./components/PhotoGrid.vue";
 import PhotoContextMenu from "./components/PhotoContextMenu.vue";
 import { openPhotoMenu } from "./photoContextMenu";
@@ -21,6 +22,15 @@ import {
   fuseHits,
   rankFused,
 } from "./appLogic";
+import {
+  buildFilterInput,
+  emptyDraft,
+  filterChips,
+  isFilterActive,
+  stripChip,
+  type FilterDraft,
+  type FilterOptions,
+} from "./filterLogic";
 import appIcon from "./assets/app-icon.png";
 
 interface Photo {
@@ -232,6 +242,21 @@ const indexAnomalyCount = ref(0);
 const showIndexHealth = ref(false);
 // 完全重复 / 几乎相同检测面板
 const showDuplicateFinder = ref(false);
+// P1-4 多维筛选：草稿为 null 或无生效条件时走原 list_photos_page（J5）
+const showFilterPanel = ref(false);
+const filterDraft = ref<FilterDraft | null>(null);
+const filterOptions = ref<FilterOptions | null>(null);
+const filterActive = computed(() => isFilterActive(filterDraft.value));
+/** chips 显示用的标签名（来自 filter_options.tags）。 */
+const filterTagNames = computed(() => {
+  const m: Record<string, string> = {};
+  for (const t of filterOptions.value?.tags ?? []) m[t.value] = t.label;
+  return m;
+});
+/** 顶栏展示的条件 chips。 */
+const activeChips = computed(() =>
+  filterDraft.value ? filterChips(filterDraft.value, filterTagNames.value) : []
+);
 
 /** 全局错误兜底：双击 exe 时没有开发者工具，必须把前端异常落到文件里。 */
 function onGlobalError(e: ErrorEvent) {
@@ -463,7 +488,16 @@ async function ensurePages(from: number, to: number) {
     if (pageCache.has(p) || inflightPages.has(p)) continue;
     inflightPages.add(p);
     try {
-      const page = await invoke<{ items: Photo[]; total: number }>("list_photos_page", { limit: PAGE, offset: p * PAGE });
+      // P1-4：筛选态走 filter_photos（同一分页协议），否则走原 list_photos_page（J5）
+      const page =
+        filterDraft.value && filterActive.value
+          ? await invoke<{ items: Photo[]; total: number }>("filter_photos", {
+              input: buildFilterInput(filterDraft.value, PAGE, p * PAGE),
+            })
+          : await invoke<{ items: Photo[]; total: number }>("list_photos_page", {
+              limit: PAGE,
+              offset: p * PAGE,
+            });
       pageCache.set(p, page.items);
       pageTotal.value = page.total;
       pageReady.value = true;
@@ -549,6 +583,38 @@ async function initVirtualGrid() {
   await loadYears();
   await ensurePages(0, PAGE - 1);
   logFrontend("info", `[grid] initVirtualGrid 完成 total=${pageTotal.value} 缓存页数=${pageCache.size}`, "grid");
+}
+
+// ===== P1-4 多维筛选 =====
+/** 打开面板：首次拉 filter_options（选项带计数），面板内部改动即时回调。 */
+async function openFilterPanel() {
+  showFilterPanel.value = true;
+  if (!filterOptions.value) {
+    try {
+      filterOptions.value = await invoke<FilterOptions>("filter_options");
+    } catch {
+      /* 选项拉取失败时面板显示「选项加载中…」，不影响已有筛选 */
+    }
+  }
+}
+
+/** 面板条件变化：空草稿 = 清空筛选（恢复年份尺 + list_photos_page），否则重置分页重查（J7）。 */
+async function onDraftChange(draft: FilterDraft) {
+  filterDraft.value = isFilterActive(draft) ? draft : null;
+  activeYearNum.value = null;
+  await initVirtualGrid();
+  gridRef.value?.scrollToIndex(0);
+  logFrontend(
+    "debug",
+    `[filter] 条件变化 active=${filterActive.value} total=${pageTotal.value}`,
+    "filter"
+  );
+}
+
+/** 移除单个 chip 条件（App 侧直接改草稿，与面板状态同步靠 initial 重挂载）。 */
+async function onRemoveChip(key: string) {
+  if (!filterDraft.value) return;
+  await onDraftChange(stripChip(filterDraft.value, key));
 }
 
 // 加载模型就绪状态
@@ -1112,6 +1178,12 @@ onBeforeUnmount(() => {
         <span class="chev">›</span>
       </button>
 
+      <!-- P1-4 多维筛选入口：筛选中时入口带标记 -->
+      <button class="index-health-entry" @click="openFilterPanel">
+        <span>多维筛选{{ filterActive ? " · 筛选中" : "" }}</span>
+        <span class="chev">›</span>
+      </button>
+
       <!-- P0-6 V9：监听状态（T5.1）+ 自动监听开关（T5.2） -->
       <div class="watch-row" :title="watchDegradedTitle">
         <span
@@ -1194,8 +1266,26 @@ onBeforeUnmount(() => {
       </div>
 
       <header v-if="!faceMode" class="topbar">
+        <!-- P1-4：筛选态只显示条件 chips，年份尺暂停使用（两套年份语义不混用） -->
+        <div
+          v-if="USE_VIRTUAL_GRID && searchResults === null && filterActive"
+          class="year-rail filter-chips"
+        >
+          <span v-for="c in activeChips" :key="c.key" class="filter-chip">
+            {{ c.label }}
+            <button
+              class="filter-chip-x"
+              :title="`移除条件：${c.label}`"
+              @click="onRemoveChip(c.key)"
+            >✕</button>
+          </span>
+          <button class="filter-chip-clear" @click="onDraftChange(emptyDraft())">清空筛选</button>
+        </div>
         <!-- P0-4：虚拟浏览模式下年份尺走后端 list_years，点击用 offset 直接定位 -->
-        <div class="year-rail" v-if="USE_VIRTUAL_GRID && searchResults === null">
+        <div
+          class="year-rail"
+          v-if="USE_VIRTUAL_GRID && searchResults === null && !filterActive"
+        >
           <button :class="['year-btn', 'year-item', { active: activeYearNum === null }]" @click="activeYearNum = null">全部</button>
           <button
             v-for="b in yearBuckets" :key="b.year"
@@ -1203,7 +1293,7 @@ onBeforeUnmount(() => {
             @click="jumpToYear(b.year)"
           >{{ b.year }}</button>
         </div>
-        <div v-else class="year-rail">
+        <div v-if="!(USE_VIRTUAL_GRID && searchResults === null)" class="year-rail">
           <button v-for="y in years" :key="y" :class="['year-btn', { active: activeYear === y }]" @click="activeYear = y">{{ y }}</button>
         </div>
         <span class="count">
@@ -1227,8 +1317,17 @@ onBeforeUnmount(() => {
       <template v-else>
         <div v-if="browsingEmpty" class="empty-state">
           <div class="empty-icon">▦</div>
-          <p>{{ searchResults !== null ? "没有匹配的照片" : "还没有照片" }}</p>
+          <p>
+            {{
+              searchResults !== null
+                ? "没有匹配的照片"
+                : filterActive
+                  ? "没有符合筛选条件的照片"
+                  : "还没有照片"
+            }}
+          </p>
           <span v-if="searchResults !== null">换个描述试试；若索引仍在后台生成，稍后再搜会有更多结果</span>
+          <span v-else-if="filterActive">调整上方筛选条件，或点「清空筛选」恢复全量</span>
           <span v-else>添加目录并扫描后，照片会显示在这里</span>
         </div>
 
@@ -1294,6 +1393,13 @@ onBeforeUnmount(() => {
 
       <!-- 重复与相似照片面板：点侧栏入口才挂载（2026-12-03） -->
       <DuplicateFinder v-if="showDuplicateFinder" @close="showDuplicateFinder = false" />
+      <FilterPanel
+        v-if="showFilterPanel"
+        :options="filterOptions"
+        :initial="filterDraft"
+        @change="onDraftChange"
+        @close="showFilterPanel = false"
+      />
 
       <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 -->
       <transition name="watch-toast">
@@ -1457,6 +1563,39 @@ body { margin: 0; }
   padding: 0 24px; gap: 16px;
 }
 .year-rail { display: flex; gap: 4px; overflow-x: auto; }
+/* P1-4 筛选态：条件 chips（替代年份尺） */
+.filter-chips { align-items: center; }
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid #33363d;
+  border-radius: 999px;
+  background: rgba(47, 111, 235, 0.18);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.filter-chip-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+}
+.filter-chip-x:hover { color: #ff9c9c; }
+.filter-chip-clear {
+  border: 1px solid #33363d;
+  background: transparent;
+  color: #9c7bef;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.filter-chip-clear:hover { border-color: #9c7bef; }
 .year-btn {
   padding: 6px 12px; font-size: 12px; border: none; background: transparent;
   color: #7a8192; border-radius: 6px; cursor: pointer; white-space: nowrap;

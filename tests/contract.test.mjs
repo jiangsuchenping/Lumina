@@ -108,6 +108,8 @@ const PAIRS = [
   ['src/components/DuplicateFinder.vue', 'DedupeAction', 'DedupeAction'],
   ['src/components/DuplicateFinder.vue', 'DedupeApplyResult', 'DedupeApplyResult'],
   ['src/components/DuplicateFinder.vue', 'DedupeUndoResult', 'DedupeUndoResult'],
+  ['src/filterLogic.ts', 'FilterInput', 'FilterInput'],
+  ['src/filterLogic.ts', 'FilterOptions', 'FilterOptions'],
   // PhotoPage 的 items 是 Photo[]，前端无顶层 interface，由 Rust 侧 list_photos 测试单独钉死
 ];
 
