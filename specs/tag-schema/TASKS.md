@@ -1,13 +1,12 @@
 # TASKS · 标签数据模型与迁移（P1-1）
 
 > 上游：[`SPEC.md`](./SPEC.md) · [`DESIGN.md`](./DESIGN.md) · [`CONTRACT.md`](./CONTRACT.md)
-> 勾选规则见 [`../CONVENTIONS.md`](../CONVENTIONS.md) §9。
 
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-1 |
-| 当前进度 | **0 / 10** |
-| 迁移编号占用 | **0006**（独占，已登记） |
+| 当前进度 | **0 / 11** |
+| 迁移编号占用 | **0006**（独占） |
 | 依赖 | 无 |
 | 最后更新 | 2026-12-03 |
 
@@ -15,35 +14,37 @@
 
 ## 阶段 0 · 前置
 
-- [ ] **T0.1** 复核 `db.rs:42-71` 的 `run_migrations` 现有分支结构与 `table_has_column` 用法，确认新分支插入点 — `src-tauri/src/db.rs` — 验证：贴出 `run_migrations` 当前 5 个分支的行号清单
-- [ ] **T0.2** 复核 `migrations/0001_init.sql` 的 `photos` 表定义，确认 `color_bucket` 不与已有列重名 — `migrations/0001_init.sql` — 验证：`grep -n color_bucket migrations/*.sql` 无匹配
+- [ ] **T0.1** 复核 0001 的 `tags` / `photo_tags` 实际 DDL，确认只加列不建表 — `migrations/0001_init.sql` — 验证：贴出两表定义
+- [ ] **T0.2** 复核 `run_migrations` 与 `table_has_column`，确定事务插入点 — `src-tauri/src/db.rs` — 验证：贴出当前分支
 
 ## 阶段 1 · 迁移实现
 
-- [ ] **T1.1** 新建 `migrations/0006_tag_schema.sql`：两条 `CREATE TABLE IF NOT EXISTS` + 一条 `CREATE INDEX IF NOT EXISTS`（内容照 DESIGN §2） — `migrations/0006_tag_schema.sql` — 验收 G1 — 验证：`sqlite3 :memory: < 0006_tag_schema.sql` 建表成功（无 sqlite3 CLI 时用 Python sqlite3 模块）
-- [ ] **T1.2** `db.rs` 加 `pub const MIGRATION_0006` + `run_migrations` 的 `current < 6` 分支 + `table_has_column` 守卫加 `color_bucket` 列 + `SCHEMA_VERSION=6` — `src-tauri/src/db.rs` — 依赖 T1.1 — 验收 G1/G3 — 验证：`cargo check --lib` 通过
-- [ ] **T1.3** 单测 G1：空库从 v5 升 v6，断言两表一列存在、索引存在 — `db.rs` 测试模块 — 依赖 T1.2 — 验收 G1 — 验证：`cargo test --lib migration_0006_from_v5_creates_tag_schema` 通过
-- [ ] **T1.4** 单测 G2：造 3 photos + 2 tags + 2 photo_tags，重复执行 0006 两次，断言数据不丢、无重复 — `db.rs` 测试模块 — 依赖 T1.2 — 验收 G2 — 验证：`cargo test --lib migration_0006_is_idempotent_and_keeps_data` 通过
-- [ ] **T1.5** 单测 G3/G5：断言 `user_version` 与 `SCHEMA_VERSION` 都为 6，迁移前后 photos 行数与列值一致 — `db.rs` 测试模块 — 依赖 T1.2 — 验收 G3/G5 — 验证：`cargo test --lib migration_0006_bumps_schema_version` 与 `migration_0006_preserves_existing_photos` 通过
-- [ ] **T1.6** 单测 G4：删 tag 级联清 photo_tags、删 photo 级联清 photo_tags，互不影响主表 — `db.rs` 测试模块 — 依赖 T1.2 — 验收 G4 — 验证：`cargo test --lib photo_tags_cascade_both_directions` 通过
+- [ ] **T1.1** 新建 `migrations/0006_tag_schema.sql`（两个索引） — `migrations/0006_tag_schema.sql` — 验收 G1 — 验证：内存库执行成功
+- [ ] **T1.2** `db.rs` 加常量、0006 事务、三个加列守卫、`SCHEMA_VERSION=6` — `src-tauri/src/db.rs` — 依赖 T1.1 — 验收 G1/G3 — 验证：`cargo check --lib`
+- [ ] **T1.3** G1/G3 单测：列/索引/版本齐全 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`cargo test --lib migration_0006_`
+- [ ] **T1.4** G2/G5 单测：预置标签与关联，重复迁移后逐字段比对 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：数据不丢
+- [ ] **T1.5** G4 单测：双向级联仍正常 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`photo_tags_cascade_both_directions`
+- [ ] **T1.6** G6 故障注入：制造索引失败，断言列/索引/版本全部回滚 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`migration_0006_rolls_back_on_failure`
 
-## 阶段 2 · 回归与收口
+## 阶段 2 · 回归
 
-- [ ] **T2.1** 扩 `hardening.rs` 的迁移链测试：空库跑两遍 v0→v6，每步 `integrity_check`，断言 13 张关键表 — `src-tauri/tests/hardening.rs` — 依赖 T1.2 — 验收 G1/G2 — 验证：`cargo test --test hardening migration_chain` 通过
-- [ ] **T2.2** 全量回归：`test-all.sh` 全绿，`check-specs` 0 error，`STATUS.md` 状态更新 — 仓库根 — 依赖 T2.1 — 验证：`bash scripts/test-all.sh` 与 `node scripts/check-specs.mjs` 输出贴入完成记录
+- [ ] **T2.1** `hardening.rs` 迁移链扩到 v6，跑两遍并 `integrity_check` — `src-tauri/tests/hardening.rs` — 依赖 T1.2 — 验收 G1/G2 — 验证：`cargo test --test hardening migration_chain`
+- [ ] **T2.2** 启动 E2E 使用 v6 临时库，冷/温启动不退化 — `src-tauri/tests/startup_e2e.rs` — 依赖 T2.1 — 验证：启动测试通过
+- [ ] **T2.3** 全量回归 + 规范校验 — 仓库根 — 依赖 T2.1/T2.2 — 验证：`bash scripts/test-all.sh`、`node scripts/check-specs.mjs`
 
 ## 验收映射
 
 | 验收编号 | 对应任务 | 证据位置 |
 |---|---|---|
-| G1 | T1.1、T1.3、T2.1 | `cargo test --lib migration_0006_from_v5_creates_tag_schema` |
-| G2 | T1.4、T2.1 | `cargo test --lib migration_0006_is_idempotent_and_keeps_data` |
-| G3 | T1.5 | `cargo test --lib migration_0006_bumps_schema_version` |
-| G4 | T1.6 | `cargo test --lib photo_tags_cascade_both_directions` |
-| G5 | T1.5 | `cargo test --lib migration_0006_preserves_existing_photos` |
+| G1 | T1.1/T1.3/T2.1 | 迁移测试 |
+| G2 | T1.4/T2.1 | 幂等测试 |
+| G3 | T1.3 | 版本断言 |
+| G4 | T1.5 | 级联测试 |
+| G5 | T1.4 | 数据比对 |
+| G6 | T1.6 | 故障注入 |
 
 ## 完成记录
 
-> 全部任务未开始（草案阶段）。实现时把 §8 的真实命令输出贴在这里，禁止编造。
+> 全部任务未开始。实现时贴真实输出，禁止编造。
 
 （待填）

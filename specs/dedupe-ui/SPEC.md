@@ -3,111 +3,114 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P1-7 |
-| 状态 | 草案 |
-| 优先级 | P1（第一梯队，去重链前端） |
-| 依赖 | P1-6（去重决策 + 撤销命令） |
-| 参考 | imgdd / digiKam（分组挑选保留项 + 撤销，只借鉴思路不抄代码） |
-| 影响模块 | `src/components/DuplicatesPanel.vue`（新增）、`src/App.vue`、`src/components/ConfirmDialog.vue`（复用） |
+| 状态 | 草案（2026-12-03 按深度评审修订，待实现） |
+| 优先级 | P1（去重链前端） |
+| 依赖 | P1-6 |
+| 参考 | imgdd / digiKam（交互思路，不拷贝代码） |
+| 影响模块 | `src/components/DuplicatesPanel.vue`（新增）、`src/App.vue`、`ConfirmDialog.vue`、前端类型 |
 | 迁移编号 | 无 |
-| 验收编号 | M1–M5 |
+| 验收编号 | M1–M6 |
 
 ---
 
 ## 1. 问题与证据
 
-P1-6 提供了 `dedupe_apply` / `dedupe_undo` / `dedupe_history` 三个命令，但当前前端只有 `duplicate_groups` / `similar_groups` 的**只读展示**（若入口存在）——用户看到分组却无法操作。
+P1-6 已定义 exact 文件级、similar 照片级两种去重契约。前端必须使用 `DuplicateGroup.files[].fileId`，不能把 paths 或 photoId 当作文件 ID。
 
-现状 `ConfirmDialog.vue` 已存在并被阶段 4 的人脸识别启用流程使用（已实测：点「取消」不触发 applyEnable、不改状态）。本模块复用这个组件，保证去重操作同样满足「二次确认 + 取消/ Esc / 遮罩一律视为未确认」。
+当前 `ConfirmDialog.vue` 已有取消/Esc/遮罩不触发确认的实测行为，本模块复用而不修改。
 
 ## 2. 目标
 
-1. 在重复/相似分组视图加「处理这组」入口：`DuplicatesPanel.vue` 展示每组照片、让用户勾选保留项。
-2. 点「移除其余」时弹确认框，明确告知「仅从索引移除，不删除原图；可随时撤销」；确认后调 `dedupe_apply(confirm=true)`。
-3. 提供「撤销」入口：`dedupe_history` 列出操作，未撤销的可点「撤销」，弹确认框后调 `dedupe_undo(confirm=true)`。
-4. 取消 / Esc / 点遮罩一律不调用命令，不改任何状态（复用 `ConfirmDialog.vue` 既有行为）。
-5. 移除后即时刷新视图；撤销后即时恢复。
+1. exact 组展示同照片下的文件副本，用户选一个保留文件。
+2. similar 组展示不同照片，用户选一张保留照片。
+3. apply 与 undo 均弹确认框，文案明确“仅从索引移除，不删除原图”。
+4. 取消/Esc/遮罩一律不调用命令。
+5. 操作成功后刷新分组、历史与主视图。
+6. 分组与组内文件分页，DOM ≤300。
 
 ## 3. 非目标
 
-- 不做自动选择保留项（用户必须选）。
-- 不做物理删除文件的 UI（红线）。
+- 不自动选择保留项。
+- 不提供物理删除文件入口。
 - 不做 redo。
-- 不改 `ConfirmDialog.vue` 的通用行为（复用，不特化）。
-- 不做 P1-6 之外的后端逻辑。
+- 不修改 ConfirmDialog 通用契约。
+- 不在真实库/真实原图上自动执行测试。
 
 ## 4. 用户故事
 
-- 我看到 3 张重复照片，勾一张「保留」，点「移除其余」，弹窗告诉我不会删原图，我确认后它们从视图消失。
-- 我手滑移错了，打开操作历史点「撤销」，照片又回来了，标签和人物归属都在。
-- 我点「移除其余」后改主意，按 Esc 关掉弹窗，什么都没发生。
+- 我看到 3 个相同文件，保留 1 个，其余不再出现在索引视图。
+- 我误隐藏了相似照片，可以从历史撤销。
+- 我按 Esc 关闭弹窗，什么都没发生。
 
 ## 5. 设计
 
 ### 5.1 数据模型
 
-无新表。消费 P1-6 的 `DedupeAction` 结构与 `DuplicateGroup` / `SimilarGroup`。
+消费 P1-6 的 `DuplicateGroup.files`、`SimilarGroup`、`DedupeAction.targets`。
 
 ### 5.2 接口
 
-消费命令：`duplicate_groups`、`similar_groups`、`dedupe_apply`、`dedupe_undo`、`dedupe_history`（均已在 P1-6 或现状存在）。
+消费：`duplicate_groups`、`similar_groups`、`dedupe_apply`、`dedupe_undo`、`dedupe_history`。
 
 ### 5.3 流程
 
-1. 加载分组：并行 `invoke("duplicate_groups")` + `invoke("similar_groups")`，合并展示（exact 组标「完全相同」，similar 组标「可能相似」）。
-2. 每组渲染缩略图（复用 `loadThumbsByIds` 批并发，并发 8），一张为「保留候选」单选。
-3. 点「移除其余」→ `ConfirmDialog` 弹窗（文案含红线提示）→ 用户确认 → `invoke("dedupe_apply", { ..., confirm: true })` → 成功后刷新分组 + 主视图。
-4. 取消 → 直接关闭，不发命令。
-5. 撤销：`dedupe_history` → 未撤销项「撤销」按钮 → 确认框 → `invoke("dedupe_undo", { actionId, confirm: true })` → 刷新。
+1. 并行加载 exact/similar，按 kind 分开展示。
+2. exact：保留单选绑定 fileId；removeFileIds=其余 fileId。
+3. similar：保留单选绑定 photoId；removePhotoIds=其余 photoId。
+4. 点操作→ConfirmDialog→仅确认回调 invoke(confirm=true)。
+5. undo 同样二次确认。
+6. 成功后刷新。
 
 ### 5.4 错误处理
 
 | 场景 | 处置 |
 |---|---|
-| 命令返回 Err | try/catch 转中文文案提示，不改本地状态 |
-| 未选保留项 | 禁用「移除其余」按钮 |
-| 缩略图缺失 | 走占位（复用现有逻辑） |
-| 分组为空 | 显示「没有重复照片」 |
+| 未选保留项 | 按钮 disabled |
+| 命令 Err | toast 中文错误，本地状态不变 |
+| 分组已变化 | 提示刷新 |
+| 缩略图缺失 | 占位 |
+| 分组过多 | 每页 20 组、组内每页最多 50 文件 |
 
 ## 6. 红线与约束
 
-- **二次确认**：apply 与 undo 都要弹窗 + `confirm:true` 兜底；取消/Esc/遮罩不发命令——复用 `ConfirmDialog.vue` 已验证行为。
-- 确认弹窗文案必须含「仅从索引移除，不删除原图」；这是用户明确强调的红线可视化。
-- 原图永不移动/删除：本模块只发 P1-6 命令，不含任何文件操作 API。
-- DOM ≤ 300：`CONVENTIONS.md` §7——分组列表若超过 300 项需分页或虚拟滚动（P0-4 的 `PhotoGrid` 思路），前端不 `v-for` 全量。
+- apply/undo 双确认；取消路径零调用。
+- 不包含任何文件删除/移动 API。
+- DOM ≤300。
 - 不引入新依赖。
 
 ## 7. 验收标准
 
 | 编号 | 标准 | 判定方式 |
 |---|---|---|
-| M1 | 分组列表正确展示 exact/similar 两类，缩略图加载与占位正常 | 真机 + 组件单测 |
-| M2 | 未选保留项时「移除其余」禁用；选中后可用 | 组件单测 |
-| M3 | 点「移除其余」弹确认框；点取消/Esc/遮罩不发 `dedupe_apply`，分组与主视图不变 | 真机（埋点：`apply clicked` 事件计数为 0） |
-| M4 | 确认后 `dedupe_apply(confirm=true)` 调用，移除项从视图消失；撤销入口可用 | 真机 + 契约测试 |
-| M5 | 契约键名双向校验（消费的 P1-6 结构 + 本组件入参） | `tests/contract.test.mjs` |
+| M1 | exact/similar 分组与缩略图/占位正确 | 纯逻辑 + 留用户真机 |
+| M2 | 未选保留项按钮禁用；exact 使用 fileId、similar 使用 photoId | 纯逻辑测试 |
+| M3 | 取消/Esc/遮罩均零 apply 调用 | 留用户真机埋点 |
+| M4 | 确认后 apply 一次；undo 一次并恢复 | 契约 + 留用户真机 |
+| M5 | 操作后刷新分组/历史/主视图 | 纯逻辑 + 留用户真机 |
+| M6 | 前端 interface 与 P1-6 Rust serde 双向一致 | contract + hardening |
 
 ## 8. 测试计划
 
-- 组件测试（若引入 Vitest 需走依赖核查；本轮先不做，用真机 + 契约测试覆盖）。
-- 真机：临时库造重复组，走「选保留→取消→确认→撤销」全流程，埋点看事件时序（延续阶段 4 的取证方法）。
-- 契约：M5 走 `tests/contract.test.mjs`。
+- 不引入 Vitest；将“构造 apply 入参、取消路径、分页”抽为 `src/dedupeLogic.ts`，用 Node test 覆盖。
+- 真机 GUI 因 data_dir 固定、无临时 profile 入口，标留用户；不得拿构建代替。
+- 契约走现有双向测试。
 
 ## 9. 任务拆分
 
-1. `DuplicatesPanel.vue`：分组加载 + 缩略图 + 保留单选 + 操作按钮。
-2. 接 `ConfirmDialog.vue`：apply/undo 两个确认弹窗 + 红线文案。
-3. `dedupe_history` 撤销入口。
-4. `App.vue` 挂载入口 + 操作后刷新。
-5. 契约交叉校验 + 真机走查 + 全量回归。
+1. `dedupeLogic.ts` 与纯逻辑测试。
+2. DuplicatesPanel 只读展示。
+3. exact/similar 保留选择与 apply 确认。
+4. history/undo。
+5. App.vue 刷新、契约与回归。
 
 ## 10. 风险与回滚
 
 | 风险 | 应对 |
 |---|---|
-| 取消误触发命令 | 复用已验证的 `ConfirmDialog`，M3 用埋点钉死「取消 → 0 次命令调用」 |
-| 误导用户以为删了文件 | 确认框与操作成功提示都明说「仅从索引移除，不删除原图」 |
-| 分组过多 DOM 超限 | 超过 300 项分页（每页 50 组），不一次渲染全量 |
-| 撤销后主视图未刷新 | 操作成功后统一刷新（复用 `refresh()`） |
-| 回滚 | 删组件与入口；P1-6 命令保留不影响旧前端 |
+| exact 误传 photoId | 类型分派 + M2 测试 |
+| 取消误发命令 | confirm=true 只在确认回调 |
+| DOM 超限 | 双层分页 |
+| 真机不可隔离 | 明确留用户，不伪造 |
+| 回滚 | 删组件/入口，后端命令保留 |
 
-**已知限制**：本面板不显示每张照片的文件路径与大小（避免用户误以为可以直接删文件）；释放磁盘空间须用户自行管理文件，应用只在确认框里提示。
+**已知限制**：不显示完整文件路径，避免误导用户物理删文件；磁盘空间由用户自行管理。

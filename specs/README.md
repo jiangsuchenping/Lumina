@@ -1,4 +1,4 @@
-# Lumina P0 规范集
+# Lumina 规范集（P0 + P1）
 
 本目录是 **规范驱动（spec-driven）** 的落点：一条 P0 功能一个目录，目录名 = 功能名（kebab-case），每个目录内 **5 份文档**。
 规范先于代码存在——实现前先改规范，实现后按「验收标准」逐条核对。
@@ -51,18 +51,20 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 
 | 目录 | 功能 | 验收编号 | 依赖 | 对应梯队项 |
 |---|---|---|---|---|
-| [`tag-schema/`](./tag-schema/SPEC.md) | 标签/颜色数据模型与迁移 | G1–G5 | 无 | 标签体系 |
-| [`tag-crud/`](./tag-crud/SPEC.md) | 标签增删改 + 照片打标/去标 | H1–H6 | P1-1 | 标签体系 |
-| [`dominant-color/`](./dominant-color/SPEC.md) | 主色提取与回填 | I1–I5 | P1-1 | 多维筛选 |
-| [`multi-filter/`](./multi-filter/SPEC.md) | 多维筛选查询 + 筛选面板 | J1–J6 | P1-1、P1-3 | 多维筛选 |
-| [`nightly-face-backfill/`](./nightly-face-backfill/SPEC.md) | 人脸聚类夜间补漏 | K1–K5 | 无（复用 P0-1 队列） | 夜间补漏 |
-| [`dedupe-operations/`](./dedupe-operations/SPEC.md) | 去重决策 + 撤销闭环 | L1–L6 | 无 | 去重闭环 |
-| [`dedupe-ui/`](./dedupe-ui/SPEC.md) | 去重前端流程与二次确认 | M1–M5 | P1-6 | 去重闭环 |
-| [`xmp-sidecar/`](./xmp-sidecar/SPEC.md) | XMP sidecar 写回（默认关） | N1–N7 | 无 | XMP sidecar |
+| [`tag-schema/`](./tag-schema/SPEC.md) | 既有标签表增量迁移 | G1–G6 | 无 | 标签体系 |
+| [`tag-crud/`](./tag-crud/SPEC.md) | 标签增删改 + 照片打标/去标 | H1–H7 | P1-1 | 标签体系 |
+| [`dominant-color/`](./dominant-color/SPEC.md) | 主色提取与可恢复回填 | I1–I6 | 无 | 多维筛选 |
+| [`multi-filter/`](./multi-filter/SPEC.md) | 多维筛选查询 + 筛选面板 | J1–J7 | P1-1、P1-2、P1-3、P1-6 | 多维筛选 |
+| [`nightly-face-backfill/`](./nightly-face-backfill/SPEC.md) | 人脸聚类夜间补漏 | K1–K6 | P0-1；联动 P0-2 | 夜间补漏 |
+| [`dedupe-operations/`](./dedupe-operations/SPEC.md) | 文件级/照片级去重与撤销 | L1–L8 | 无 | 去重闭环 |
+| [`dedupe-ui/`](./dedupe-ui/SPEC.md) | 去重前端流程与二次确认 | M1–M6 | P1-6 | 去重闭环 |
+| [`xmp-sidecar/`](./xmp-sidecar/SPEC.md) | XMP sidecar 写回（默认关） | N1–N9 | P1-1、P1-2 | XMP sidecar |
 
-**P1 建议顺序**：P1-1 → P1-2 → P1-3 → P1-4（标签链）；P1-6 → P1-7（去重链）；P1-5、P1-8 可并行插队。三条链互不依赖，可分别验收。
+**2026-12-03 深度评审修订顺序（仅文档）**：P1-6 产品语义 → P1-5 数据/队列模型 → P1-1 既有表迁移 → P1-4 查询契约 → P1-3 算法/状态机 → P1-8 XML/文件安全 → P1-2/P1-7 确认与测试闭环。
 
-⚠️ P1 全部为**草案**：README 的 P0 状态段不包含 P1；不要把 P1 当作已实现功能对外宣称。P1 里凡涉及用户数据的操作（P1-6 去重移除、P1-8 sidecar 写回）一律二次确认，见各自 SPEC 红线段。
+**实现顺序仍按迁移号**：P1-1（0006）→ P1-3（0007）→ P1-6（0008）→ P1-8（0009）；P1-2 接在 P1-1 后，P1-4 等 P1-6，P1-5 可在 P0-1 后独立实现。修订顺序不等于迁移执行顺序。
+
+⚠️ P1 全部为**草案（已按深度评审修订，待实现）**：README 的 P0 状态段不包含 P1；不要把 P1 当作已实现功能对外宣称。P1 里凡涉及用户数据的操作（P1-2 删除/去标、P1-6 去重移除/撤销、P1-8 开启/写回/导入）一律二次确认，见各自 SPEC 红线段。
 
 ---
 
@@ -73,10 +75,10 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | `0001`–`0003` | — | 已存在（init / scan_excludes / face_quality_rejected） | 已上线 |
 | `0004` | P0-1 | `idx_jobs_active`（部分唯一索引） | 已占用（2026-12-02 落地） |
 | `0005` | P0-6 | `idx_files_path_mtime`（**占位空迁移**：EXPLAIN 判定当前无需建索引，仅注册 `SCHEMA_VERSION=5`；建表语句注释保留） | 已占用（2026-12-03 V2 落地占位） |
-| `0006` | P1-1 | `tags` / `photo_tags` / `photos.color_bucket` | 已登记（P1-1 草案，未落地） |
-| `0007` | P1-3 | `photos.dominant_color`（如 G/I 决定用独立列） | 已登记（P1-3 草案，未落地） |
-| `0008` | P1-6 | `dedupe_actions`（撤销记录） | 已登记（P1-6 草案，未落地） |
-| `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已登记（P1-8 草案，未落地） |
+| `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加 `color` / `created_at` 与索引 | 已登记（草案，未落地） |
+| `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
+| `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + files/photos 移除标记 | 已登记（草案，未落地） |
+| `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已登记（草案，未落地） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
 
 ---

@@ -228,13 +228,19 @@ for (const dir of entries) {
 }
 
 // ---------- 6. 跨目录：迁移编号不得撞号 ----------
+// 只读取 TASKS 头部的「迁移编号占用」声明。
+// 任务正文可能引用 migrations/0001_init.sql 等既有文件，引用不代表占用该编号。
 
 const migrationOwners = new Map();
 for (const dir of entries) {
   const p = join(SPECS, dir, "TASKS.md");
   const text = readIfExists(p);
   if (!text) continue;
-  for (const m of text.matchAll(/\b(000\d)_/g)) {
+  const ownerLine = text.split(/\r?\n/).find((line) =>
+    /^\|\s*迁移编号占用\s*\|/i.test(line),
+  );
+  if (!ownerLine || /^\|\s*迁移编号占用\s*\|\s*\**无/i.test(ownerLine)) continue;
+  for (const m of ownerLine.matchAll(/\b(000\d)(?:_|\b)/g)) {
     const num = m[1];
     if (!migrationOwners.has(num)) migrationOwners.set(num, []);
     if (!migrationOwners.get(num).includes(dir)) migrationOwners.get(num).push(dir);

@@ -146,13 +146,22 @@ P0-2 起，原始错误串保留原文，另算一个 `errorKind` 供 UI 分组�
 |---|---|---|---|
 | `0004` | P0-1 | `idx_jobs_active`（部分唯一索引） | 已占用（2026-12-02 落地，`SCHEMA_VERSION=4`） |
 | `0005` | P0-6 | `idx_files_path_mtime` | 已占用（2026-12-03 占位空迁移，`SCHEMA_VERSION=5`） |
-| `0006` | P1-1 | `tags` / `photo_tags` | 已登记（P1-1 草案，未落地） |
-| `0007` | P1-3 | `photos.dominant_color` / `color_bucket` | 已登记（P1-3 草案，未落地） |
-| `0008` | P1-6 | `dedupe_actions` | 已登记（P1-6 草案，未落地） |
-| `0009` | P1-8 | `photos.xmp_synced_at` | 已登记（P1-8 草案，未落地） |
+| `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加列与索引 | 已登记（草案，未落地） |
+| `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
+| `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + 移除标记 | 已登记（草案，未落地） |
+| `0009` | P1-8 | `photos.xmp_synced_at` | 已登记（草案，未落地） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 里登记 | — |
 
 P1 扩展规范与 P0 共用本契约层：命名、错误、事件、连接并发、前端约定、验证命令、勾选规则一律引用本文，不在 P1 各目录重复定义。
+
+### 5.4 P1 专项约束（2026-12-03 深度评审修订）
+
+1. **既有表优先增量迁移**：`tags` / `photo_tags` 已由 0001 创建，P1-1 只加列/索引，禁止重复建表或重建表。
+2. **迁移原子性按迁移承诺**：0006–0009 各自的 DDL、加列、`user_version` 必须在单事务内；不得把含 `PRAGMA journal_mode=WAL` 的 0001 强行包进事务。
+3. **去重可见性统一**：P1-6 提供照片可见性 SQL；分页、年份、统计、OCR、语义、人物、P1-4 筛选必须复用。exact 操作 `files.id`，similar 操作 `photos.id`。
+4. **日期筛选语义**：`taken_from/taken_to` 只接受 `YYYY-MM-DD`，按 `substr(taken_at,1,10)` 包含两端比较，不混用时区转换。
+5. **删除操作二次确认**：删标签、批量去标、去重 apply/undo、XMP 开启/写回/导入均需服务端 `confirm=true`；取消/Esc/遮罩零调用。
+6. **新增依赖**：P1-8 候选 `quick-xml=0.39.4`、`atomicwrites=0.4.4` 均为 MIT；实现前完成依赖核查并更新 `THIRD_PARTY_NOTICES.md`，不允许绕过核查直接加入。
 
 新增迁移的固定动作，缺一不可：
 

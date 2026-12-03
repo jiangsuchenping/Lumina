@@ -3,133 +3,174 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P1-6 |
-| 状态 | 草案 |
-| 优先级 | P1（第一梯队，去重链后端） |
-| 依赖 | 无（复用 `duplicate_groups` / `similar_groups` 现有命令） |
-| 参考 | imgdd（感知哈希去重交互，只借鉴思路不抄代码）、digiKam（重复检测，GPL-2.0+） |
-| 影响模块 | `migrations/0008_dedupe_actions.sql`（新增）、`src-tauri/src/dedupe.rs`（新增）、`commands.rs`、`db.rs`、`lib.rs` |
-| 迁移编号 | 0008（已登记，未落地） |
-| 验收编号 | L1–L6 |
+| 状态 | 草案（2026-12-03 按深度评审修订，待实现） |
+| 优先级 | P1（去重链后端） |
+| 依赖 | 无；视图过滤规则后续由 P1-4 复用 |
+| 参考 | imgdd、digiKam（只借鉴交互与思路，不拷贝代码） |
+| 影响模块 | `migrations/0008_dedupe_actions.sql`、`src-tauri/src/dedupe.rs`、`db.rs`、`commands.rs`、`scanner.rs`、`ocr_store.rs`、`vector_store.rs`、`face_store.rs` |
+| 迁移编号 | 0008 |
+| 验收编号 | L1–L8 |
 
 ---
 
 ## 1. 问题与证据
 
-`commands.rs:2379-2505` 已有 `duplicate_groups`（按 content_hash 精确分组）与 `similar_groups`（按 pHash 汉明距离分组），前端也有入口，但**只有"列出分组"，没有"处理分组"**：
+`commands.rs::duplicate_groups_core` 返回的 `DuplicateGroup` 是**一个 `photoId` + 多个 `paths`**，不是多个照片：`photos.content_hash` 有 UNIQUE 约束，`scanner::index_one` 按 content_hash 复用同一 `photo_id`。`similar_groups_core` 则以一个代表 `photoId` 加多个 `SimilarMatch` 返回候选。
 
-- 用户看到 3 张重复照片，无法在应用内选「保留这张、移除其余」；
-- 即使移除了，也没有撤销通道——一旦误操作，用户只能靠重新扫描恢复，且无法恢复人工标签/归属；
-- `grep -rn 'archive_actions\|undo' src-tauri/src` 无匹配——ADR-006 规划的操作记录表从未落地。
+因此去重必须区分两种操作对象：
 
-现状的「移除」若被实现成删原图，会直接违反项目第一红线。本模块把「决策」定义为**只从索引移除**（标记文件为 excluded / 从 photos 软删除），原图永不删除、移动、改名。
+- **exact（完全相同）**：同一照片下的多个文件副本，操作粒度是 `files.id`；保留一个文件并隐藏其余副本。只有全部文件副本都被隐藏时，照片才从视图消失。
+- **similar（可能相似）**：不同 `photos.id`，操作粒度是照片；隐藏整张照片（含其索引数据），原图不动。
+
+现状只有分组展示，没有决策、撤销和统一视图过滤。本模块只改索引标记，绝不删除、移动、重命名原图。
 
 ## 2. 目标
 
-1. 提供 `dedupe_apply` 命令：输入 `groupId / keepPhotoId / removePhotoIds / confirm`，经二次确认后，把要移除的照片从**索引视图**中排除，原图不动。
-2. 提供 `dedupe_undo` 命令：输入 `actionId / confirm`，整批撤销移除，恢复到决策前状态。
-3. 提供 `dedupe_history` 命令：列出所有决策及撤销状态。
-4. 新增 `dedupe_actions` 表：记录每次决策的时间、保留 ID、移除 ID 列表、撤销状态——撤销只改这张表 + 恢复索引标记，不重新扫描原图。
-5. 二次确认双保险：前端弹窗 + 服务端 `confirm=true` 硬门槛；取消/Esc/点遮罩一律视为未确认。
+1. 提供 `dedupe_apply`：exact 按文件 ID 处理，similar 按照片 ID 处理；服务端强制 `confirm=true`。
+2. 提供 `dedupe_undo`：整批恢复，但不得恢复仍被另一条未撤销操作引用的目标。
+3. 提供 `dedupe_history`：返回操作及规范化目标列表，供前端展示与撤销。
+4. 新增 `dedupe_actions` / `dedupe_action_targets`，并给 `files` / `photos` 各增加 `dedupe_removed` 标记。
+5. 所有照片视图统一遵守可见性规则：照片级隐藏，或全部文件副本隐藏时不可见；主文件路径优先取未隐藏文件。
+6. 分组键稳定可复现：exact 使用 `exact:<content_hash>`；similar 使用 `similar:v1:<threshold>:<representative_photo_id>`。
 
 ## 3. 非目标
 
-- 不删除、移动、重命名任何原图文件（**第一红线**）。
-- 不做自动决策（「自动保留最大的那张」）——必须由用户选。
-- 不做跨设备的去重同步。
-- 不做相似照片的自动合并（similar_groups 只是候选展示）。
-- 不做物理磁盘空间回收——用户如需释放空间须自行管理文件，应用只提示。
-- 不做撤销的撤销（redo）。
+- 不删除、移动、重命名任何原图或 sidecar。
+- 不自动选择保留项。
+- 不做物理磁盘空间回收。
+- 不做 redo、跨设备同步或相似照片自动合并。
+- 不改 `duplicate_groups` / `similar_groups` 的既有分组语义，只扩展 exact 组返回文件 ID。
 
 ## 4. 用户故事
 
-- 我拍了 3 张一模一样的照片，想保留清晰度最高的那张，其余从应用视图里去掉，但文件本身我自行处理。
-- 我误移除了一组，希望能一键恢复，且恢复后原来的标签/人物归属都在。
-- 我移除时希望有明确的二次确认，告诉我"这只是从索引移除，不会删除你的原图"。
+- 我有 3 个字节完全相同的文件，想保留 1 个在应用里显示，其余只是不再参与索引视图；原文件我自己保管。
+- 我把相似照片误隐藏了，希望一键恢复，标签、人物归属和向量都还在。
+- 我希望确认弹窗明确说明“仅从索引移除，不删除原图”。
 
 ## 5. 设计
 
 ### 5.1 数据模型
 
-迁移 0008 新建 `dedupe_actions`：
+迁移 0008：
 
 ```sql
 CREATE TABLE IF NOT EXISTS dedupe_actions (
-  id            TEXT PRIMARY KEY,        -- ULID
-  group_hash    TEXT NOT NULL,           -- content_hash 或 pHash 组标识
-  kind          TEXT NOT NULL,           -- 'exact' | 'similar'
-  keep_photo_id TEXT NOT NULL,
-  removed_ids   TEXT NOT NULL,           -- JSON 数组字符串
-  created_at    TEXT NOT NULL,
-  undone_at     TEXT                     -- NULL = 未撤销
+  id           TEXT PRIMARY KEY,
+  group_key    TEXT NOT NULL,
+  kind         TEXT NOT NULL,          -- exact | similar
+  keep_kind    TEXT NOT NULL,          -- file | photo
+  keep_id      TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  undone_at    TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_dedupe_actions_undone ON dedupe_actions(undone_at);
+
+CREATE TABLE IF NOT EXISTS dedupe_action_targets (
+  action_id   TEXT NOT NULL REFERENCES dedupe_actions(id) ON DELETE CASCADE,
+  target_kind TEXT NOT NULL,           -- file | photo
+  target_id   TEXT NOT NULL,
+  PRIMARY KEY (action_id, target_kind, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dedupe_targets_active_target
+  ON dedupe_action_targets(target_kind, target_id);
 ```
 
-**索引移除方式（DESIGN 定稿）**：不删 `photos` 行（会连带删 faces/embeddings，无法无损撤销），而是加 `photos.dedupe_removed INTEGER NOT NULL DEFAULT 0` 列（在 0008 里 ALTER 加，用 `table_has_column` 守卫）。`list_photos_page` / 年份尺 / 搜索 / 人物相册统一加 `WHERE dedupe_removed=0` 过滤。撤销即 `UPDATE photos SET dedupe_removed=0`——标签、人物归属、向量全部保留。
+加列（Rust 守卫内执行）：
+
+```sql
+ALTER TABLE files ADD COLUMN dedupe_removed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE photos ADD COLUMN dedupe_removed INTEGER NOT NULL DEFAULT 0;
+```
+
+`duplicate_groups` 增加 `files: Vec<DuplicateFile>`，保留原 `paths` 字段兼容前端：
+
+```rust
+pub struct DuplicateFile { pub file_id: String, pub path: String }
+```
 
 ### 5.2 接口
 
-- `dedupe_apply({ groupHash, kind, keepPhotoId, removePhotoIds, confirm })` → `{ actionId, removed }`
-- `dedupe_undo({ actionId, confirm })` → `{ restored }`
+- `dedupe_apply(DedupeApplyInput)` → `DedupeApplyResult`
+- `dedupe_undo(DedupeUndoInput)` → `DedupeUndoResult`
 - `dedupe_history()` → `DedupeAction[]`
+
+exact 输入使用 `keepFileId` / `removeFileIds`；similar 输入使用 `keepPhotoId` / `removePhotoIds`。禁止混用。
 
 ### 5.3 流程
 
-**apply**：`confirm` 校验 → 校验 removePhotoIds 都属该组且不含 keepPhotoId → 事务：`UPDATE photos SET dedupe_removed=1 WHERE id IN (...)` + `INSERT dedupe_actions` → 返回。
+**apply**：确认 → 校验 kind 与字段 → 校验保留项存在且属于该组 → 校验移除项属于该组、去重、不含保留项 → 拒绝与任何未撤销 action 重叠的目标 → 事务内写标记、action、targets → 提交。
 
-**undo**：`confirm` 校验 → 查 action 且 `undone_at IS NULL` → 事务：`UPDATE photos SET dedupe_removed=0 WHERE id IN (removed_ids)` + `UPDATE dedupe_actions SET undone_at=now` → 返回 restored 数。
+**undo**：确认 → 查 action 且未撤销 → 对每个目标检查是否仍被其他未撤销 action 引用 → 仅清除无其他引用的标记 → 写 `undone_at` → 提交。即便未来出现重叠数据，也不会错误恢复。
+
+**可见性规则**：统一 SQL 片段由 `dedupe.rs` 提供，所有视图复用：
+
+```sql
+p.dedupe_removed = 0
+AND (
+  NOT EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id)
+  OR EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id AND f.dedupe_removed = 0)
+)
+```
+
+主文件路径子查询必须加 `f.dedupe_removed=0`，优先 `role='primary'`，再回退到首个可见文件。
 
 ### 5.4 错误处理
 
 | 场景 | 处置 |
 |---|---|
-| confirm != true | `Err("移除照片需二次确认")`，DB 不变 |
-| removePhotoIds 含 keepPhotoId | `Err("保留的照片不能同时移除")` |
-| 某 photoId 不在该组 | `Err("有照片不属于该分组")`，整批回滚 |
+| confirm != true | `Err("移除照片需二次确认")` 或 `Err("撤销移除需二次确认")`，DB 不变 |
+| kind 与字段不匹配 | `Err("去重参数与类型不匹配")` |
+| 保留项同时被移除 | `Err("保留的文件不能同时移除")` / `Err("保留的照片不能同时移除")` |
+| 目标不属于该组 | `Err("有目标不属于该分组")`，整批回滚 |
+| 与未撤销操作重叠 | `Err("所选目标已在另一条未撤销操作中")` |
 | action 已撤销 | `Err("该操作已撤销")` |
-| 组不存在 | `Err("分组不存在或已变化")` |
 
 ## 6. 红线与约束
 
-- **第一红线（最高）**：原图永不移动/重命名/删除。`dedupe_apply` 只改 `photos.dedupe_removed` 标记，**绝不碰文件**。文案必须明说「仅从索引移除，不删除原图」。
-- **二次确认（用户强约束）**：apply 与 undo 都要 `confirm=true` 兜底 + 前端弹窗；取消/Esc/遮罩视为未确认，不改状态。
-- 索引可抛弃：撤销不依赖重建索引（标记位恢复即可），标签/归属/向量保留。
-- 迁移遵守 `CONVENTIONS.md` §5：加列守卫、禁止重建表。
+- 原图永不移动、重命名、删除；本模块不调用任何文件写 API。
+- apply 与 undo 均需前端弹窗 + 服务端 `confirm=true`；取消/Esc/遮罩视为未确认。
+- 只改衍生索引；撤销不重建向量、OCR、人脸或标签。
+- 迁移禁止重建表；加列用 `table_has_column` 守卫。
 - 不引入新依赖。
 
 ## 7. 验收标准
 
 | 编号 | 标准 | 判定方式 |
 |---|---|---|
-| L1 | `dedupe_apply(confirm=false)` 被拒，`photos` 标记与 actions 表均不变 | 单测：`dedupe_apply_requires_confirm` |
-| L2 | `dedupe_apply(confirm=true)` 后，移除项 `dedupe_removed=1`，原图文件仍存在且内容 SHA256 不变 | 单测（临时库 + 真文件）：`dedupe_apply_never_touches_files` |
-| L3 | `dedupe_undo(confirm=true)` 后，所有移除项 `dedupe_removed=0`，标签/人物归属/向量完好 | 单测：`dedupe_undo_restores_everything` |
-| L4 | `dedupe_undo(confirm=false)` 被拒；已撤销的 action 再次撤销被拒 | 单测：`dedupe_undo_requires_confirm_and_is_once` |
-| L5 | 移除后 `list_photos_page` / 搜索 / 年份尺都不再返回移除项；撤销后恢复 | 单测：`dedupe_removed_hidden_from_all_views` |
-| L6 | 契约键名双向校验（Rust serde + 前端 TS interface） | `tests/contract.test.mjs` + `hardening.rs` |
+| L1 | apply/undo 未确认均被拒，标记与 action 表无变化 | `dedupe_apply_requires_confirm`、`dedupe_undo_requires_confirm` |
+| L2 | exact 隐藏 2/3 文件后照片仍可见，主路径切换到保留文件；原图 SHA256 不变 | `dedupe_exact_partial_keep_photo_visible` |
+| L3 | exact 隐藏全部文件后照片从所有视图消失；undo 后全部恢复 | `dedupe_exact_all_files_hides_photo` |
+| L4 | similar 按照片隐藏，标签/归属/向量保留，undo 完整恢复 | `dedupe_similar_undo_restores_everything` |
+| L5 | 已撤销 action 再次 undo 被拒；与活跃 action 重叠的 apply 被拒 | `dedupe_rejects_overlap_and_double_undo` |
+| L6 | 分页/年份/统计/OCR/语义/人物视图均遵守可见性规则 | `dedupe_removed_hidden_from_all_views` |
+| L7 | exact 造数通过真实扫描生成同 hash 多文件，不手工插入重复 content_hash | `duplicate_groups_exact_fixture_uses_scanner` |
+| L8 | Rust serde 与前端 TS interface 键名双向一致 | `tests/contract.test.mjs` + `hardening.rs` |
 
 ## 8. 测试计划
 
-- 内存库跑到 v8，造 3 张同 content_hash 照片 + 2 张相似 pHash 照片。
-- 单测 L1–L6；L2 额外用临时目录真实图片文件校验 SHA256 前后一致。
+- 临时目录生成 3 个字节相同 PNG，用真实 `scanner::index_one` 入库，断言同一 photoId、3 个 fileId。
+- similar 使用不同内容、pHash 距离 ≤ 阈值的真实图片。
+- 所有用例使用内存库/临时库；L2/L3 记录原图 SHA256 前后值。
 - 不碰真实库、不碰用户原图。
 
 ## 9. 任务拆分
 
-1. `migrations/0008_dedupe_actions.sql`（建表 + 加 `dedupe_removed` 列语句单列）。
-2. `db.rs`：`MIGRATION_0008` + 分支 + 加列守卫 + `SCHEMA_VERSION=8`。
-3. `dedupe.rs`：`DedupeAction` 结构 + apply/undo/history core + 校验。
-4. `commands.rs`：3 命令 + 注册；`list_photos_page` / 搜索 / 年份尺加 `dedupe_removed=0` 过滤。
-5. 单测 L1–L6 + 契约 + 全量回归。
+1. 迁移 0008 + db.rs 分支/守卫/版本。
+2. 扩展 `DuplicateGroup.files` 与契约快照。
+3. `dedupe.rs`：类型、分组校验、apply/undo/history、重叠保护。
+4. 统一可见性 SQL 并接入全部视图。
+5. 命令封装与注册。
+6. L1–L8 测试、契约与全量回归。
 
 ## 10. 风险与回滚
 
 | 风险 | 应对 |
 |---|---|
-| **误删原图** | 硬编码：本模块无任何文件删除/移动 API 调用；L2 单测用 SHA256 钉死 |
-| 误移除不可恢复 | 撤销只改标记位，标签/归属/向量全留；apply 必须 confirm |
-| 视图过滤遗漏（某处仍显示移除项） | L5 覆盖所有视图；新增视图时必须加 `dedupe_removed=0`，写进 CONVENTIONS 提醒 |
-| 撤销后与原扫描冲突 | 标记位幂等；扫描按 content_hash 去重不重建行 |
-| 迁移加列与旧版本 exe 共存 | 旧 exe 不认识 `dedupe_removed`，会显示全部照片——可接受（降级为无去重） |
-| 回滚 | 删迁移、回退 SCHEMA_VERSION；已写入的标记位留在库中不影响旧版本 |
+| 把 exact 当照片级操作 | L2/L3/L7 钉死文件粒度；代码评审检查 UNIQUE 约束 |
+| 撤销误恢复其他操作隐藏的目标 | apply 拒绝重叠 + undo 二次引用检查 |
+| 视图遗漏过滤 | 统一 SQL 片段，L6 逐视图断言 |
+| 主文件指向已隐藏副本 | 路径子查询过滤 `dedupe_removed=0` |
+| 迁移失败 | 0008 DDL、加列、版本号在同一事务内，失败回滚 |
+| 回滚 | 保留迁移文件；旧版本忽略新列/表，不影响原图 |
 
-**已知限制**：撤销只在当前索引库有效——如果用户随后清空/重建索引库，操作记录随之丢失（与原图无关，原图始终完好）。这是可抛弃索引模型的固有取舍，UI 需提示「建议在处理前导出操作记录」（导出属后续迭代）。
+**已知限制**：操作历史属于可抛弃索引；清空索引库后历史丢失，但原图始终完好。exact 只隐藏文件副本，不改变 `photos.content_hash` 身份模型。

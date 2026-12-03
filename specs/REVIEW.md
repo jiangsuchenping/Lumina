@@ -203,3 +203,32 @@ virtual-scroll-and-paging）
 
 **未做**：本轮只修规范文档与校验脚本，**没有写任何业务代码**。S2 的 `face_enabled` 门控、S3 的窗口关闭调用都属于"规范已定稿、实现待执行"，对应任务的复选框仍为未勾选状态，等按 TASKS 实施时再逐项勾掉并补验证证据。
 
+---
+
+## 七、P1 第一梯队深度评审与修订记录（2026-12-03）
+
+### 7.1 阻断级发现
+
+| 编号 | 问题 | 修订结果 |
+|---|---|---|
+| P1-B1 | exact 去重把 `DuplicateGroup` 当多 photo，撞 `photos.content_hash UNIQUE` | 改为 exact 操作 `files.id`，similar 操作 `photos.id`；新增 action_targets 与重叠保护 |
+| P1-B2 | 筛选引用不存在的 `photos.camera_make/model/lens_model` | 全部改为 `JOIN metadata`，options 补相机组合与镜头聚合 |
+| P1-B3 | 人脸补漏使用不存在的 cluster_id/face_clusters/feature_blob | 改用 `faces.vector`、`persons.centroids/is_locked`、`face_person(source)` |
+| P1-B4 | 一脸一任务撞 `(kind,photo_id)` 唯一键，runner 仍走主文件推理 | 每照片一条 FaceBackfill 任务 + payload cursor；runner 在主文件查询前分派 |
+| P1-B5 | XMP 手写解析无法保留未知字段，直接写文件会截断 | 引入 quick-xml 事件树 + atomicwrites；未知节点保留、备份、故障注入测试 |
+| P1-B6 | 低优先级 50 与 `priority DESC` 相反；cancel_pending 永久 cancelled | priority=1；FaceBackfill 专用取消/续跑结算 |
+| P1-B7 | 主色硬除 1024，且 RGB 均值不能保证 70% 绿归绿 | 改 4bit 直方图主簇，除数用实际像素数，补横竖非正方形测试 |
+| P1-B8 | 标签表其实已存在，原规范重复建表 | 0006 改为既有表增量加列/索引，补事务回滚测试 |
+| P1-B9 | 批量去标无确认；回填无状态机/终止条件 | 去标加 confirm；主色回填改 items 状态机 + remaining + attempts |
+| P1-B10 | 真机测试假设存在临时 profile 启动能力 | 删除该假设；GUI 用例明确留用户，不以构建/后端测试替代 |
+
+### 7.2 修订顺序
+
+按依赖与风险顺序完成：P1-6 → P1-5 → P1-1 → P1-4 → P1-3 → P1-8 → P1-2/P1-7。实现顺序仍按迁移号 0006→0009，避免跳号。
+
+### 7.3 本轮边界
+
+- 只修订规范文档，没有写业务代码、没有迁移真实库、没有生成或伪造任何运行证据。
+- 新依赖仅完成许可证/MSRV 初查，实现前仍须走项目依赖核查表并更新 NOTICE。
+- 所有 P1 TASKS 保持未勾选；`check-specs` 通过只代表结构自洽，不代表功能已实现或已验收。
+

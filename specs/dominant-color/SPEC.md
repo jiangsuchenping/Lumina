@@ -3,120 +3,138 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P1-3 |
-| 状态 | 草案 |
-| 优先级 | P1（第一梯队，多维筛选前置） |
-| 依赖 | P1-1（`photos.color_bucket` 列） |
-| 参考 | PhotoPrism（主色筛选，只借鉴思路不抄代码，AGPL-3.0） |
-| 影响模块 | `migrations/0007_dominant_color.sql`、`src-tauri/src/dominant_color.rs`（新增）、`src-tauri/src/commands.rs` |
-| 迁移编号 | 0007（已登记，未落地） |
-| 验收编号 | I1–I5 |
+| 状态 | 草案（2026-12-03 按深度评审修订，待实现） |
+| 优先级 | P1（多维筛选前置） |
+| 依赖 | 无；0007 独立于 P1-1 |
+| 参考 | PhotoPrism（主色筛选思路，不拷贝代码） |
+| 影响模块 | `migrations/0007_dominant_color.sql`、`src-tauri/src/dominant_color.rs`（新增）、`db.rs`、`commands.rs`、`scanner.rs`、`lib.rs` |
+| 迁移编号 | 0007 |
+| 验收编号 | I1–I6 |
 
 ---
 
 ## 1. 问题与证据
 
-`grep -nE 'color|palette' src-tauri/src/scanner.rs` 无匹配：`image` crate 已在缩略图生成路径中解码图片（`Thumbnailer` trait），但**只输出缩略图文件，不提取任何颜色信息**。
+当前没有主色列或回填状态机。P1-4 需要稳定色桶，但原草案有两个问题：`image::resize(32,32)` 保持宽高比，非正方形图并非 1024 像素；简单 RGB 均值也不能保证“70% 绿 + 30% 蓝”归 green。
 
-P1-1 预留了 `photos.color_bucket` 空列，但没人回填；P1-4 的多维筛选若支持「按主色筛选」，需要一个稳定、可索引、可解释的颜色维度。
-
-证据：现有 `scanner.rs::ensure_thumb` 已把图片解码为 `DynamicImage`（`image` crate），主色提取可复用这一次解码，无需二次读盘。
+本模块改为**缩略图直方图主色**：先按比例缩到最长边 32，再量化 RGB 统计占比最高的颜色簇。
 
 ## 2. 目标
 
-1. 定义 8 个粗粒度色桶：`red / orange / yellow / green / cyan / blue / purple / monochrome`（含灰阶/黑白），写入 `photos.color_bucket`。
-2. 用 HSL 色彩空间做归类：低饱和度（S < 0.15）归 `monochrome`，其余按色相 H 均分 7 段。
-3. 提供回填命令 `backfill_colors`：扫描已有照片，从缩略图（优先）或原图提取主色，低优先级、可中断、可断点续跑（复用 P0-1 队列或独立游标）。
-4. 增量扫描时顺带提取：新照片在 `ensure_thumb` 路径上算出 color_bucket，不额外读盘。
-5. 迁移 0007 加 `photos.dominant_color TEXT` 列（存 `#RRGGBB` 精确值，`color_bucket` 存粗桶），满足 `CONVENTIONS.md` §5 幂等约定。
+1. 定义 8 色桶：`red/orange/yellow/green/cyan/blue/purple/monochrome`。
+2. 计算 `#RRGGBB` 主色与色桶，算法版本 `color-v1`。
+3. 0007 增加 `photos.dominant_color/color_bucket/color_version`，并建回填状态表。
+4. 新扫描照片增量写主色；已有照片通过可取消、可续跑、有终止条件的回填命令处理。
+5. 失败项持久化，不重复无限重试；`remaining` 提供明确进度。
 
 ## 3. 非目标
 
-- 不做调色板（palette）提取或颜色聚类（k-means）——只要一个主色。
-- 不做按主色的语义搜索（那是 CLIP 的事）。
+- 不做调色板、k-means、主体分割或语义颜色搜索。
 - 不做颜色筛选 UI（P1-4）。
-- 不写 XMP（P1-8）。
-- 不改缩略图生成逻辑本身（只在同一次解码里多算一个值）。
-- 不动原图。
+- 不写 XMP、不改原图。
+- 不引入新依赖。
 
 ## 4. 用户故事
 
-- 我想找「那张蓝调的海边照片」，按颜色筛比按文件名/年份快。
-- 我库里有 266 张老照片，希望一次性回填主色，不用重新扫描原图。
-- 我新加的照片希望能自动有主色，不需要手动触发回填。
+- 我新加的照片自动带主色。
+- 老照片可以分批回填，取消后下次继续。
+- 混合色图按占比归类，不被简单平均色误导。
 
 ## 5. 设计
 
 ### 5.1 数据模型
 
-迁移 0007：`ALTER TABLE photos ADD COLUMN dominant_color TEXT`（`NULL` 允许）。`color_bucket` 来自 P1-1 的 0006。两列分工：
+0007：
 
-| 列 | 含义 | 写入方 |
-|---|---|---|
-| `dominant_color` | `#RRGGBB` 精确主色 | 本模块 |
-| `color_bucket` | 8 色桶枚举 | 本模块 |
+```sql
+ALTER TABLE photos ADD COLUMN dominant_color TEXT;
+ALTER TABLE photos ADD COLUMN color_bucket TEXT;
+ALTER TABLE photos ADD COLUMN color_version TEXT;
+
+CREATE TABLE IF NOT EXISTS color_backfill_state (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  cancelled INTEGER NOT NULL DEFAULT 0,
+  last_run_at TEXT
+);
+CREATE TABLE IF NOT EXISTS color_backfill_items (
+  photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,              -- pending|done|skipped|failed
+  attempts INTEGER NOT NULL DEFAULT 0,
+  error_msg TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_color_backfill_status ON color_backfill_items(status,photo_id);
+INSERT OR IGNORE INTO color_backfill_state(id,cancelled) VALUES(1,0);
+```
+
+加列由 `table_has_column` 守卫；DDL、加列、版本号在 0007 事务内。
 
 ### 5.2 接口
 
-- `backfill_colors({ limit?: number })` → `ColorBackfillResult { processed, skipped, failed }`（async）
-- `color_report()` → `{ total, withColor, byBucket: Record<string, number> }`（sync，诊断用）
-- 增量路径：`ensure_thumb` 内部调用 `dominant_color::from_dynamic_image(&img)`（非命令）
+- `backfill_colors({ limit?, retryFailed? })` → `ColorBackfillResult`
+- `cancel_color_backfill()` → `{ cancelled: boolean }`
+- `color_report()` → `ColorReport`
 
 ### 5.3 流程
 
-**增量**：`index_one` → `ensure_thumb` 解码 `DynamicImage` → 同时 `dominant_color::from_dynamic_image` → `UPDATE photos SET dominant_color=?, color_bucket=? WHERE id=?`。
+**初始化**：首次回填把 `dominant_color IS NULL` 的照片插入 items（pending）。
 
-**回填**：`backfill_colors` → 查 `SELECT ... FROM photos WHERE dominant_color IS NULL LIMIT ?` → 对每张：优先读缩略图文件（若存在且能解码）→ 否则读原图 → 算主色 → 写两列 → 下一条。失败累计 `failed`，不中断整批。
+**批处理**：选 pending，或 retryFailed=true 时选 attempts<3 的 failed；按 photo_id 排序，逐张读缩略图（优先）或原图；写两列与 version；更新 item 状态/attempts/error。每张前检查取消标志。
+
+**终止条件**：没有 pending 且没有符合重试条件的 failed。`remaining` 返回 pending + 可重试 failed 数量；skipped/failed 终态不阻塞其他照片。
+
+**增量**：缩略图生成成功后读取缩略图算主色；缩略图失败则读原图；两条都失败不影响照片入库，只不写颜色。
 
 ### 5.4 错误处理
 
 | 场景 | 处置 |
 |---|---|
-| 缩略图损坏 | 降级读原图；仍失败记 `failed`，跳过 |
-| 原图不存在（`is_missing`） | 记 `skipped`，不改列 |
-| 图片无法解码 | 记 `failed`，`error_msg` 截断 500 入库（如用队列） |
-| color_bucket 枚举之外 | 不会出现（算法封闭输出） |
+| 原图 missing | item=skipped |
+| 缩略图损坏 | 回退原图 |
+| 两路解码失败 | item=failed，error_msg 截断 500 |
+| 取消 | 当前张处理完后停止，返回 cancelled=true |
+| 非正 limit | Err |
 
 ## 6. 红线与约束
 
-- 遵守 `CONVENTIONS.md` §5：加列用 `table_has_column` 守卫；禁止重建表。
-- 回填只写 `photos` 的两列，**不碰原图**（红线 1）。
-- 索引可抛弃：主色可从缩略图/原图重算，删列后能重建（红线 2）。
-- 不引入新依赖：`image` crate 已在依赖中（`to_rgb8` / `resize` 已可用），HSL 换算自己写约 30 行（避免引入 `palette` crate，需走依赖核查）。
-- 源图读取走现有只读路径，不写 mtime。
+- 只读原图，只写索引。
+- 回填状态可抛弃；删库后可从原图重算。
+- 不引入新依赖。
+- 取消不是删除：pending/failed 状态保留。
 
 ## 7. 验收标准
 
 | 编号 | 标准 | 判定方式 |
 |---|---|---|
-| I1 | 迁移 0007 加 `dominant_color` 列，幂等可重复执行，v6→v7 数据不丢 | 单测：`migration_0007_from_v6_adds_dominant_color` |
-| I2 | 纯色图（红/蓝/灰）主色归类正确：`#FF0000→red`、`#0000FF→blue`、灰阶→`monochrome` | 单测：`dominant_color_classifies_pure_colors` |
-| I3 | 混合色图（70% 绿 + 30% 蓝）主色为 `green` | 单测：`dominant_color_weighted_by_pixels` |
-| I4 | 回填跳过 missing/损坏照片，`processed+skipped+failed` = 扫描总数 | 单测：`backfill_colors_counts_every_photo` |
-| I5 | 266 张真实库回填 100% 覆盖，P95 单张 < 30ms（缩略图路径） | 临时库真实扫描 + `perf-report.py` 聚合 |
+| I1 | v6→v7 加 3 列、2 状态表，幂等且数据不丢 | `migration_0007_from_v6_adds_color_schema` |
+| I2 | 纯红/蓝/灰/近黑/近白分类正确 | `dominant_color_classifies_pure_colors` |
+| I3 | 70% 绿+30% 蓝归 green；非正方形图除数正确 | `dominant_color_histogram_and_aspect_ratio` |
+| I4 | 20 张（18 正常+1 missing+1 损坏）计数和=20，重复调用不重做成功项 | `backfill_colors_counts_every_photo` |
+| I5 | 取消后 pending 保留，再次调用从剩余项继续；remaining 最终归零 | `backfill_colors_cancel_and_resume` |
+| I6 | 临时库真实扫描 20 张，主色覆盖率 100%，单张 P95 <30ms | `perf_e2e.rs` + `perf-report.py` |
 
 ## 8. 测试计划
 
-- 内存库造纯色/混合色 PNG（用 `image` crate 的 `RgbImage::from_pixel`，如 `clip_e2e.rs` 的造图写法），直接调 `from_dynamic_image` 测 I2/I3。
-- 临时库造 20 张图跑 `backfill_colors`，验证 I4/I5。
-- `perf-report.py` 聚合真实 `index_one` 埋点的 P95（现有 P95 基线 77ms，主色提取增量应 < 30ms）。
+- 纯函数用 64×64、1024×768、768×1024 图片。
+- 回填用临时库 20 张真实 PNG，含 missing/损坏各 1。
+- 性能证据来自真实扫描日志，不用合成数据。
 
 ## 9. 任务拆分
 
-1. `migrations/0007_dominant_color.sql`（加列语句单列，守卫在 db.rs）。
-2. `db.rs`：`MIGRATION_0007` + `run_migrations` 分支 + `SCHEMA_VERSION=7` + 加列守卫。
-3. `dominant_color.rs`：`from_dynamic_image`（HSL 换算 + 8 桶归类）+ `ColorBackfillResult` / `ColorReport`。
-4. `commands.rs`：`backfill_colors`（async）+ `color_report`（sync）+ 注册。
-5. `scanner.rs::index_one`：在 `ensure_thumb` 后写入两列（增量）。
-6. 单测 I1–I4 + 临时库实测 I5 + 全量回归。
+1. 0007 迁移与 I1。
+2. 直方图算法与 I2/I3。
+3. 回填状态机、命令与 I4/I5。
+4. scanner 增量接入与 I6。
+5. 契约与全量回归。
 
 ## 10. 风险与回滚
 
 | 风险 | 应对 |
 |---|---|
-| HSL 换算浮点边界（H=360 vs H=0） | 归一化到 `[0,360)`，`H==360` 视作 0；单测钉边界 |
-| 主色算法受压缩噪声影响 | 先缩到 32×32 再做像素统计，抑制噪声；色桶是粗粒度，容错高 |
-| 回填期间用户删图 | 逐张查存在性，缺失记 `skipped`；不中断整批 |
-| 回填与原图扫描并发写同一列 | 两处都写相同值（幂等），不冲突；SQLite 写锁串行化 |
-| 回滚 | 迁移只加列，删除 0007 文件、回退 `SCHEMA_VERSION`；已填值留在库中不影响旧版本 |
+| resize 后像素数不是 1024 | 使用实际 `width*height`，测试非正方形 |
+| 平均色误判 | 4bit/通道直方图取占比最高簇 |
+| 回填无限循环 | items 状态机 + attempts 上限 + remaining |
+| 取消无效 | 每张前检查，状态持久化 |
+| 回滚 | 保留迁移；已填颜色可重算 |
 
-**已知限制**：主色基于整图统计，不做主体分割——大面积背景（如纯白天空）会主导结果。这是「主色」不是「主体色」，筛选结果用于粗定位，不保证语义准确。
+**已知限制**：主色是整图统计，不是主体色；大面积背景可能主导结果。
