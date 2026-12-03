@@ -6,9 +6,9 @@
 //!
 //! 契约见 specs/task-queue-and-resume/CONTRACT.md。
 
-use crate::model_registry::{CLIP_MODEL_VERSION, OCR_ENGINE_VERSION};
+use crate::model_registry::{CLIP_MODEL_VERSION, FACE_ENGINE_VERSION, OCR_ENGINE_VERSION};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 单次入队分批大小：避免 10 万行一次性插入产生长事务与大 WAL。
 const BATCH_SIZE: usize = 200;
@@ -22,6 +22,8 @@ pub enum JobKind {
     Embed,
     Ocr,
     Face,
+    /// P1-5：人脸聚类夜间补漏（空闲补挂，不加载人脸模型）。
+    FaceBackfill,
 }
 
 impl JobKind {
@@ -30,6 +32,7 @@ impl JobKind {
             JobKind::Embed => "embed",
             JobKind::Ocr => "ocr",
             JobKind::Face => "face",
+            JobKind::FaceBackfill => "face_backfill",
         }
     }
 
@@ -38,7 +41,16 @@ impl JobKind {
             "embed" => Ok(JobKind::Embed),
             "ocr" => Ok(JobKind::Ocr),
             "face" => Ok(JobKind::Face),
+            "face_backfill" => Ok(JobKind::FaceBackfill),
             _ => Err(format!("未知任务类型: {}", s)),
+        }
+    }
+
+    /// 优先级（K1c）：普通任务 5、补漏 1——`ORDER BY priority DESC` 下普通任务先被 claim。
+    pub fn priority(self) -> i64 {
+        match self {
+            JobKind::Embed | JobKind::Ocr | JobKind::Face => 5,
+            JobKind::FaceBackfill => 1,
         }
     }
 }
@@ -83,18 +95,81 @@ pub struct FailureRow {
     pub finished_at: String,
 }
 
-/// 状态栏徽标计数（契约 §2.1）。`total` 必须等于三个 kind 之和。
+/// 状态栏徽标计数（契约 §2.1）。`total` 必须等于各 kind 之和。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FailureCounts {
     pub embed: i64,
     pub ocr: i64,
     pub face: i64,
+    /// P1-5：人脸补漏失败计数（P0-2 契约扩展）。
+    pub face_backfill: i64,
     pub total: i64,
 }
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+fn backfill_task_default() -> String {
+    "face_backfill".to_string()
+}
+fn backfill_version_default() -> i64 {
+    1
+}
+
+/// P1-5 补漏任务负载：`{"task","version","faceEngineVersion","cursor"}`
+/// （SPEC §5.1 的 task/version/cursor + DESIGN §3.2 的引擎版本，二者取并集）。
+/// 引擎版本不符时丢弃 cursor 从 0 重算（换模型必须重对齐）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillPayload {
+    #[serde(default = "backfill_task_default")]
+    pub task: String,
+    #[serde(default = "backfill_version_default")]
+    pub version: i64,
+    #[serde(default)]
+    pub face_engine_version: String,
+    #[serde(default)]
+    pub cursor: i64,
+}
+
+impl BackfillPayload {
+    pub fn new_default() -> Self {
+        Self {
+            task: backfill_task_default(),
+            version: backfill_version_default(),
+            face_engine_version: FACE_ENGINE_VERSION.to_string(),
+            cursor: 0,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+/// 解析补漏负载；损坏时返回契约错误文案（CONTRACT §3）。
+pub fn parse_backfill_payload(payload: &str) -> Result<BackfillPayload, String> {
+    serde_json::from_str(payload).map_err(|e| format!("任务负载损坏: {}", e))
+}
+
+/// P1-5 取消/中断语义（SPEC §5.4）：running 的补漏任务回 pending 并保存 cursor，
+/// `attempts` 不变、`priority` 不变；其余 pending 补漏任务不动。
+pub fn reschedule_interrupted(
+    conn: &Connection,
+    id: &str,
+    payload: &BackfillPayload,
+) -> Result<(), String> {
+    retry(|| {
+        conn.execute(
+            "UPDATE jobs SET status='pending', started_at=NULL, finished_at=NULL,
+                    payload_json=?2, error_msg=NULL
+             WHERE id=?1 AND status='running'",
+            params![id, payload.to_json()],
+        )
+    })?;
+    Ok(())
 }
 
 /// 队列写操作的统一重试入口（P0-3）。闭包会被多次调用，只做单条 SQL，
@@ -128,6 +203,9 @@ pub fn enqueue_missing(conn: &Connection, kind: JobKind) -> Result<usize, String
             JobKind::Embed => enqueue_embed_batch(conn)?,
             JobKind::Ocr => enqueue_ocr_batch(conn)?,
             JobKind::Face => enqueue_face_batch(conn)?,
+            // P1-5（K1b）：补漏任务绝不自动补齐——只允许手动 run_face_backfill 入队，
+            // 否则启动/增量对账会静默触发补漏（设计红线）。
+            JobKind::FaceBackfill => return Ok(0),
         };
         total += n;
         if n < BATCH_SIZE || total >= MAX_PER_CALL {
@@ -189,6 +267,54 @@ fn enqueue_face_batch(conn: &Connection) -> Result<usize, String> {
             params![now, BATCH_SIZE as i64],
         )
     })
+}
+
+/// P1-5：手动补漏入队（K1）。
+///
+/// 条件（SPEC §3.1）：存在当前人脸引擎版本的候选脸、尚未有任何归属、
+/// 不属于 P1-6 去重隐藏照片。`NOT EXISTS active 补漏任务` + `(kind, photo_id)`
+/// 唯一键共同防重复——同一张照片连入两次只有 1 条活跃任务（K1b）。
+/// 返回本次新入队照片数（= 命中数，SPEC §5.4 手动触发返回值）。
+pub fn enqueue_backfill(conn: &Connection, limit: i64) -> Result<usize, String> {
+    let now = now_iso();
+    let n = retry(|| {
+        conn.execute(
+            "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at, payload_json)
+             SELECT lower(hex(randomblob(16))), 'face_backfill', p.id, 1, 'pending', 0, ?1, ?2
+             FROM photos p
+             WHERE p.dedupe_removed = 0
+               AND EXISTS (SELECT 1 FROM faces f
+                           WHERE f.photo_id = p.id AND f.model_version = ?3
+                             AND f.quality_rejected = 0
+                             AND COALESCE(f.is_excluded, 0) = 0
+                             AND NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.id))
+               AND NOT EXISTS (SELECT 1 FROM jobs j
+                               WHERE j.kind='face_backfill' AND j.photo_id=p.id
+                                 AND j.status IN ('pending','running'))
+             LIMIT ?4",
+            params![now, BackfillPayload::new_default().to_json(), FACE_ENGINE_VERSION, limit],
+        )
+    })
+    .map_err(|e| format!("补漏入队失败: {}", e))?;
+    Ok(n)
+}
+
+/// P1-5（CONTRACT §2 BackfillStatus.candidateFaces）：候选**脸**总数。
+/// 谓词与 `enqueue_backfill` 完全一致（当前引擎版本、非低质、未排除、无归属、
+/// 非去重隐藏照片），只 COUNT 不写库——供 run 返回值与状态查询。
+pub fn count_backfill_candidates(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM faces f
+         JOIN photos p ON p.id = f.photo_id
+         WHERE p.dedupe_removed = 0
+           AND f.model_version = ?1
+           AND f.quality_rejected = 0
+           AND COALESCE(f.is_excluded, 0) = 0
+           AND NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.id)",
+        params![FACE_ENGINE_VERSION],
+        |r| r.get::<_, i64>(0),
+    )
+    .map_err(|e| format!("统计候选脸失败: {}", e))
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +468,13 @@ pub fn counts_by_kind(conn: &Connection) -> Result<FailureCounts, String> {
     let mut stmt = conn
         .prepare("SELECT kind, COUNT(*) AS n FROM jobs WHERE status='failed' GROUP BY kind")
         .map_err(|e| e.to_string())?;
-    let mut counts = FailureCounts { embed: 0, ocr: 0, face: 0, total: 0 };
+    let mut counts = FailureCounts {
+        embed: 0,
+        ocr: 0,
+        face: 0,
+        face_backfill: 0,
+        total: 0,
+    };
     let it = stmt
         .query_map([], |r| {
             let kind: String = r.get(0)?;
@@ -355,6 +487,7 @@ pub fn counts_by_kind(conn: &Connection) -> Result<FailureCounts, String> {
             "embed" => counts.embed = n,
             "ocr" => counts.ocr = n,
             "face" => counts.face = n,
+            "face_backfill" => counts.face_backfill = n,
             _ => {}
         }
         counts.total += n;
@@ -708,25 +841,35 @@ mod tests {
     #[test]
     fn dismiss_moves_to_cancelled_and_counts_drop() {
         let conn = setup_db();
-        add_photos(&conn, 3);
+        add_photos(&conn, 4);
         add_job(&conn, "j1", "embed", "p0", "failed", 3, 5);
         add_job(&conn, "j2", "ocr", "p1", "failed", 3, 5);
         add_job(&conn, "j3", "face", "p2", "failed", 3, 5);
+        // P1-5（P0-2 CONTRACT v2）：第 4 类 face_backfill 独立计数
+        add_job(&conn, "j4", "face_backfill", "p3", "failed", 3, 5);
         conn.execute("UPDATE jobs SET finished_at='t'", []).unwrap();
 
         let before = counts_by_kind(&conn).unwrap();
-        assert_eq!((before.embed, before.ocr, before.face, before.total), (1, 1, 1, 3));
-        assert_eq!(before.total, before.embed + before.ocr + before.face, "契约自检：total = 三者之和");
+        assert_eq!(
+            (before.embed, before.ocr, before.face, before.face_backfill, before.total),
+            (1, 1, 1, 1, 4)
+        );
+        assert_eq!(
+            before.total,
+            before.embed + before.ocr + before.face + before.face_backfill,
+            "契约自检：total = 四类之和（P0-2 CONTRACT v2）"
+        );
 
         // 只忽略 embed
         assert_eq!(dismiss_failed(&conn, Some(JobKind::Embed)).unwrap(), 1);
         let mid = counts_by_kind(&conn).unwrap();
-        assert_eq!((mid.embed, mid.total), (0, 2));
+        assert_eq!((mid.embed, mid.total), (0, 3));
+        assert_eq!(mid.face_backfill, 1, "其他 kind 计数不受影响");
         let status: String = conn.query_row("SELECT status FROM jobs WHERE id='j1'", [], |r| r.get(0)).unwrap();
         assert_eq!(status, "cancelled", "忽略 = failed → cancelled，不删行");
 
-        // 忽略全部
-        assert_eq!(dismiss_failed(&conn, None).unwrap(), 2);
+        // 忽略全部（含 face_backfill）
+        assert_eq!(dismiss_failed(&conn, None).unwrap(), 3);
         let after = counts_by_kind(&conn).unwrap();
         assert_eq!(after.total, 0, "全部忽略后计数归零");
         // 忽略幂等：再忽略一次影响 0 行
@@ -786,5 +929,171 @@ mod tests {
         assert_eq!(JobKind::parse("embed").unwrap(), JobKind::Embed);
         assert_eq!(JobKind::parse("face").unwrap(), JobKind::Face);
         assert!(JobKind::parse("Face").is_err());
+    }
+
+    // —— P1-5 人脸聚类夜间补漏（K1 / T1.2 / T1.3）——
+
+    /// 全量迁移内存库：补漏 SQL 依赖 0003 的 `quality_rejected` 与 0008 的 `dedupe_removed`。
+    fn setup_full_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&conn).unwrap();
+        conn
+    }
+
+    fn add_candidate_face(conn: &Connection, face_id: &str, photo_id: &str, rejected: bool) {
+        conn.execute(
+            "INSERT INTO faces (id, photo_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                 quality_rejected, model_version, vector, created_at)
+             VALUES (?1, ?2, 0, 0, 1, 1, ?3, ?4, ?5, 't')",
+            params![
+                face_id,
+                photo_id,
+                if rejected { 1 } else { 0 },
+                FACE_ENGINE_VERSION,
+                crate::vector_store::vector_to_blob(&vec![0.5f32; 128])
+            ],
+        )
+        .unwrap();
+    }
+
+    /// TC-K1a：候选 / 已分配 / 低质三张照片，只有候选照片入队。
+    #[test]
+    fn backfill_enqueues_only_eligible_photos() {
+        let conn = setup_full_db();
+        add_photos(&conn, 5);
+        // p0：候选脸（4 张候选脸 → 仍只 1 条任务，K1b）
+        add_candidate_face(&conn, "f0a", "p0", false);
+        add_candidate_face(&conn, "f0b", "p0", false);
+        add_candidate_face(&conn, "f0c", "p0", false);
+        add_candidate_face(&conn, "f0d", "p0", false);
+        // p1：已有 user 归属 → 不入
+        add_candidate_face(&conn, "f1", "p1", false);
+        conn.execute(
+            "INSERT INTO persons (id, created_at, updated_at) VALUES ('pe1','t','t')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO face_person (face_id, person_id, source, assigned_at)
+             VALUES ('f1','pe1','user','t')",
+            [],
+        )
+        .unwrap();
+        // p2：只有低质脸 → 不入
+        add_candidate_face(&conn, "f2", "p2", true);
+        // p3：P1-6 去重隐藏 → 不入
+        add_candidate_face(&conn, "f3", "p3", false);
+        conn.execute("UPDATE photos SET dedupe_removed = 1 WHERE id = 'p3'", []).unwrap();
+        // p4：无脸 → 不入
+
+        assert_eq!(enqueue_backfill(&conn, 100).unwrap(), 1, "仅候选照片入队");
+
+        let (kind, priority, status): (String, i64, String) = conn
+            .query_row(
+                "SELECT kind, priority, status FROM jobs WHERE photo_id='p0'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "face_backfill");
+        assert_eq!(priority, 1, "补漏任务 priority=1");
+        assert_eq!(status, "pending");
+
+        let payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM jobs WHERE photo_id='p0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let p = parse_backfill_payload(&payload).unwrap();
+        assert_eq!(p.cursor, 0, "新任务从 cursor 0 开始");
+        assert_eq!(p.face_engine_version, FACE_ENGINE_VERSION);
+
+        // K1b：连入两次只有 1 条活跃任务
+        assert_eq!(enqueue_backfill(&conn, 100).unwrap(), 0, "第二次入队 0 条");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind='face_backfill' AND status IN ('pending','running')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "活跃补漏任务只有 1 条");
+
+        // 设计红线：enqueue_missing 绝不自动补漏（启动/增量对账静默触发）
+        assert_eq!(
+            enqueue_missing(&conn, JobKind::FaceBackfill).unwrap(),
+            0,
+            "enqueue_missing(face_backfill) 必须恒为 0"
+        );
+    }
+
+    /// TC-K1c：普通任务 priority 5 > 补漏 1，claim 排序普通任务先执行。
+    #[test]
+    fn backfill_priority_lower_than_normal_tasks() {
+        let conn = setup_full_db();
+        add_photos(&conn, 2);
+        add_job(&conn, "j-bf", "face_backfill", "p1", "pending", 0, JobKind::FaceBackfill.priority());
+        add_job(&conn, "j-face", "face", "p0", "pending", 0, JobKind::Face.priority());
+
+        assert!(JobKind::Face.priority() > JobKind::FaceBackfill.priority());
+
+        // 统一 claim 排序规则（priority DESC, created_at ASC）：普通任务先被 claim
+        let first: String = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE status='pending'
+                 ORDER BY priority DESC, created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(first, "j-face", "普通任务先执行");
+        // 各自 kind 的 claim 语义不变
+        assert_eq!(
+            claim_next(&conn, JobKind::Face).unwrap().unwrap().id,
+            "j-face"
+        );
+        assert_eq!(
+            claim_next(&conn, JobKind::FaceBackfill).unwrap().unwrap().id,
+            "j-bf"
+        );
+    }
+
+    /// T1.3：取消/中断 → 回 pending 保存 cursor，attempts 与 priority 不动；损坏负载可诊断。
+    #[test]
+    fn backfill_cancel_resumes_from_cursor() {
+        let conn = setup_full_db();
+        add_photos(&conn, 2);
+        add_job(&conn, "j1", "face_backfill", "p0", "running", 1, 1);
+        add_job(&conn, "j2", "face_backfill", "p1", "done", 0, 1);
+
+        let payload = BackfillPayload {
+            cursor: 40,
+            ..BackfillPayload::new_default()
+        };
+        reschedule_interrupted(&conn, "j1", &payload).unwrap();
+
+        let (status, attempts, priority, pjson): (String, i64, i64, String) = conn
+            .query_row(
+                "SELECT status, attempts, priority, payload_json FROM jobs WHERE id='j1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending", "中断任务回 pending");
+        assert_eq!(attempts, 1, "取消不得消耗 attempts");
+        assert_eq!(priority, 1, "priority 不变");
+        assert_eq!(parse_backfill_payload(&pjson).unwrap().cursor, 40, "cursor 已保存");
+
+        // 只作用于 running：done 行不动
+        let j2: String = conn
+            .query_row("SELECT status FROM jobs WHERE id='j2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(j2, "done");
+
+        // 损坏负载 → 契约错误文案（CONTRACT §3）
+        let err = parse_backfill_payload("not-json").unwrap_err();
+        assert!(err.starts_with("任务负载损坏"), "实际: {}", err);
     }
 }

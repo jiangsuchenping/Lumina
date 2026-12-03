@@ -20,7 +20,7 @@ use serde_json::Value;
 pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("RunnerState", &["kind", "paused", "running"]),
     ("JobStats", &["cancelled", "done", "failed", "kind", "pending", "running", "total"]),
-    ("FailureCounts", &["embed", "face", "ocr", "total"]),
+    ("FailureCounts", &["embed", "face", "faceBackfill", "ocr", "total"]),
     ("FailureRow", &[
         "attempts", "errorHint", "errorKind", "errorMsg", "fileName", "filePath",
         "finishedAt", "jobId", "kind", "photoId",
@@ -62,6 +62,10 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("DeleteTagResult", &["removedRelations"]),
     ("ColorBackfillResult", &["cancelled", "failed", "processed", "remaining", "skipped"]),
     ("ColorReport", &["byBucket", "remaining", "total", "withColor"]),
+    // P1-5 人脸补漏（CONTRACT v2.1：类型带 Face 前缀，避开 image-hash BackfillResult）
+    ("FaceBackfillResult", &["candidateFaces", "enqueuedJobs"]),
+    ("FaceBackfillStatus", &["candidateFaces", "lastRunAt", "pendingJobs", "runningJobs"]),
+    ("CancelFaceBackfillResult", &["cancelled"]),
     // 注：model_status / ocr_status / face_status 命令返回的是手工 json!，
     // 前端 interface 是其子集（且带 loaded/error/paths 等附加键），
     // 结构体本身带 snake_case 路径字段，不直接序列化给前端，故不进快照。
@@ -111,7 +115,7 @@ fn contract_snapshot_queue_and_failures() {
         cancelled: 5, total: 15,
     });
     assert_keys("FailureCounts", &FailureCounts {
-        embed: 1, ocr: 2, face: 3, total: 6,
+        embed: 1, ocr: 2, face: 3, face_backfill: 4, total: 10,
     });
     assert_keys("FailureRow", &FailureRow {
         job_id: "j1".into(), kind: "embed".into(), photo_id: Some("p1".into()),
@@ -297,6 +301,24 @@ fn contract_snapshot_color_backfill() {
         remaining: 2,
         by_bucket,
     });
+}
+
+/// P1-5 人脸补漏三命令返回类型的键名快照（K6 / CONTRACT v2.1）。
+#[test]
+fn contract_snapshot_face_backfill_types() {
+    use lumina_lib::commands::{CancelFaceBackfillResult, FaceBackfillResult, FaceBackfillStatus};
+
+    assert_keys("FaceBackfillResult", &FaceBackfillResult {
+        enqueued_jobs: 3,
+        candidate_faces: 12,
+    });
+    assert_keys("FaceBackfillStatus", &FaceBackfillStatus {
+        pending_jobs: 1,
+        running_jobs: 0,
+        candidate_faces: 12,
+        last_run_at: None,
+    });
+    assert_keys("CancelFaceBackfillResult", &CancelFaceBackfillResult { cancelled: true });
 }
 
 #[test]

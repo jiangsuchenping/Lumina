@@ -57,6 +57,8 @@ pub struct FailureCounts {
     pub embed: i64,
     pub ocr: i64,
     pub face: i64,
+    /// P1-5 契约扩展（v2）：人脸补漏失败计数
+    pub face_backfill: i64,
     pub total: i64,
 }
 
@@ -74,7 +76,7 @@ pub struct DismissResult { pub dismissed: i64 }
 ### 2.2 TypeScript
 
 ```ts
-export type JobKind = "embed" | "ocr" | "face";
+export type JobKind = "embed" | "ocr" | "face" | "face_backfill";
 export type ErrorKind =
   | "decode" | "missing" | "permission" | "unsupported" | "busy" | "unknown";
 
@@ -91,7 +93,7 @@ export interface FailureRow {
   finishedAt: string;
 }
 
-export interface FailureCounts { embed: number; ocr: number; face: number; total: number }
+export interface FailureCounts { embed: number; ocr: number; face: number; faceBackfill: number; total: number }
 export interface RetryOneResult { ok: boolean }
 export interface DismissResult  { dismissed: number }
 ```
@@ -159,7 +161,7 @@ await invoke<DismissResult>("dismiss_failures", { kind: null });
 - [ ] `errorHint` 是中文，且不含原始错误（原始错误在 `errorMsg`）
 - [ ] `list_job_failures` 不传 `kind` 时返回全部三种类型
 - [ ] `retry_job` 连调两次，第二次返回 `Err("该任务不在失败状态")` 而不是静默成功
-- [ ] `failure_counts.total` 等于 `embed + ocr + face`
+- [ ] `failure_counts.total` 等于 `embed + ocr + face + faceBackfill`
 
 ---
 
@@ -169,3 +171,4 @@ await invoke<DismissResult>("dismiss_failures", { kind: null });
 |---|---|---|---|
 | v1 | 2026-12-02 | 新增 `failure_counts`（SPEC §5.3 只列了 4 个命令） | 状态栏徽标需要跨 kind 总数，否则要连调 3 次 `job_stats`；单条 `GROUP BY` 更省 |
 | v1 | 2026-12-02 | `FailureRow` 增加 `errorHint` 字段（SPEC 未列） | 中文提示放后端，避免前端维护一份与 `CONVENTIONS §4.2` 重复的映射表 |
+| v2 | 2026-12-04 | `JobKind` 增加 `face_backfill`，`FailureCounts` 增加 `face_backfill`/`faceBackfill`（P1-5） | 夜间补漏成为第 4 类任务，失败需独立计数与分组，否则徽标 total 与清单 kind 对不上 |

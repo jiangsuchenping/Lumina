@@ -117,12 +117,27 @@ interface JobProgress { kind: string; done: number; failed: number; pending: num
 interface QueueStats { kind: string; pending: number; running: number; done: number; failed: number; cancelled: number; total: number }
 interface EnqueueResult { inserted: number; backlog: number }
 interface RunResult { started: boolean }
+// P1-5 人脸补漏三命令返回（CONTRACT v2.1，键名与 hardening.rs 快照对齐）
+interface FaceBackfillResult { enqueuedJobs: number; candidateFaces: number }
+interface FaceBackfillStatus {
+  pendingJobs: number; runningJobs: number; candidateFaces: number; lastRunAt: string | null;
+}
+interface CancelFaceBackfillResult { cancelled: boolean }
 // P0-1 T5.4：runner 运行态（running=有 worker 线程；paused=暂停中）
 interface RunnerState { kind: string; running: boolean; paused: boolean }
 const jobProgress = ref<Record<string, JobProgress>>({});
 const jobStatsMap = ref<Record<string, QueueStats>>({});
 const runnerStates = ref<Record<string, RunnerState>>({});
-const queueKinds = ["embed", "ocr", "face"] as const;
+// P1-5：face_backfill 进入队列条（进度/取消/暂停通用逻辑），但它绝不自动入队，
+// 只有手动 run_face_backfill 才会出现 pending。
+const queueKinds = ["embed", "ocr", "face", "face_backfill"] as const;
+/** kind → 中文标签（队列条按钮与摘要共用）。 */
+function kindZh(k: string): string {
+  if (k === "embed") return "语义";
+  if (k === "ocr") return "文字";
+  if (k === "face_backfill") return "人脸补漏";
+  return "人脸";
+}
 let queuePollTimer: number | null = null;
 const queueActive = computed(() => queueKinds.some((k) =>
   (jobProgress.value[k]?.pending ?? 0) > 0 ||
@@ -198,6 +213,15 @@ async function retryQueueFailures(kind: string) {
 
 async function cancelQueue(kind: string) {
   try {
+    // P1-5：补漏走专用命令（CONTRACT §1），只中断当前任务、pending 保留可续跑
+    if (kind === "face_backfill") {
+      const r = await invoke<CancelFaceBackfillResult>("cancel_face_backfill");
+      message.value = r.cancelled
+        ? "已请求停止人脸补漏（当前这张跑完即停，队列保留可续跑）"
+        : "人脸补漏当前没有在运行";
+      await refreshJobStats();
+      return;
+    }
     await invoke("cancel_jobs", { kind });
     message.value = `已取消 ${kind} 队列`;
     await refreshJobStats();
@@ -223,8 +247,9 @@ async function resumeQueue(kind: string) {
 }
 
 // P0-2 失败可见：状态栏徽标 + 失败面板 + 首屏提示条
-interface FailureCounts { embed: number; ocr: number; face: number; total: number }
-const failureCounts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, total: 0 });
+/** P0-2 失败徽标计数；P1-5 扩展 faceBackfill（P0-2 契约扩展，T3.2） */
+interface FailureCounts { embed: number; ocr: number; face: number; faceBackfill: number; total: number }
+const failureCounts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, faceBackfill: 0, total: 0 });
 const showFailurePanel = ref(false);
 // 「知道了」只隐藏本次会话（不持久化）：问题没解决，下次启动仍应看到
 const failureHintDismissed = ref(false);
@@ -615,6 +640,22 @@ async function onDraftChange(draft: FilterDraft) {
 async function onRemoveChip(key: string) {
   if (!filterDraft.value) return;
   await onDraftChange(stripChip(filterDraft.value, key));
+}
+
+/** P1-5 人脸补漏手动触发（绝不自动运行）：limit=null 走后端默认 500（CONTRACT §1）。 */
+async function runFaceBackfill() {
+  try {
+    const r = await invoke<FaceBackfillResult>("run_face_backfill", { limit: null });
+    message.value =
+      r.enqueuedJobs > 0
+        ? `人脸补漏：已入队 ${r.enqueuedJobs} 张候选照片（候选脸共 ${r.candidateFaces} 张，仅自动挂接相似归属，不改原图）`
+        : r.candidateFaces > 0
+          ? `人脸补漏：没有新入队的照片（候选脸 ${r.candidateFaces} 张已在队列中）`
+          : "人脸补漏：没有待处理的候选照片";
+    await refreshJobStats();
+  } catch (e) {
+    message.value = `人脸补漏启动失败: ${e}`;
+  }
 }
 
 // 加载模型就绪状态
@@ -1184,6 +1225,16 @@ onBeforeUnmount(() => {
         <span class="chev">›</span>
       </button>
 
+      <!-- P1-5 人脸补漏手动入口：绝不自动运行，点击才入队启动 -->
+      <button
+        class="index-health-entry"
+        title="把与已有人物簇高度相似的未归属人脸自动挂接（只改索引，不碰原图）"
+        @click="runFaceBackfill"
+      >
+        <span>人脸补漏 · 手动</span>
+        <span class="chev">›</span>
+      </button>
+
       <!-- P0-6 V9：监听状态（T5.1）+ 自动监听开关（T5.2） -->
       <div class="watch-row" :title="watchDegradedTitle">
         <span
@@ -1306,9 +1357,9 @@ onBeforeUnmount(() => {
       <div v-if="scanning && progress.root" class="progress">当前目录：{{ progress.root }} · 已遍历 {{ progress.scanned }} · 新入库 {{ progress.indexed }}</div>
       <div v-if="queueActive && !faceMode" class="queue-bar">
         <span class="queue-text">{{ queueSummary || `后台索引中… 已完成 ${queueDone}` }}<span v-if="queuePausedAny" class="queue-paused-tag">已暂停</span></span>
-        <button v-for="k in queueFailedKinds" :key="`retry-${k}`" class="queue-cancel" :title="`重试失败的 ${k} 任务`" @click="retryQueueFailures(k)">重试失败 {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
-        <button v-for="k in queueRunningKinds" :key="`pause-${k}`" class="queue-pause" :class="{ paused: runnerStates[k]?.paused }" :title="runnerStates[k]?.paused ? `继续 ${k} 队列` : `暂停 ${k} 队列（当前这张会跑完）`" @click="runnerStates[k]?.paused ? resumeQueue(k) : pauseQueue(k)">{{ runnerStates[k]?.paused ? '继续' : '暂停' }} {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
-        <button v-for="k in queueKinds" :key="k" class="queue-cancel" :title="`取消 ${k} 队列`" @click="cancelQueue(k)">取消 {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
+        <button v-for="k in queueFailedKinds" :key="`retry-${k}`" class="queue-cancel" :title="`重试失败的 ${k} 任务`" @click="retryQueueFailures(k)">重试失败 {{ kindZh(k) }}</button>
+        <button v-for="k in queueRunningKinds" :key="`pause-${k}`" class="queue-pause" :class="{ paused: runnerStates[k]?.paused }" :title="runnerStates[k]?.paused ? `继续 ${k} 队列` : `暂停 ${k} 队列（当前这张会跑完）`" @click="runnerStates[k]?.paused ? resumeQueue(k) : pauseQueue(k)">{{ runnerStates[k]?.paused ? '继续' : '暂停' }} {{ kindZh(k) }}</button>
+        <button v-for="k in queueKinds" :key="k" class="queue-cancel" :title="`取消 ${k} 队列`" @click="cancelQueue(k)">取消 {{ kindZh(k) }}</button>
       </div>
 
       <!-- 人物相册模式：阶段 4 人脸聚类 -->

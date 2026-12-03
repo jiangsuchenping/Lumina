@@ -43,7 +43,7 @@
 
 | 字段 | 用途 |
 |---|---|
-| `kind` | embed / ocr / face，前端分组展示 |
+| `kind` | embed / ocr / face / face_backfill（P1-5 扩展），前端分组展示 |
 | `photo_id` | 关联照片，取文件名与路径 |
 | `error_msg` | 原始错误（截断 500 字符） |
 | `error_hint` | 中文提示；**不入库**，查询时由 `ErrorKind::hint_zh()` 现算（见 CONTRACT v1 变更记录） |
@@ -69,12 +69,13 @@
 | 命令 | 语义 | 返回 |
 |---|---|---|
 | `list_job_failures(kind, limit, offset)` | 失败清单 | `[{ jobId, kind, photoId, fileName, filePath, errorKind, errorHint, errorMsg, attempts, finishedAt }]` |
-| `failure_counts` | 状态栏徽标（跨 kind 计数） | `{ embed, ocr, face, total }` |
+| `failure_counts` | 状态栏徽标（跨 kind 计数） | `{ embed, ocr, face, faceBackfill, total }`（P1-5 扩展 faceBackfill） |
 | `retry_job(job_id)` | 单条重试：failed → pending，attempts 归零 | `{ ok: true }` |
 | `retry_failed_jobs(kind)` | 批量重试 | `{ retried: N }` |
 | `dismiss_failures(kind)` | 忽略：failed → cancelled（不再提示） | `{ dismissed: N }` |
 
 > `failure_counts` 与 `errorHint` 是 CONTRACT v1 相对初版 SPEC 的两处补充，理由见 CONTRACT §7 变更记录；本表已同步，以本表为准。
+> 2026-12-04（P1-5）：`kind` 集合与 `failure_counts` 增加 `face_backfill`/`faceBackfill`（CONTRACT v2），见下。
 
 `job_stats` 增加 `failed` 字段（P0-1 已含）。
 

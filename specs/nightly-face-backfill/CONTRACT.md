@@ -5,8 +5,8 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-5 |
-| 契约版本 | v2（2026-12-03） |
-| 冻结日期 | 2026-12-03 |
+| 契约版本 | v2.1（2026-12-04） |
+| 冻结日期 | 2026-12-03（v2）；2026-12-04 类型改名（见 §5） |
 | 设计依据 | [`DESIGN.md`](./DESIGN.md) §2–§3 |
 
 ---
@@ -15,9 +15,9 @@
 
 | 命令 | 线程 | 入参 | 返回 | 幂等 |
 |---|---|---|---|---|
-| `run_face_backfill` | async | `{ limit?: number }` | `BackfillResult` | 是；活跃任务不重复入队 |
-| `face_backfill_status` | sync | — | `BackfillStatus` | 是 |
-| `cancel_face_backfill` | async | — | `{ cancelled: boolean }` | 是 |
+| `run_face_backfill` | async | `{ limit?: number }` | `FaceBackfillResult` | 是；活跃任务不重复入队 |
+| `face_backfill_status` | sync | — | `FaceBackfillStatus` | 是 |
+| `cancel_face_backfill` | async | — | `CancelFaceBackfillResult` | 是 |
 
 `limit` 是照片数，默认 500、上限 2000。命令只入队并启动 runner，不等待完成。
 
@@ -28,11 +28,11 @@
 ```rust
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BackfillResult { pub enqueued_jobs: i64, pub candidate_faces: i64 }
+pub struct FaceBackfillResult { pub enqueued_jobs: i64, pub candidate_faces: i64 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BackfillStatus {
+pub struct FaceBackfillStatus {
     pub pending_jobs: i64,
     pub running_jobs: i64,
     pub candidate_faces: i64,
@@ -41,17 +41,17 @@ pub struct BackfillStatus {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CancelBackfillResult { pub cancelled: bool }
+pub struct CancelFaceBackfillResult { pub cancelled: bool }
 ```
 
 ### TypeScript
 
 ```ts
-export interface BackfillResult { enqueuedJobs: number; candidateFaces: number }
-export interface BackfillStatus {
+export interface FaceBackfillResult { enqueuedJobs: number; candidateFaces: number }
+export interface FaceBackfillStatus {
   pendingJobs: number; runningJobs: number; candidateFaces: number; lastRunAt: string | null;
 }
-export interface CancelBackfillResult { cancelled: boolean }
+export interface CancelFaceBackfillResult { cancelled: boolean }
 ```
 
 ### P0-2 契约联动
@@ -89,3 +89,6 @@ export interface FailureCounts {
 - 新命令均为增量。
 - `FailureCounts` 新增字段为向后兼容扩展，但 `total` 语义扩展为四种 kind。
 - 本模块无 schema 迁移、无原图写入、无模型推理。
+- **v2.1 类型改名（2026-12-04）**：三个返回类型由 `BackfillResult/BackfillStatus/CancelBackfillResult`
+  改为 `Face` 前缀——`commands::BackfillResult` 已被 `backfill_image_hashes`（哈希补算）
+  占用，Rust 侧无法同名；字段与命令行为完全不变，仅类型名调整。

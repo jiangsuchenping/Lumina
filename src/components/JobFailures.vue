@@ -3,7 +3,8 @@ import { ref, onMounted, onBeforeUnmount } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 
 // P0-2 契约 §2.2：类型与后端 serde camelCase 输出逐字对应
-export type JobKind = "embed" | "ocr" | "face";
+// P1-5（P0-2 契约扩展，T3.2）：新增 face_backfill
+export type JobKind = "embed" | "ocr" | "face" | "face_backfill";
 export type ErrorKind =
   | "decode" | "missing" | "permission" | "unsupported" | "busy" | "unknown";
 
@@ -20,7 +21,7 @@ export interface FailureRow {
   finishedAt: string;
 }
 
-export interface FailureCounts { embed: number; ocr: number; face: number; total: number }
+export interface FailureCounts { embed: number; ocr: number; face: number; faceBackfill: number; total: number }
 
 const emit = defineEmits<{ (e: "close"): void; (e: "changed"): void }>();
 
@@ -30,11 +31,12 @@ const TABS: { key: JobKind | "all"; label: string }[] = [
   { key: "embed", label: "语义索引" },
   { key: "ocr", label: "文字识别" },
   { key: "face", label: "人脸" },
+  { key: "face_backfill", label: "人脸补漏" },
 ];
 
 const activeTab = ref<JobKind | "all">("all");
 const rows = ref<FailureRow[]>([]);
-const counts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, total: 0 });
+const counts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, faceBackfill: 0, total: 0 });
 const loading = ref(false);
 const loadError = ref("");
 const busy = ref(false);
@@ -49,7 +51,17 @@ function kindParam(): string | null {
 }
 
 function kindLabel(k: string): string {
-  return k === "embed" ? "语义索引" : k === "ocr" ? "文字识别" : "人脸";
+  if (k === "embed") return "语义索引";
+  if (k === "ocr") return "文字识别";
+  if (k === "face_backfill") return "人脸补漏";
+  return "人脸";
+}
+
+/** Tab 徽标数：kind → camelCase 计数键（face_backfill → faceBackfill）。 */
+function countOf(k: JobKind | "all"): number {
+  if (k === "all") return counts.value.total;
+  if (k === "face_backfill") return counts.value.faceBackfill;
+  return counts.value[k];
 }
 
 function shortTime(iso: string): string {
@@ -189,7 +201,7 @@ onBeforeUnmount(() => {
           v-for="t in TABS" :key="t.key"
           :class="['jf-tab', { active: activeTab === t.key }]"
           @click="switchTab(t.key)"
-        >{{ t.label }} {{ t.key === 'all' ? counts.total : counts[t.key] }}</button>
+        >{{ t.label }} {{ countOf(t.key) }}</button>
       </div>
 
       <p v-if="loadError" class="jf-error">{{ loadError }}</p>

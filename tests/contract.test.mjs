@@ -110,6 +110,10 @@ const PAIRS = [
   ['src/components/DuplicateFinder.vue', 'DedupeUndoResult', 'DedupeUndoResult'],
   ['src/filterLogic.ts', 'FilterInput', 'FilterInput'],
   ['src/filterLogic.ts', 'FilterOptions', 'FilterOptions'],
+  // P1-5 人脸补漏（CONTRACT v2.1：Rust 类型带 Face 前缀）
+  ['src/App.vue', 'FaceBackfillResult', 'FaceBackfillResult'],
+  ['src/App.vue', 'FaceBackfillStatus', 'FaceBackfillStatus'],
+  ['src/App.vue', 'CancelFaceBackfillResult', 'CancelFaceBackfillResult'],
   // PhotoPage 的 items 是 Photo[]，前端无顶层 interface，由 Rust 侧 list_photos 测试单独钉死
 ];
 

@@ -14,6 +14,19 @@
 
 use crate::face::cosine_similarity;
 use crate::model_registry::FACE_ENGINE_VERSION;
+use rusqlite::Connection;
+
+/// 小端 f32 BLOB → 向量；长度非 4 倍数或空视为坏向量（返回 None）。
+fn decode_vector(blob: &[u8]) -> Option<Vec<f32>> {
+    if blob.is_empty() || blob.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        blob.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}
 
 /// 聚类相似度阈值（余弦）。
 ///
@@ -540,6 +553,175 @@ pub fn run_round(
     })
 }
 
+// ---------------------------------------------------------------------------
+// P1-5：人脸聚类夜间补漏（空闲补挂）
+// ---------------------------------------------------------------------------
+
+/// 补漏结果：完成（附本次处理脸数）或被取消（附续跑游标）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillOutcome {
+    /// 本次实际处理的脸数——job-progress 的 `done` 语义（CONTRACT §4）。
+    Completed { processed: usize },
+    /// 取消中断：`cursor` 之后的脸尚未处理，回 pending 续跑（K4）。
+    Interrupted { cursor: i64 },
+}
+
+/// 解锁（`is_locked=0`）人物簇心。每次补漏调用加载一次，绝不在脸循环内重建
+/// （DESIGN §3.2）；坏向量跳过，不让单行脏数据打断整轮补漏。
+pub fn unlocked_centers(conn: &Connection) -> Result<Vec<(String, Vec<f32>)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, centroids FROM persons \
+             WHERE is_locked = 0 AND centroids IS NOT NULL",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (person_id, blob) = row.map_err(|e| e.to_string())?;
+        match decode_vector(&blob) {
+            Some(v) => out.push((person_id, v)),
+            None => continue, // 坏向量跳过
+        }
+    }
+    Ok(out)
+}
+
+/// 单照片补漏（K2/K3/K4）：从 `cursor` 继续，只对**尚未归属**的候选脸做判定，
+/// 与解锁簇心取最高余弦，`≥ CLUSTER_SIMILARITY_THRESHOLD` 才自动挂接（K2）。
+///
+/// - 不加载人脸模型、不碰原图；user 归属与锁定簇绝不改动（K3）。
+/// - 簇心在进入脸循环前加载一次（DESIGN §3.2）。
+/// - 每张脸处理前检查 `cancel`，触发即停在当前 cursor（K4 ≤2s）。
+/// - 游标按**照片内全部当前引擎脸**（`ORDER BY f.id`）推进：归属状态变化不会
+///   改变列表成员，续跑游标不漂移；已有归属的脸直接跳过不重挂。
+pub fn backfill_photo_core(
+    conn: &Connection,
+    photo_id: &str,
+    payload: &crate::jobs::BackfillPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<BackfillOutcome, String> {
+    backfill_photo_core_inner(conn, photo_id, payload, cancel, &|_| {})
+}
+
+/// 带进度回调的补漏入口（CONTRACT §4 事件节流）：每处理一张脸回调一次
+/// `on_progress(新 cursor)`，由调用方自行按「每 20 脸或 100ms」节流发事件。
+pub fn backfill_photo_core_with_progress(
+    conn: &Connection,
+    photo_id: &str,
+    payload: &crate::jobs::BackfillPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &dyn Fn(i64),
+) -> Result<BackfillOutcome, String> {
+    backfill_photo_core_inner(conn, photo_id, payload, cancel, on_progress)
+}
+
+/// `on_progress` 仅供测试注入取消时机（K4 barrier），生产传空闭包。
+fn backfill_photo_core_inner(
+    conn: &Connection,
+    photo_id: &str,
+    payload: &crate::jobs::BackfillPayload,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &dyn Fn(i64),
+) -> Result<BackfillOutcome, String> {
+    use std::sync::atomic::Ordering;
+
+    // 引擎版本不符 → 丢弃 cursor 从 0 重算（换模型必须重对齐）
+    let start = if payload.face_engine_version == FACE_ENGINE_VERSION {
+        payload.cursor.max(0)
+    } else {
+        0
+    };
+    let mut cursor = start;
+
+    // 该照片当前引擎版本的全部脸，按 id 稳定排序（cursor 的坐标系）
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, vector, quality_rejected, is_excluded FROM faces \
+             WHERE photo_id = ?1 AND model_version = ?2 \
+             ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![photo_id, FACE_ENGINE_VERSION], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3).unwrap_or(0) != 0,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let faces: Vec<(String, Vec<u8>, bool, bool)> = rows
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+
+    // 已有归属（user/auto 都算）——补漏绝不改写（K3）
+    let mut assigned = std::collections::HashSet::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT fp.face_id FROM face_person fp \
+             JOIN faces f ON f.id = fp.face_id \
+             WHERE f.photo_id = ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![photo_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for r in rows {
+        assigned.insert(r.map_err(|e| e.to_string())?);
+    }
+
+    // 簇心一次加载（解锁簇）
+    let centers = unlocked_centers(conn)?;
+
+    loop {
+        if cursor as usize >= faces.len() {
+            break;
+        }
+        // 每张脸前检查取消（K4：停在当前 cursor，已处理的已落库不重做）
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(BackfillOutcome::Interrupted { cursor });
+        }
+        let (face_id, blob, quality_rejected, is_excluded) = &faces[cursor as usize];
+        // 低质 / 人工排除的脸不进补漏（与聚类的入口过滤一致，face_cluster §1）
+        if !assigned.contains(face_id) && !*quality_rejected && !*is_excluded {
+            if let Some(vector) = decode_vector(blob) {
+                let mut best: Option<(String, f32)> = None;
+                for (person_id, center) in &centers {
+                    let sim = cosine_similarity(&vector, center);
+                    if best.as_ref().map(|(_, s)| sim > *s).unwrap_or(true) {
+                        best = Some((person_id.clone(), sim));
+                    }
+                }
+                if let Some((person_id, score)) = best {
+                    if score >= CLUSTER_SIMILARITY_THRESHOLD {
+                        crate::face_store::assign_face_to_person(
+                            conn, face_id, &person_id, Some(score), "auto",
+                        )?;
+                        // 归属轮次记最后一轮（补挂非聚类轮次，取 Dense 编号）
+                        conn.execute(
+                            "UPDATE faces SET assigned_round=?2 WHERE id=?1",
+                            rusqlite::params![face_id, ClusterRound::Dense.round_no()],
+                        )
+                        .map_err(|e| format!("更新聚类轮次失败: {}", e))?;
+                    }
+                }
+            }
+        }
+        cursor += 1;
+        on_progress(cursor);
+    }
+
+    Ok(BackfillOutcome::Completed {
+        processed: (cursor - start) as usize,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +961,290 @@ mod tests {
         );
         assert!(seed.new_persons.is_empty(), "Seed 轮需 15 邻居，5 点不成簇");
         assert_eq!(seed.unassigned.len(), 5, "5 点应进待确认区");
+    }
+
+    // —— P1-5 人脸聚类夜间补漏（K2–K5 / T1.5）——
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&conn).unwrap();
+        conn
+    }
+
+    fn add_photo(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, created_at, updated_at) VALUES (?1, ?1, 't', 't')",
+            [id],
+        )
+        .unwrap();
+    }
+
+    fn add_face(conn: &Connection, face_id: &str, photo_id: &str, vector: &[f32]) {
+        conn.execute(
+            "INSERT INTO faces (id, photo_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                 model_version, vector, created_at)
+             VALUES (?1, ?2, 0, 0, 1, 1, ?3, ?4, 't')",
+            rusqlite::params![
+                face_id,
+                photo_id,
+                FACE_ENGINE_VERSION,
+                crate::vector_store::vector_to_blob(vector)
+            ],
+        )
+        .unwrap();
+    }
+
+    fn add_person(conn: &Connection, person_id: &str, centroid: &[f32], locked: bool) {
+        conn.execute(
+            "INSERT INTO persons (id, is_locked, centroids, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 't', 't')",
+            rusqlite::params![
+                person_id,
+                if locked { 1 } else { 0 },
+                crate::vector_store::vector_to_blob(centroid)
+            ],
+        )
+        .unwrap();
+    }
+
+    fn payload_at(cursor: i64) -> crate::jobs::BackfillPayload {
+        crate::jobs::BackfillPayload {
+            cursor,
+            ..crate::jobs::BackfillPayload::new_default()
+        }
+    }
+
+    /// 单位向量：`a·e_seed + sqrt(1-a²)·e_{seed+1}`，与 `e_seed` 的余弦恰为 `a`。
+    fn combo(a: f32, seed: usize) -> Vec<f32> {
+        let mut v = vec![0f32; 4];
+        v[seed % 4] = a;
+        v[(seed + 1) % 4] = (1.0 - a * a).sqrt();
+        v
+    }
+
+    /// 第 i 个互不相同的单位方向（K5 簇心造数）。
+    fn unit4(i: usize) -> Vec<f32> {
+        let f = i as f32;
+        let mut v = vec![f + 1.0, f * 0.5 + 2.0, f * 0.25 + 3.0, 1.0];
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= n;
+        }
+        v
+    }
+
+    fn assignments(conn: &Connection) -> Vec<(String, String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT face_id, person_id, source FROM face_person ORDER BY face_id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// TC-K2a：余弦 0.72 ≥ 阈值 0.42 → 自动挂接 auto 归属。
+    #[test]
+    fn backfill_attaches_above_threshold() {
+        let conn = db();
+        add_photo(&conn, "p1");
+        add_person(&conn, "pe1", &base_vec(0), false);
+        add_face(&conn, "f1", "p1", &combo(0.72, 0));
+
+        let out = backfill_photo_core(&conn, "p1", &payload_at(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out, BackfillOutcome::Completed { processed: 1 });
+
+        let rows = assignments(&conn);
+        assert_eq!(rows.len(), 1, "应写 1 条 auto 归属");
+        assert_eq!(rows[0], ("f1".to_string(), "pe1".to_string(), "auto".to_string()));
+
+        let (conf, round): (f64, i64) = conn
+            .query_row(
+                "SELECT fp.confidence, f.assigned_round
+                 FROM face_person fp JOIN faces f ON f.id = fp.face_id
+                 WHERE fp.face_id = 'f1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(conf >= 0.719, "confidence 应约等于 0.72，实际 {conf}");
+        assert_eq!(round, ClusterRound::Dense.round_no(), "归属轮次记 Dense");
+    }
+
+    /// TC-K2b：余弦 0.30 < 阈值 → 保持未分配，0 条归属。
+    #[test]
+    fn backfill_below_threshold_stays_unassigned() {
+        let conn = db();
+        add_photo(&conn, "p1");
+        add_person(&conn, "pe1", &base_vec(0), false);
+        add_face(&conn, "f1", "p1", &combo(0.30, 0));
+
+        let out = backfill_photo_core(&conn, "p1", &payload_at(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out, BackfillOutcome::Completed { processed: 1 });
+        assert!(assignments(&conn).is_empty(), "低余弦不得挂接");
+    }
+
+    /// TC-K3a：face 已有 user 归属 → 补漏不改归属（0 变化）。
+    #[test]
+    fn backfill_never_touches_user_assignment() {
+        let conn = db();
+        add_photo(&conn, "p1");
+        add_person(&conn, "pe1", &base_vec(0), false);
+        add_face(&conn, "f1", "p1", &combo(0.9, 0)); // 本会挂上，但已有 user 归属
+        conn.execute(
+            "INSERT INTO face_person (face_id, person_id, confidence, source, assigned_at)
+             VALUES ('f1', 'pe1', 0.99, 'user', 't')",
+            [],
+        )
+        .unwrap();
+
+        let out = backfill_photo_core(&conn, "p1", &payload_at(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out, BackfillOutcome::Completed { processed: 1 });
+
+        let rows = assignments(&conn);
+        assert_eq!(rows.len(), 1, "归属数 0 变化");
+        assert_eq!(rows[0].2, "user", "source 仍为 user");
+        assert_eq!(rows[0].1, "pe1", "person 不变");
+    }
+
+    /// TC-K3b：唯一簇 is_locked=1 → 不向锁定簇挂接（0 变化）。
+    #[test]
+    fn backfill_never_attaches_to_locked_person() {
+        let conn = db();
+        add_photo(&conn, "p1");
+        add_person(&conn, "pe1", &base_vec(0), true); // 锁定
+        add_face(&conn, "f1", "p1", &combo(0.9, 0));
+
+        let out = backfill_photo_core(&conn, "p1", &payload_at(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out, BackfillOutcome::Completed { processed: 1 });
+        assert!(assignments(&conn).is_empty(), "锁定簇不得被挂接");
+        // 解锁后即可挂接（证明之前是被锁挡住，而不是阈值问题）
+        conn.execute("UPDATE persons SET is_locked = 0 WHERE id = 'pe1'", []).unwrap();
+        backfill_photo_core(&conn, "p1", &payload_at(0), &AtomicBool::new(false)).unwrap();
+        assert_eq!(assignments(&conn).len(), 1);
+    }
+
+    /// TC-K4：单照片 100 脸，处理中取消 → ≤2s 停、cursor 回 pending 语义、
+    /// 续跑不重不漏——100 脸恰好各一条归属。
+    #[test]
+    fn backfill_cancel_midway_resumes_without_loss() {
+        let conn = db();
+        add_photo(&conn, "p1");
+        add_person(&conn, "pe1", &base_vec(0), false);
+        for i in 0..100 {
+            add_face(&conn, &format!("f{:03}", i), "p1", &combo(0.9, 0));
+        }
+
+        // barrier：第 40 张脸处理完时置取消位 → 下一次循环前检查即停
+        let cancel = AtomicBool::new(false);
+        let t0 = std::time::Instant::now();
+        let out = backfill_photo_core_inner(&conn, "p1", &payload_at(0), &cancel, &|cursor| {
+            if cursor == 40 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(out, BackfillOutcome::Interrupted { cursor: 40 });
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "取消必须 ≤2s，实际 {:?}",
+            elapsed
+        );
+        let done_first: i64 = conn
+            .query_row("SELECT COUNT(*) FROM face_person", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(done_first, 40, "已处理的 40 条已落库");
+
+        // 续跑（cursor=40，模拟 reschedule 后的任务负载）
+        let out2 = backfill_photo_core(&conn, "p1", &payload_at(40), &AtomicBool::new(false)).unwrap();
+        assert_eq!(out2, BackfillOutcome::Completed { processed: 60 }, "剩余 60 脸");
+
+        let (total, distinct): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT face_id) FROM face_person",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((total, distinct), (100, 100), "100 脸恰好处理一次，无重复");
+        let dup: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT face_id FROM face_person GROUP BY face_id HAVING COUNT(*) > 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup, 0, "每脸最多一条归属");
+    }
+
+    /// TC-K5 压测：500 照片 × 4 脸 + 50 个非锁定簇心 → 未分配降到 0、无重复归属。
+    #[test]
+    fn backfill_stress_500_photos_no_duplicate_assignments() {
+        let conn = db();
+        for i in 0..50 {
+            add_person(&conn, &format!("pe{i:02}"), &unit4(i), false);
+        }
+        for p in 0..500 {
+            let photo = format!("p{p:03}");
+            add_photo(&conn, &photo);
+            for f in 0..4 {
+                let person = (p * 4 + f) % 50;
+                add_face(&conn, &format!("f{p:03}-{f}"), &photo, &unit4(person));
+            }
+        }
+        let unassigned_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM faces f
+                 WHERE NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unassigned_before, 2000);
+
+        let t0 = std::time::Instant::now();
+        for p in 0..500 {
+            let out = backfill_photo_core(
+                &conn,
+                &format!("p{p:03}"),
+                &payload_at(0),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(out, BackfillOutcome::Completed { processed: 4 });
+        }
+        let elapsed = t0.elapsed();
+
+        let unassigned_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM faces f
+                 WHERE NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unassigned_after, 0, "未分配数应降到 0");
+
+        let (assigned, distinct): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT face_id) FROM face_person",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(assigned, 2000);
+        assert_eq!(distinct, 2000, "每脸最多一条归属");
+        let dup: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT face_id FROM face_person GROUP BY face_id HAVING COUNT(*) > 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup, 0, "无重复归属");
+        eprintln!("[K5] 500 照片 × 4 脸补漏耗时 {:?}", elapsed);
     }
 }

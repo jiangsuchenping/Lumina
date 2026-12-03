@@ -14,15 +14,17 @@
 
 use lumina_lib::db;
 use lumina_lib::face::FaceEngine;
-use lumina_lib::face_cluster::{self, ClusterRound};
+use lumina_lib::face_cluster::{self, BackfillOutcome, ClusterRound};
 use lumina_lib::face_quality;
 use lumina_lib::face_store;
+use lumina_lib::jobs::{self, JobKind};
 use lumina_lib::model_registry;
 use lumina_lib::scanner;
 use lumina_lib::thumbnail::RustThumbnailer;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 fn face_models_dir() -> PathBuf {
     if let Ok(p) = std::env::var("LUMINA_FACE_MODELS_DIR") {
@@ -571,4 +573,145 @@ fn e2e_face_pipeline_manual_correction_survives_recluster() {
         "人工划入的 1 张 + 自动的 5 张应同簇，实际 {}",
         named.face_count
     );
+}
+
+/// 未归属的脸数（E2E-12 的「未分配数」口径）。
+fn unassigned_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM faces f
+         WHERE NOT EXISTS (SELECT 1 FROM face_person fp WHERE fp.face_id = f.id)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// 被多于一条归属引用的脸数（E2E-12 的「无重复归属」口径）。
+fn duplicate_assignment_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM (
+             SELECT face_id FROM face_person GROUP BY face_id HAVING COUNT(*) > 1)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// E2E-12（P1-5）：真实链路——未分配孤儿脸经补漏挂接：
+/// 未分配数下降、孤儿脸挂进既有簇（auto）、全库无重复归属、他人孤儿脸不被误挂。
+///
+/// 默认跳过。设置 `LUMINA_E2E=1` 且模型与素材就绪时才执行。
+#[test]
+fn e2e_face_backfill_attaches_orphans() {
+    if !e2e_enabled() {
+        eprintln!("[跳过] 设置 LUMINA_E2E=1 且人脸模型与素材就绪后执行");
+        return;
+    }
+
+    let ws = Workspace::new("backfill");
+    for n in [
+        "obama_a.jpg",
+        "obama_b.jpg",
+        "obama_c.jpg",
+        "obama_d.jpg",
+        "obama_e.jpg",
+        "biden_a.jpg",
+        "biden_b.jpg",
+    ] {
+        ws.copy_in(n);
+    }
+    let conn = ws.open_db();
+    assert_eq!(scan(&ws, &conn), 7);
+
+    let dir = data_dir();
+    let env = model_registry::build_ort_environment(&dir).expect("构建 ONNX 环境失败");
+    let mut engine = FaceEngine::load(&dir, &env).expect("加载人脸模型失败");
+    detect_and_store(&mut engine, &conn);
+
+    // Dense 轮聚出 Obama 簇；Biden 2 张不足门槛 → 留在待确认（其相似度已证明 < 阈值）
+    face_cluster::run_round(&conn, ClusterRound::Dense).expect("聚类失败");
+    let persons = face_store::list_persons_with_members(&conn, model_registry::FACE_ENGINE_VERSION)
+        .unwrap();
+    assert_eq!(persons.len(), 1, "应恰好聚出 Obama 一个簇");
+    let person_id = persons[0].person_id.clone();
+
+    // 新增同人照片：检测入库后**不跑聚类** → 其脸是孤儿（补漏的典型输入）
+    let variant = ws.make_variant("obama_a.jpg", "obama_orphan.jpg");
+    scan(&ws, &conn);
+    let orphan_photo = photo_id_of(&conn, "obama_orphan.jpg");
+    let orphan_face = detect_one_photo(&mut engine, &conn, &orphan_photo, &variant);
+
+    let before = unassigned_count(&conn);
+    assert!(before >= 1, "应存在孤儿脸");
+
+    // 手动入队 → claim → 补漏 → settle（与 run_face_backfill → run_loop 同一条链路）
+    let enqueued = jobs::enqueue_backfill(&conn, 100).expect("入队失败");
+    assert!(enqueued >= 1, "含孤儿脸的照片应入队，实际 {enqueued}");
+    let mut processed = 0usize;
+    while let Some(job) = jobs::claim_next(&conn, JobKind::FaceBackfill).expect("claim 失败") {
+        let payload = jobs::parse_backfill_payload(
+            job.payload_json.as_deref().unwrap_or("{}"),
+        )
+        .expect("负载解析失败");
+        let photo_id = job.photo_id.clone().expect("补漏任务必须有 photo_id");
+        let outcome =
+            face_cluster::backfill_photo_core(&conn, &photo_id, &payload, &AtomicBool::new(false))
+                .expect("补漏执行失败");
+        match outcome {
+            BackfillOutcome::Completed { processed: n } => {
+                eprintln!("[backfill] photo={} 本次处理 {} 脸", photo_id, n);
+                jobs::settle(&conn, &job.id, Ok(())).expect("结算失败");
+            }
+            BackfillOutcome::Interrupted { cursor } => {
+                panic!("未取消不应中断，cursor={cursor}");
+            }
+        }
+        processed += 1;
+    }
+    assert!(processed >= 1, "至少处理 1 个补漏任务");
+
+    // 未分配数下降
+    let after = unassigned_count(&conn);
+    assert!(
+        after < before,
+        "补漏后未分配数应下降：{} → {}",
+        before,
+        after
+    );
+
+    // 孤儿脸挂进 Obama 簇，来源 auto
+    let (attached_person, source): (String, String) = conn
+        .query_row(
+            "SELECT person_id, source FROM face_person WHERE face_id = ?1",
+            [&orphan_face],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("孤儿脸应被挂接");
+    assert_eq!(attached_person, person_id, "孤儿脸应挂进既有 Obama 簇");
+    assert_eq!(source, "auto", "补漏来源应为 auto");
+
+    // 全库无重复归属
+    assert_eq!(
+        duplicate_assignment_count(&conn),
+        0,
+        "任何脸都不能有多条归属"
+    );
+
+    // 他人孤儿脸（Biden）不被误挂——聚类轮已证明其与 Obama 簇相似度低于阈值
+    let biden_photo = photo_id_of(&conn, "biden_a.jpg");
+    let biden_face: String = conn
+        .query_row(
+            "SELECT id FROM faces WHERE photo_id = ?1",
+            [&biden_photo],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let biden_links: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM face_person WHERE face_id = ?1",
+            [&biden_face],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(biden_links, 0, "他人孤儿脸不应被误挂到 Obama 簇");
 }

@@ -54,7 +54,7 @@
 | `retry_one_is_idempotent` | B3 | 上一步之后 | 再调一次 | `Err("该任务不在失败状态")`，行状态不变 |
 | `retry_one_unknown_id` | — | 不存在的 id | 调用 | `Err("该任务已不存在")` |
 | `dismiss_moves_to_cancelled` | B5 | 3 条 failed | `dismiss_failed(None)` | 返回 3；failed=0、cancelled=3 |
-| `counts_by_kind_matches` | B2 | 1/2/3 条三种 failed | `counts_by_kind` | embed=1, ocr=2, face=3, total=6 |
+| `counts_by_kind_matches`（实现为 `dismiss_moves_to_cancelled_and_counts_drop` 前半段） | B2 | 四种 kind 各 1 条 failed（含 P1-5 的 `face_backfill`） | `counts_by_kind` | embed=1, ocr=1, face=1, face_backfill=1, total=4；`total` = 四类之和 |
 | `counts_zero_when_no_failures` | B2 | 无 failed | 调用 | 全 0，`total=0` |
 | `retry_does_not_exceed_limit` | B4 | 1 条 failed 且 `attempts=3`（复用 P0-1 的 `settle_fails_after_three_attempts` 制造） | 再跑一次 runner；查询该行 | 仍为 `failed`、`attempts=3`，**失败清单条目数不增长** |
 | `failure_msg_not_translated` | — | error_msg 含英文原文 | `list_failures` | 返回的 `errorMsg` 与入库值完全相同 |
@@ -95,13 +95,14 @@ INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, error_msg, cre
 VALUES
  ('j1','embed',NULL,5,'failed',3,'Format error decoding Jpeg: Illegal start bytes:8950','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z'),
  ('j2','ocr',  NULL,5,'failed',3,'No such file or directory (os error 2)','2026-12-02T00:00:00Z','2026-12-02T00:00:00Z'),
- ('j3','face', NULL,5,'failed',3,'something unexpected','2026-12-03T00:00:00Z','2026-12-03T00:00:00Z');
+ ('j3','face', NULL,5,'failed',3,'something unexpected','2026-12-03T00:00:00Z','2026-12-03T00:00:00Z'),
+ ('j4','face_backfill',NULL,1,'failed',3,'任务负载损坏: expected value at line 1 column 1','2026-12-04T00:00:00Z','2026-12-04T00:00:00Z');
 ```
 
 ### 3.3 清理
 
 ```sql
-DELETE FROM jobs WHERE id IN ('j1','j2','j3');
+DELETE FROM jobs WHERE id IN ('j1','j2','j3','j4');
 ```
 
 ---

@@ -96,7 +96,7 @@ if [ "$NO_E2E" -eq 0 ]; then
   (cd src-tauri && cargo test --test clip_e2e --test ocr_e2e --test ocr_pipeline_e2e \
       --test face_e2e --test face_pipeline_e2e > /tmp/lumina-e2e.log 2>&1)
   if [ $? -eq 0 ]; then
-    ok "全部模型 E2E 通过（含 13 项真实模型链路，无跳过）"
+    ok "全部模型 E2E 通过（CLIP/OCR/人脸全链路含 P1-5 补漏 E2E，无跳过）"
   else
     bad "模型 E2E 存在失败（详见 /tmp/lumina-e2e.log）"
     grep -E "FAILED|panicked" /tmp/lumina-e2e.log | head -10

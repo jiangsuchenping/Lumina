@@ -29,7 +29,10 @@ export interface QueueStatLike {
 
 // 与抽取前的三元表达式逐字等价：embed/ocr 具名，其余（含 face 与未知 kind）一律「人脸识别」。
 function queueLabel(k: string): string {
-  return k === "embed" ? "语义索引" : k === "ocr" ? "文字索引" : "人脸识别";
+  if (k === "embed") return "语义索引";
+  if (k === "ocr") return "文字索引";
+  if (k === "face_backfill") return "人脸补漏"; // P1-5
+  return "人脸识别";
 }
 
 /** 队列摘要：跳过空闲 kind，按固定顺序拼「已处理/待处理/失败」，中文文案与 UI 一致。 */

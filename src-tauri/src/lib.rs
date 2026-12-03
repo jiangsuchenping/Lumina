@@ -171,6 +171,10 @@ pub fn run() {
             // 多维筛选（P1-4）
             commands::filter_photos,
             commands::filter_options,
+            // 人脸聚类夜间补漏（P1-5）
+            commands::run_face_backfill,
+            commands::face_backfill_status,
+            commands::cancel_face_backfill,
             commands::job_stats,
             commands::enqueue_jobs,
             commands::run_jobs,

@@ -918,6 +918,10 @@ pub(crate) fn process_one(
             .map_err(|e| e.to_string())
         }
         crate::jobs::JobKind::Face => process_face_one(state, photo_id, path),
+        // 补漏在 run_loop 里分派（不查主文件、不加载模型），不走这里
+        crate::jobs::JobKind::FaceBackfill => {
+            Err("face_backfill 不经过 process_one".to_string())
+        }
     }
 }
 
@@ -1057,11 +1061,22 @@ pub(crate) fn start_runner(
 }
 
 /// 请求取消某 kind 的 runner：置标志 + pending 批量转 cancelled。
+/// 返回值 = 被取消/中断的任务数（补漏只中断当前任务，见下）。
 pub(crate) fn cancel_runner(state: &AppState, kind: crate::jobs::JobKind) -> Result<usize, String> {
-    if let Ok(guard) = state.runners.lock() {
-        if let Some(h) = guard.get(kind.as_str()) {
-            h.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let active = {
+        let guard = state.runners.lock().map_err(|e| e.to_string())?;
+        match guard.get(kind.as_str()) {
+            Some(h) => {
+                h.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            None => false,
         }
+    };
+    // P1-5 取消语义（SPEC §5.4）：其余 pending 补漏任务**不动**（保留续跑），
+    // 只中断当前任务——由 runner 走 reschedule_interrupted 回 pending 存 cursor。
+    if kind == crate::jobs::JobKind::FaceBackfill {
+        return Ok(if active { 1 } else { 0 });
     }
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     crate::jobs::cancel_pending(&conn, kind)
@@ -1071,6 +1086,17 @@ pub(crate) fn cancel_runner(state: &AppState, kind: crate::jobs::JobKind) -> Res
 fn should_claim(paused: &std::sync::atomic::AtomicBool, cancel: &std::sync::atomic::AtomicBool) -> bool {
     !cancel.load(std::sync::atomic::Ordering::SeqCst)
         && !paused.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// run_loop 单条任务的统一结果（P1-5 拆出补漏分支）。
+enum StepOutcome {
+    /// 普通任务成功。
+    OkJob,
+    /// 补漏完成，`n` = 本次处理脸数（job-progress `done` 语义，CONTRACT §4）。
+    OkFaces(usize),
+    /// 补漏被取消：带保存 cursor 的负载回 pending，`attempts` 不动（K4）。
+    Interrupted(crate::jobs::BackfillPayload),
+    Err(String),
 }
 
 fn run_loop(
@@ -1129,35 +1155,126 @@ fn run_loop(
         };
 
         let photo_id = job.photo_id.clone().unwrap_or_default();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let path = {
+        let step: StepOutcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // P1-5：补漏任务不查主文件、不加载人脸模型——只做向量比对（DESIGN §3.2）
+            if kind == crate::jobs::JobKind::FaceBackfill {
+                let raw = job.payload_json.clone().unwrap_or_else(|| {
+                    crate::jobs::BackfillPayload::new_default().to_json()
+                });
+                let payload = match crate::jobs::parse_backfill_payload(&raw) {
+                    Ok(p) => p,
+                    Err(e) => return StepOutcome::Err(e),
+                };
+                // 先发进度、取 pending 快照再加锁：进度回调在**持锁期间**发事件，
+                // 内部再锁 conn 会死锁（emit_progress 会锁 conn，故快照外提）
+                emit_progress(state, app, kind, done, failed);
+                let pending_snap = {
+                    state.conn.lock().ok()
+                        .and_then(|c| crate::jobs::stats(&c, kind).ok())
+                        .map(|s| s.pending)
+                        .unwrap_or(0)
+                };
                 let conn = match state.conn.lock() {
                     Ok(c) => c,
-                    Err(e) => return Err(format!("锁失败: {}", e)),
+                    Err(e) => return StepOutcome::Err(format!("锁失败: {}", e)),
                 };
-                primary_path_for_photo(&conn, &photo_id)
-            };
-            match path {
-                Some(p) => process_one(state, kind, &photo_id, &p),
-                None => Err(format!("照片 {} 没有主文件路径", photo_id)),
+                // CONTRACT §4 节流：每 20 脸或 100ms 先到者发一次；
+                // `done` = 已处理脸数（本任务前累计 + 本任务内进度）
+                let base_done = done;
+                let failed_snap = failed;
+                let job_faces = std::cell::Cell::new(0usize);
+                let since_emit = std::cell::Cell::new(0usize);
+                let last_emit = std::cell::Cell::new(std::time::Instant::now());
+                let on_progress = |_cursor: i64| {
+                    let n = job_faces.get() + 1;
+                    job_faces.set(n);
+                    let se = since_emit.get() + 1;
+                    since_emit.set(se);
+                    if se >= 20
+                        || last_emit.get().elapsed() >= std::time::Duration::from_millis(100)
+                    {
+                        since_emit.set(0);
+                        last_emit.set(std::time::Instant::now());
+                        let _ = app.emit(
+                            "job-progress",
+                            serde_json::json!({
+                                "kind": kind.as_str(), "done": base_done + n,
+                                "failed": failed_snap, "pending": pending_snap,
+                                "current": null
+                            }),
+                        );
+                    }
+                };
+                match crate::face_cluster::backfill_photo_core_with_progress(
+                    &conn,
+                    &photo_id,
+                    &payload,
+                    cancel.as_ref(),
+                    &on_progress,
+                ) {
+                    Ok(crate::face_cluster::BackfillOutcome::Completed { processed }) => {
+                        StepOutcome::OkFaces(processed)
+                    }
+                    Ok(crate::face_cluster::BackfillOutcome::Interrupted { cursor }) => {
+                        StepOutcome::Interrupted(crate::jobs::BackfillPayload {
+                            cursor,
+                            ..payload
+                        })
+                    }
+                    Err(e) => StepOutcome::Err(e),
+                }
+            } else {
+                let path = {
+                    let conn = match state.conn.lock() {
+                        Ok(c) => c,
+                        Err(e) => return StepOutcome::Err(format!("锁失败: {}", e)),
+                    };
+                    primary_path_for_photo(&conn, &photo_id)
+                };
+                match path {
+                    Some(p) => match process_one(state, kind, &photo_id, &p) {
+                        Ok(()) => StepOutcome::OkJob,
+                        Err(e) => StepOutcome::Err(e),
+                    },
+                    None => StepOutcome::Err(format!("照片 {} 没有主文件路径", photo_id)),
+                }
             }
-        }));
+        }))
+        .unwrap_or(StepOutcome::Err("处理器 panic".to_string()));
 
-        let outcome = match result {
-            Ok(r) => r,
-            Err(_) => Err("处理器 panic".to_string()),
-        };
-        if outcome.is_ok() {
-            done += 1;
-        } else if let Err(ref e) = outcome {
-            failed += 1;
-            crate::log_error!("[jobs] {} 处理失败 {}: {}", kind.as_str(), photo_id, e);
-        }
-
-        // settle 单条失败不影响整队
-        {
-            if let Ok(conn) = state.conn.lock() {
-                let _ = crate::jobs::settle(&conn, &job.id, outcome);
+        match step {
+            StepOutcome::OkJob => {
+                done += 1;
+                // settle 单条失败不影响整队
+                if let Ok(conn) = state.conn.lock() {
+                    let _ = crate::jobs::settle(&conn, &job.id, Ok(()));
+                }
+            }
+            StepOutcome::OkFaces(n) => {
+                done += n;
+                if let Ok(conn) = state.conn.lock() {
+                    let _ = crate::jobs::settle(&conn, &job.id, Ok(()));
+                }
+            }
+            StepOutcome::Interrupted(payload) => {
+                // K4：当前任务回 pending 保存 cursor，attempts 不动；其余 pending 不动
+                if let Ok(conn) = state.conn.lock() {
+                    let _ = crate::jobs::reschedule_interrupted(&conn, &job.id, &payload);
+                }
+                crate::log_info!(
+                    "[queue] 补漏取消 photo={} cursor={}",
+                    photo_id,
+                    payload.cursor
+                );
+                emit_progress(state, app, kind, done, failed);
+                break;
+            }
+            StepOutcome::Err(e) => {
+                failed += 1;
+                crate::log_error!("[jobs] {} 处理失败 {}: {}", kind.as_str(), photo_id, e);
+                if let Ok(conn) = state.conn.lock() {
+                    let _ = crate::jobs::settle(&conn, &job.id, Err(e));
+                }
             }
         }
 
@@ -1346,6 +1463,10 @@ pub fn run_jobs(
             let g = state.face_enabled.lock().map_err(|e| e.to_string())?;
             if !*g { Some("人脸识别未启用，请先在设置中确认启用") } else { None }
         }
+        // 补漏只允许手动 run_face_backfill 触发（SPEC §5.4，绝不自动运行）
+        crate::jobs::JobKind::FaceBackfill => {
+            Some("补漏任务请使用 run_face_backfill 手动触发")
+        }
     };
     if let Some(msg) = check {
         return Err(msg.to_string());
@@ -1362,6 +1483,146 @@ pub fn cancel_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_jso
     let k = crate::jobs::JobKind::parse(&kind)?;
     let cancelled = cancel_runner(&state, k)?;
     Ok(serde_json::json!({ "cancelled": cancelled }))
+}
+
+// ---------------------------------------------------------------------------
+// 人脸聚类夜间补漏（P1-5，2026-12-04；接口按 CONTRACT v2 冻结）
+// ---------------------------------------------------------------------------
+
+/// `run_face_backfill` 返回（CONTRACT §2）。
+/// 注：Rust 侧带 `Face` 前缀——`commands::BackfillResult` 已被
+/// `backfill_image_hashes`（哈希补算）占用，避免类型名冲突；
+/// 前端 TS 接口仍叫 `BackfillResult`（不同文件互不冲突）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceBackfillResult {
+    /// 本次新入队照片数（幂等：已有活跃任务的照片不重复入队）
+    pub enqueued_jobs: i64,
+    /// 候选脸总数（与入队同谓词，只读统计）
+    pub candidate_faces: i64,
+}
+
+/// `face_backfill_status` 返回（CONTRACT §2）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceBackfillStatus {
+    pub pending_jobs: i64,
+    pub running_jobs: i64,
+    pub candidate_faces: i64,
+    pub last_run_at: Option<String>,
+}
+
+/// `cancel_face_backfill` 返回（CONTRACT §2）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelFaceBackfillResult {
+    /// true = 有正在跑的补漏 runner 被请求中断（≤2s 停住）
+    pub cancelled: bool,
+}
+
+/// 写 settings 表的字符串值（UPSERT，`face_backfill_last_run_at` 用）。
+fn write_setting_string(conn: &rusqlite::Connection, key: &str, value: &str) -> Result<(), String> {
+    let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        rusqlite::params![key, json],
+    )
+    .map_err(|e| format!("写入设置失败: {}", e))?;
+    Ok(())
+}
+
+/// 读 settings 表的字符串值（key 不存在或解析失败返回 None）。
+fn read_setting_string(conn: &rusqlite::Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|v| serde_json::from_str::<String>(&v).ok())
+}
+
+/// 手动触发补漏（SPEC §5.4 / CONTRACT §1）：门禁 → 入队候选照片 → 启动 runner。
+/// **绝不自动运行**（enqueue_missing 对 face_backfill 恒返回 0）。
+/// 门禁仅 `face_enabled`（TASKS T3.1）：补漏只比对**已有向量**，不加载人脸模型。
+///
+/// - `limit`：照片数，默认 500、必须 1..=2000（CONTRACT §3）。
+/// - 无候选脸 / 无可用簇心 → `enqueuedJobs=0` 正常返回，不报错。
+/// - 已有 pending（上次取消续跑）时同样会启动 runner。
+#[tauri::command(async)]
+pub fn run_face_backfill(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    limit: Option<i64>,
+) -> Result<FaceBackfillResult, String> {
+    {
+        let enabled = state.face_enabled.lock().map_err(|e| e.to_string())?;
+        if !*enabled {
+            return Err("人脸识别未启用，请先在设置中确认启用".to_string());
+        }
+    }
+    let limit = match limit {
+        None => 500,
+        Some(l) if (1..=2000).contains(&l) => l,
+        Some(_) => return Err("limit 必须在 1 到 2000 之间".to_string()),
+    };
+    let (enqueued, candidate_faces) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let candidate_faces = crate::jobs::count_backfill_candidates(&conn)?;
+        // 无可用簇心 → 不入队（挂了也白挂），按契约正常返回 enqueuedJobs=0
+        let enqueued = if crate::face_cluster::unlocked_centers(&conn)?.is_empty() {
+            0
+        } else {
+            crate::jobs::enqueue_backfill(&conn, limit)? as i64
+        };
+        if enqueued > 0 {
+            write_setting_string(&conn, "face_backfill_last_run_at", &chrono::Utc::now().to_rfc3339())?;
+        }
+        (enqueued, candidate_faces)
+    };
+    // 有任务（新入队或上次取消留下的 pending）才起 runner；幂等：已在跑则不重复起
+    let pending = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::jobs::stats(&conn, crate::jobs::JobKind::FaceBackfill)?.pending
+    };
+    let started = if pending > 0 {
+        let state_arc = state.inner().clone();
+        start_runner(&state_arc, app, crate::jobs::JobKind::FaceBackfill)?
+    } else {
+        false
+    };
+    crate::log_info!(
+        "[queue] run_face_backfill enqueued={} candidates={} started={}",
+        enqueued,
+        candidate_faces,
+        started
+    );
+    Ok(FaceBackfillResult {
+        enqueued_jobs: enqueued,
+        candidate_faces,
+    })
+}
+
+/// 补漏状态（CONTRACT §1，sync）：队列计数 + 候选脸总数 + 最近一次入队时间。
+#[tauri::command]
+pub fn face_backfill_status(state: State<'_, AppState>) -> Result<FaceBackfillStatus, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let stats = crate::jobs::stats(&conn, crate::jobs::JobKind::FaceBackfill)?;
+    let candidate_faces = crate::jobs::count_backfill_candidates(&conn)?;
+    let last_run_at = read_setting_string(&conn, "face_backfill_last_run_at");
+    Ok(FaceBackfillStatus {
+        pending_jobs: stats.pending,
+        running_jobs: stats.running,
+        candidate_faces,
+        last_run_at,
+    })
+}
+
+/// 取消补漏（SPEC §5.4 / CONTRACT §1）：中断当前任务（回 pending 存 cursor，≤2s），
+/// 其余 pending 补漏任务不动，可再次 run_face_backfill 续跑。
+#[tauri::command(async)]
+pub fn cancel_face_backfill(state: State<'_, AppState>) -> Result<CancelFaceBackfillResult, String> {
+    let n = cancel_runner(&state, crate::jobs::JobKind::FaceBackfill)?;
+    Ok(CancelFaceBackfillResult { cancelled: n > 0 })
 }
 
 // ---------------------------------------------------------------------------
@@ -1406,6 +1667,7 @@ pub fn job_runner_states(state: State<'_, AppState>) -> Result<Vec<RunnerState>,
         crate::jobs::JobKind::Embed,
         crate::jobs::JobKind::Ocr,
         crate::jobs::JobKind::Face,
+        crate::jobs::JobKind::FaceBackfill,
     ]
     .iter()
     .map(|k| match guard.get(k.as_str()) {
