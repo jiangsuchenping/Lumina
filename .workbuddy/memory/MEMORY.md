@@ -26,6 +26,9 @@
 - **`@tauri-apps/api` 的 npm 版本必须与 Rust `tauri` crate 同 major.minor**，否则 CLI 报 "version mismatched" 拒绝启动。当前 `~2.12.5` ↔ `tauri 2.12.7`；想升 Rust 侧到 2.13.0 需连带升 `tauri-plugin-dialog`（它锁 `tauri-utils ~2.10.4`，与 2.13.0 要求的 `~2.11.0` 冲突）。
 - **scanner 按 content_hash 去重** → 造"同图不同文件"必须改内容（如缩放 95%），复制文件不会被索引。
 - **前后端字段契约要用测试钉死**：serde 与前端 TS 接口字段名不一致时 `vue-tsc` 查不出（前端接口是手写泛型，无运行时校验），只会在用户点按钮时静默拿到 `undefined`。后端结构体统一 `#[serde(rename_all = "camelCase")]`，并在 Rust 侧加契约测试断言 JSON 键名齐全。
+- **契约快照必须双向校验**：`src-tauri/tests/hardening.rs` 的期望键名从前端 TS interface 抄来（`assert_keys`），`tests/contract.test.mjs` 再反向读前端源码验证快照未漂移——单靠后端序列化结果自证等于没测。这套已抓到真漂移（`ThumbVerifyResult` 缺 `total`）。解析 TS interface 必须花括号深度感知（一行多字段 + 内联对象），按行 split 必漏。
+- **全量回归入口 = `bash scripts/test-all.sh`**（9 组：lib 186 + hardening 9 + 前端 4 组 + 真实模型 E2E 13 + check-specs + doctor）——新增测试要接进去，`--no-e2e` 也要跑 hardening（它不依赖模型）。`cargo test --lib` **不跑** `tests/` 下的集成测试，别拿它冒充全量。
+- **WAL 并发测试的主连接不能提前 drop**：多线程 claim 同一文件库时，最后一个连接关闭会 checkpoint 并删 `-shm`/`-wal`，此时并发打开会报 `attempt to write a readonly database`；setup 连接要活到所有子线程 join 完。
 
 ## 实机取证纪律（本项目血泪）
 

@@ -2,8 +2,9 @@
 # Lumina 全功能自动化测试一键入口。
 #
 # 按层执行，全部来自真实运行（不 mock、不伪造）：
-#   L1-Rust   lib 单测（186）+ 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
-#   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑
+#   L1-Rust   lib 单测（186）+ 加固集成测试（9：契约快照/属性/迁移/并发）
+#             + 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
+#   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑 + 契约交叉校验
 #   静态      doctor.sh 环境自检 + check-specs.mjs 规范一致性
 #
 # 用法：
@@ -52,15 +53,26 @@ if [ "$ONLY_E2E" -eq 0 ]; then
     grep -E "FAILED|panicked" /tmp/lumina-lib-test.log | head -10
   fi
 
-  head1 "L2-前端纯逻辑"
-  for task in test:rank test:lru test:logic; do
+  head1 "L1-Rust 加固集成测试（契约快照 / 属性 / 迁移幂等 / 并发）"
+  (cd src-tauri && cargo test --test hardening > /tmp/lumina-hardening.log 2>&1)
+  if [ $? -eq 0 ]; then
+    N=$(grep -oE "[0-9]+ passed" /tmp/lumina-hardening.log | tail -1)
+    ok "加固测试全过（${N:-?}）"
+  else
+    bad "加固测试存在失败（详见 /tmp/lumina-hardening.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-hardening.log | head -10
+  fi
+
+  head1 "L2-前端纯逻辑 + 契约交叉校验"
+  for task in test:rank test:lru test:logic test:contract; do
     npm run "$task" >/dev/null 2>&1 && ok "$task" || bad "$task 失败"
   done
 fi
 
 if [ "$NO_E2E" -eq 0 ]; then
   head1 "L1-真实模型 E2E（CLIP / OCR / 人脸）"
-  (cd src-tauri && cargo test --tests > /tmp/lumina-e2e.log 2>&1)
+  (cd src-tauri && cargo test --test clip_e2e --test ocr_e2e --test ocr_pipeline_e2e \
+      --test face_e2e --test face_pipeline_e2e > /tmp/lumina-e2e.log 2>&1)
   if [ $? -eq 0 ]; then
     ok "全部 E2E 通过（含 13 项真实模型链路，无跳过）"
   else

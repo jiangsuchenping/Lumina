@@ -16,7 +16,7 @@ interface IndexReport {
   modelDirOk: boolean;
 }
 interface StorageUsage { thumbBytes: number; thumbFiles: number; elapsedMs: number }
-interface ThumbVerifyResult { checked: number; missing: string[]; hasMore: boolean }
+interface ThumbVerifyResult { checked: number; missing: string[]; hasMore: boolean; total: number }
 interface RegenResult { ok: number; failed: number }
 interface RebuildKindResult { deleted: number; enqueued: number }
 interface RunResult { started: boolean }
