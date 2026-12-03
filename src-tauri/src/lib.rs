@@ -145,6 +145,7 @@ pub fn run() {
             commands::set_face_excluded,
             commands::log_frontend,
             commands::reveal_in_folder,
+            commands::photo_path_by_id,
             // 完全重复 / 几乎相同（2026-12-03）
             commands::duplicate_groups,
             commands::similar_groups,

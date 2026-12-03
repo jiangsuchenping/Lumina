@@ -13,6 +13,7 @@ import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import { openPhotoMenu } from "../photoContextMenu";
 
 /** 点击人脸头像 → 请求打开该照片原图（由 App.vue 的查看器承接）。 */
 const emit = defineEmits<{ (e: "open-photo", photoId: string): void }>();
@@ -498,7 +499,11 @@ const reassignTargets = computed(() =>
 
       <div v-else class="person-grid">
         <article v-for="person in persons" :key="person.personId" class="person-card">
-          <div class="person-cover" @click="toggleExpand(person)">
+          <div
+            class="person-cover"
+            @click="toggleExpand(person)"
+            @contextmenu="openPhotoMenu($event, { photoId: person.coverPhotoId || person.members[0]?.photoId })"
+          >
             <img v-if="personCoverFace(person) && faceThumbs[personCoverFace(person)!]"
                  :src="faceThumbs[personCoverFace(person)!]" alt="" />
             <div v-else class="cover-placeholder">👤</div>
@@ -526,8 +531,8 @@ const reassignTargets = computed(() =>
           <div v-if="expandedId === person.personId" class="member-list">
             <div v-for="m in person.members" :key="m.faceId" class="member" :class="{ excluded: m.isExcluded }">
               <img v-if="faceThumbs[m.faceId]" :src="faceThumbs[m.faceId]" class="member-thumb"
-                   title="点击查看原图" @click="emit('open-photo', m.photoId)" />
-              <div v-else class="member-thumb placeholder" title="点击查看原图"
+                   title="点击查看原图；右击打开文件位置" @click="emit('open-photo', m.photoId)" @contextmenu="openPhotoMenu($event, { photoId: m.photoId })" />
+              <div v-else class="member-thumb placeholder" title="点击查看原图；右击打开文件位置" @contextmenu="openPhotoMenu($event, { photoId: m.photoId })"
                    @click="emit('open-photo', m.photoId)">…</div>
               <div class="member-tools">
                 <button class="mini" title="改归属到其他人物簇" @click="openReassign(m)">改</button>
@@ -561,8 +566,8 @@ const reassignTargets = computed(() =>
         <div class="unassigned-grid">
           <div v-for="m in unassignedSorted" :key="m.faceId" class="member" :class="{ excluded: m.isExcluded }">
             <img v-if="faceThumbs[m.faceId]" :src="faceThumbs[m.faceId]" class="member-thumb"
-                 title="点击查看原图" @click="emit('open-photo', m.photoId)" />
-            <div v-else class="member-thumb placeholder" title="点击查看原图"
+                 title="点击查看原图；右击打开文件位置" @click="emit('open-photo', m.photoId)" @contextmenu="openPhotoMenu($event, { photoId: m.photoId })" />
+            <div v-else class="member-thumb placeholder" title="点击查看原图；右击打开文件位置" @contextmenu="openPhotoMenu($event, { photoId: m.photoId })"
                  @click="emit('open-photo', m.photoId)">…</div>
             <div class="member-tools">
               <template v-if="m.isExcluded">

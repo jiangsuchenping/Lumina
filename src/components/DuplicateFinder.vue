@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed } from "vue";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { revealFile } from "../revealFile";
+import { openPhotoMenu } from "../photoContextMenu";
 
 // 「完全重复 / 几乎相同」检测面板（2026-12-03）
 // 完全重复：content_hash 相同（扫描时已复用 photo_id，这里按 photo 分组列出所有路径）
@@ -38,7 +38,6 @@ const errorMsg = ref("");
 const thumbUrls = ref<Record<string, string>>({});
 const backfillMsg = ref("");
 const backfilling = ref(false);
-const revealMsg = ref("");
 // 大图对比：点任一缩略图打开，组内左右切换（原图走 asset protocol，不经 IPC 复制）
 const lightbox = ref<{ paths: string[]; index: number; title: string } | null>(null);
 
@@ -51,9 +50,10 @@ function stepLightbox(delta: number) {
   if (!lb) return;
   lb.index = (lb.index + delta + lb.paths.length) % lb.paths.length;
 }
-async function revealPath(path: string) {
-  const err = await revealFile(path);
-  revealMsg.value = err ? `定位失败: ${err}` : `已定位到: ${path}`;
+/** 路径只在 tooltip 里显示文件名，不把完整路径铺在面板上。 */
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
 const emptyText = computed(() =>
@@ -155,7 +155,6 @@ onBeforeUnmount(() => {
         <button :disabled="loading" @click="load">重新检测</button>
       </div>
       <p v-if="backfillMsg" class="df-hint">{{ backfillMsg }}</p>
-      <p v-if="revealMsg" class="df-hint">{{ revealMsg }}</p>
       <p v-if="errorMsg" class="df-error">{{ errorMsg }}</p>
 
       <div class="df-body">
@@ -166,25 +165,29 @@ onBeforeUnmount(() => {
         <div v-if="tab === 'exact'" class="df-groups">
           <div v-for="g in exactGroups" :key="g.photoId" class="df-group">
             <div class="df-group-head">
-              <img
-                v-if="thumbUrls[g.photoId]"
-                :src="thumbUrls[g.photoId]"
-                class="df-thumb clickable"
-                title="点击查看原图"
-                alt=""
-                @click="openLightbox(g.paths, 0, g.name)"
-              />
-              <div>
-                <strong>{{ g.name }}</strong>
-                <span class="df-badge">{{ g.count }} 个相同副本</span>
+              <strong>{{ g.name }}</strong>
+              <span class="df-badge">{{ g.count }} 个相同副本</span>
+            </div>
+            <!-- 每个副本一张缩略图：左键看原图、右击定位；不再铺完整路径 -->
+            <div class="df-thumbs">
+              <div v-for="(p, pi) in g.paths" :key="p" class="df-tile">
+                <img
+                  v-if="thumbUrls[g.photoId]"
+                  :src="thumbUrls[g.photoId]"
+                  class="df-tile-img"
+                  :title="`${fileName(p)} · 点击查看原图 / 右击定位文件`"
+                  alt=""
+                  @click="openLightbox(g.paths, pi, g.name)"
+                  @contextmenu="openPhotoMenu($event, { path: p, label: fileName(p) })"
+                />
+                <div
+                  v-else
+                  class="df-tile-empty"
+                  @contextmenu="openPhotoMenu($event, { path: p, label: fileName(p) })"
+                >无缩略图</div>
+                <span class="df-tile-label">{{ fileName(p) }}</span>
               </div>
             </div>
-            <ul class="df-paths">
-              <li v-for="p in g.paths" :key="p" :title="p">
-                <span>{{ p }}</span>
-                <button class="df-locate" title="在文件夹中显示并选中该文件" @click="revealPath(p)">定位</button>
-              </li>
-            </ul>
           </div>
         </div>
 
@@ -201,9 +204,10 @@ onBeforeUnmount(() => {
                   v-if="thumbUrls[g.photoId]"
                   :src="thumbUrls[g.photoId]"
                   class="df-tile-img"
-                  title="点击查看原图"
+                  title="点击查看原图 / 右击定位文件"
                   alt=""
                   @click="openLightbox([g.path, ...g.matches.map(m => m.path)], 0, g.name)"
+                  @contextmenu="openPhotoMenu($event, { path: g.path, label: fileName(g.path) })"
                 />
                 <div class="df-tile-empty" v-else>无缩略图</div>
                 <span class="df-tile-label">原图</span>
@@ -213,20 +217,15 @@ onBeforeUnmount(() => {
                   v-if="thumbUrls[m.photoId]"
                   :src="thumbUrls[m.photoId]"
                   class="df-tile-img"
-                  title="点击查看原图"
+                  title="点击查看原图 / 右击定位文件"
                   alt=""
                   @click="openLightbox([g.path, ...g.matches.map(x => x.path)], mi + 1, g.name)"
+                  @contextmenu="openPhotoMenu($event, { path: m.path, label: fileName(m.path) })"
                 />
                 <div class="df-tile-empty" v-else>无缩略图</div>
                 <span class="df-tile-label df-dist">距离 {{ m.distance }}</span>
               </div>
             </div>
-            <ul class="df-paths">
-              <li v-for="m in g.matches" :key="m.photoId" :title="m.path">
-                <span>{{ m.name }} · {{ m.path }}</span>
-                <button class="df-locate" title="在文件夹中显示并选中该文件" @click="revealPath(m.path)">定位</button>
-              </li>
-            </ul>
           </div>
         </div>
       </div>
@@ -243,10 +242,11 @@ onBeforeUnmount(() => {
         :src="convertFileSrc(lightbox.paths[lightbox.index])"
         :alt="lightbox.title"
         @click.self="lightbox = null"
+        @contextmenu="openPhotoMenu($event, { path: lightbox!.paths[lightbox!.index], label: fileName(lightbox!.paths[lightbox!.index]) })"
       />
       <div class="df-lb-bar">
         <button v-if="lightbox.paths.length > 1" @click="stepLightbox(-1)">← 上一张</button>
-        <button title="在文件夹中显示当前原图" @click="revealPath(lightbox.paths[lightbox.index])">定位文件</button>
+        <span class="df-lb-hint">右击图片可打开文件位置</span>
         <button v-if="lightbox.paths.length > 1" @click="stepLightbox(1)">下一张 →</button>
       </div>
     </div>
@@ -300,10 +300,7 @@ onBeforeUnmount(() => {
   background: #fbfcfe;
 }
 .df-group-head { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #1f2937; }
-.df-thumb { width: 54px; height: 54px; object-fit: cover; border-radius: 5px; background: #eef2f7; }
-.df-thumb.clickable { cursor: zoom-in; border: 1px solid #dbe3ef; }
-.df-thumb.clickable:hover { border-color: #2563eb; }
-/* 并排缩略图：组内原图与各匹配图一目了然，点开看原图 */
+/* 并排缩略图：组内每个副本/匹配图一张，点开看原图、右击定位文件 */
 .df-thumbs { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .df-tile {
   width: 118px; border: 1px solid #e2e8f0; border-radius: 6px;
@@ -318,14 +315,8 @@ onBeforeUnmount(() => {
 .df-tile-label {
   display: block; padding: 3px 0; font-size: 11px; color: #475569;
   border-top: 1px solid #eef2f7; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
 }
-.df-locate {
-  margin-left: 8px; flex: none;
-  border: 1px solid #bfdbfe; background: #eff6ff; color: #1e40af;
-  border-radius: 4px; padding: 1px 7px; font-size: 10px; cursor: pointer;
-}
-.df-locate:hover { background: #dbeafe; }
-.df-paths li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 /* 原图对比灯箱 */
 .df-lightbox {
   position: fixed; inset: 0; z-index: 120;
@@ -343,7 +334,8 @@ onBeforeUnmount(() => {
   max-width: 88vw; max-height: 78vh; object-fit: contain;
   border-radius: 4px; cursor: zoom-out;
 }
-.df-lb-bar { display: flex; gap: 10px; }
+.df-lb-bar { display: flex; gap: 10px; align-items: center; }
+.df-lb-hint { color: #9aa0ad; font-size: 11px; }
 .df-lb-bar button {
   border: 1px solid rgba(255,255,255,.28); border-radius: 5px;
   background: rgba(255,255,255,.10); color: #fff;
@@ -354,8 +346,6 @@ onBeforeUnmount(() => {
   display: inline-block; margin-left: 10px; padding: 1px 8px; border-radius: 999px;
   background: #fef3c7; color: #92400e; font-size: 11px;
 }
-.df-paths { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: #64748b; line-height: 1.7; }
-.df-paths li { word-break: break-all; }
 .df-dist { color: #2563eb; margin-right: 6px; }
 .df-foot {
   margin: 0; padding: 10px 20px; border-top: 1px solid #e8ecf3;

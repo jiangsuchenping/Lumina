@@ -1065,6 +1065,28 @@ fn emit_progress(
 // 队列命令（P0-1）
 // ---------------------------------------------------------------------------
 
+/// 按 photoId 取一个代表原图路径（人物相册等人脸缩略图右键菜单用）。
+/// 优先 role='primary'，否则按 path 排序取第一条；不写人脸图片/特征到日志。
+fn photo_path_by_id_core(conn: &Connection, photo_id: &str) -> Result<String, String> {
+    let path = conn
+        .query_row(
+            "SELECT path FROM files WHERE photo_id=?1 \
+             ORDER BY CASE WHEN role='primary' THEN 0 ELSE 1 END, path LIMIT 1",
+            params![photo_id],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|_| format!("找不到该照片的原图路径: {}", photo_id))?;
+    crate::log_debug!("[reveal] 按 photoId 解析原图路径成功");
+    Ok(path)
+}
+
+/// 前端右键菜单：只有 photoId 时先解析出原图路径再定位。
+#[tauri::command]
+pub fn photo_path_by_id(state: State<'_, AppState>, photo_id: String) -> Result<String, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    photo_path_by_id_core(&conn, &photo_id)
+}
+
 /// 在系统文件管理器中定位到文件/目录并选中它（2026-12-03）。
 ///
 /// 用 std::process::Command 直接调系统命令，不引入 tauri-plugin-opener 依赖：
@@ -2798,6 +2820,30 @@ mod tests {
         assert_eq!(groups[0].matches.len(), 1);
         assert_eq!(groups[0].matches[0].photo_id, "pb");
         assert_eq!(groups[0].matches[0].distance, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 右键菜单按 photoId 取路径：优先 primary，找不到时返回可读错误。
+    #[test]
+    fn photo_path_by_id_prefers_primary() {
+        let dir = std::env::temp_dir().join(format!("lumina-pathbyid-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let now = "2024-01-01T00:00:00+00:00";
+        conn.execute(
+            "INSERT INTO photos (id,content_hash,display_name,created_at,updated_at) \
+             VALUES ('p1','h1','a.jpg',?1,?1)", params![now],
+        ).unwrap();
+        for (id, path, role) in [("f1", "z:/copy.jpg", "duplicate"), ("f2", "a:/primary.jpg", "primary")] {
+            conn.execute(
+                "INSERT INTO files (id,photo_id,path,size_bytes,mtime,file_type,role,indexed_at) \
+                 VALUES (?1,'p1',?2,1,?3,'jpg',?4,?3)",
+                params![id, path, now, role],
+            ).unwrap();
+        }
+        assert_eq!(photo_path_by_id_core(&conn, "p1").unwrap(), "a:/primary.jpg");
+        assert!(photo_path_by_id_core(&conn, "missing").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

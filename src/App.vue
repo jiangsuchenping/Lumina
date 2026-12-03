@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, computed, watch } from "vue";
+import { ref, reactive, onMounted, onBeforeUnmount, computed, watch } from "vue";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
@@ -9,9 +9,12 @@ import JobFailures from "./components/JobFailures.vue";
 import IndexHealth from "./components/IndexHealth.vue";
 import DuplicateFinder from "./components/DuplicateFinder.vue";
 import PhotoGrid from "./components/PhotoGrid.vue";
+import PhotoContextMenu from "./components/PhotoContextMenu.vue";
+import { openPhotoMenu } from "./photoContextMenu";
+import { logFrontend } from "./frontendLog";
 import { LruCache } from "./lruCache";
-import { revealFile } from "./revealFile";
 import { kneeCut } from "./searchRank";
+import appIcon from "./assets/app-icon.png";
 
 interface Photo {
   id: string;
@@ -232,11 +235,6 @@ const showIndexHealth = ref(false);
 // 完全重复 / 几乎相同检测面板
 const showDuplicateFinder = ref(false);
 
-/** 前端日志桥（2026-12-03）：写进后端同一份落盘日志；失败静默，绝不影响业务。 */
-function logFrontend(level: "debug" | "info" | "warn" | "error", message: string, source?: string) {
-  void invoke("log_frontend", { level, message, source: source ?? null }).catch(() => {});
-}
-
 /** 全局错误兜底：双击 exe 时没有开发者工具，必须把前端异常落到文件里。 */
 function onGlobalError(e: ErrorEvent) {
   logFrontend("error", `${e.message} @ ${e.filename}:${e.lineno}:${e.colno}`, "window.error");
@@ -420,7 +418,12 @@ interface YearBucket { year: number; count: number; offset: number; }
 interface YearOffset { offset: number; exists: boolean; }
 const PAGE = 200;            // 每页元数据条数（DESIGN §3.1）
 const MAX_PAGES = 5;        // 页 LRU 上限：保留最近 5 页（≈1000 条元数据）
-const pageCache = new Map<number, Photo[]>();
+/**
+ * 页缓存必须是响应式 Map：PhotoGrid 的 renderRows computed 通过 getAt 读取它，
+ * 普通 Map 的 set 不会被 Vue 追踪 → 首屏拉到数据后网格不重算，
+ * 要等改窗体大小触发 ResizeObserver 才刷新（2026-12-03 首屏空白根因）。
+ */
+const pageCache = reactive(new Map<number, Photo[]>());
 let pageOrder: number[] = [];              // 页访问顺序（手动 LRU）
 const inflightPages = new Set<number>();
 const pageTotal = ref(0);
@@ -448,6 +451,7 @@ async function ensurePages(from: number, to: number) {
       pageCache.set(p, page.items);
       pageTotal.value = page.total;
       pageReady.value = true;
+      logFrontend("debug", `[grid] 页 ${p} 已加载 ${page.items.length} 条 total=${page.total}`, "grid");
       pageOrder = [p, ...pageOrder.filter((x) => x !== p)];
       while (pageOrder.length > MAX_PAGES) pageCache.delete(pageOrder.pop()!);
     } catch {
@@ -515,15 +519,20 @@ function onGridRange(r: { from: number; to: number }) {
     const p = getPhotoAt(i);
     if (p && !thumbUrls.value[p.id]) ids.push(p.id);
   }
-  if (ids.length) loadThumbsByIds(ids);
+  if (ids.length) {
+    logFrontend("debug", `[grid] 预取缩略图 ${ids.length} 张 range=${r.from}-${r.to}`, "grid");
+    loadThumbsByIds(ids);
+  }
 }
 
 // 扫描后/首屏：清空旧页 → 重新拉第 0 页 + 刷新年份尺
 async function initVirtualGrid() {
   if (!USE_VIRTUAL_GRID) return;
+  logFrontend("debug", "[grid] initVirtualGrid 开始", "grid");
   await resetPaging();
   await loadYears();
   await ensurePages(0, PAGE - 1);
+  logFrontend("info", `[grid] initVirtualGrid 完成 total=${pageTotal.value} 缓存页数=${pageCache.size}`, "grid");
 }
 
 // 加载模型就绪状态
@@ -844,12 +853,6 @@ function onBackdropClick() {
 }
 
 /** 按 photoId 打开查看器（人物相册点头像查看原图用）。 */
-/** 在资源管理器中定位并选中这张照片的原图（失败只提示，不影响浏览）。 */
-async function revealPhoto(photo: Photo) {
-  const err = await revealFile(photo.filePath);
-  message.value = err ? `定位文件失败: ${err}` : `已定位到: ${photo.filePath}`;
-}
-
 function openViewerById(photoId: string) {
   const p = photos.value.find((x) => x.id === photoId);
   if (p) openViewer(p);
@@ -1055,7 +1058,7 @@ onBeforeUnmount(() => {
     <template v-else>
     <aside class="sidebar">
       <div class="brand">
-        <div class="logo">◎</div>
+        <img class="logo" :src="appIcon" alt="" />
         <div>
           <h1>Lumina</h1>
           <span class="subtitle">本地智能照片库</span>
@@ -1254,13 +1257,19 @@ onBeforeUnmount(() => {
           :thumb-urls="thumbUrls"
           :total="browseTotalEffective"
           @select="openViewer"
-          @reveal="revealPhoto"
           @range="onGridRange"
         />
 
         <!-- P0-4 搜索/回退模式：全量 v-for（结果 ≤100 条，不需虚拟化；DESIGN §0.1） -->
         <div v-else class="grid">
-          <div v-for="photo in visiblePhotos" :key="photo.id" class="card" :title="photo.filePath" @click="openViewer(photo)">
+          <div
+            v-for="photo in visiblePhotos"
+            :key="photo.id"
+            class="card"
+            :title="photo.filePath"
+            @click="openViewer(photo)"
+            @contextmenu="openPhotoMenu($event, { photoId: photo.id, path: photo.filePath, label: photo.name })"
+          >
             <div class="thumb-wrap">
               <img
                 v-if="thumbUrls[photo.id]"
@@ -1268,7 +1277,6 @@ onBeforeUnmount(() => {
                 :alt="photo.name"
               />
               <div v-else class="thumb-placeholder">{{ photo.width ? `${photo.width}×${photo.height}` : "暂无缩略图" }}</div>
-              <button class="pg-reveal" title="在文件夹中显示原图" @click.stop="revealPhoto(photo)">定位</button>
               <!-- 统一搜索命中：综合匹配度% + 来源标签（语义/文字）。
                    语义无清晰边界（弱相关）时不显示百分比，避免把噪声包装成"匹配"。 -->
               <span v-if="photo.score !== undefined" class="score-badge" :class="{ weak: resultOf(photo.id)?.weak }">
@@ -1324,6 +1332,7 @@ onBeforeUnmount(() => {
           @pointermove="onImgPointerMove"
           @pointerup="onImgPointerUp"
           @pointercancel="onImgPointerUp"
+          @contextmenu="openPhotoMenu($event, { photoId: viewerPhoto!.id, path: viewerPhoto!.filePath, label: viewerPhoto!.name })"
         />
         <button
           v-if="viewerIndex >= 0 && viewerIndex < visiblePhotos.length - 1"
@@ -1340,11 +1349,14 @@ onBeforeUnmount(() => {
         <div class="viewer-caption">
           <span class="viewer-name">{{ viewerPhoto.name }}</span>
           <span class="viewer-meta">{{ formatDate(viewerPhoto.takenAt) }} · {{ viewerPhoto.width }}×{{ viewerPhoto.height }}</span>
-          <button class="viewer-reveal" title="在文件夹中显示（选中原图）" @click.stop="revealPhoto(viewerPhoto!)">定位文件</button>
+          <span class="viewer-hint">右击图片可打开文件位置</span>
         </div>
       </div>
     </main>
     </template>
+
+    <!-- 全局照片右键菜单：网格 / 搜索 / 人物相册 / 重复面板 / 查看器共用 -->
+    <PhotoContextMenu @notice="message = $event" />
   </div>
 </template>
 
@@ -1364,10 +1376,10 @@ body { margin: 0; }
   padding: 20px 16px; gap: 18px; overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 12px; }
+/* 界面 logo 与 Windows 图标同源（src-tauri/icons 同一套设计），保持一致 */
 .logo {
   width: 40px; height: 40px; border-radius: 10px;
-  background: linear-gradient(135deg, #4f7cff, #7a4fff);
-  color: #fff; font-size: 24px; display: grid; place-items: center;
+  display: block; object-fit: contain; flex: none;
 }
 .brand h1 { margin: 0; font-size: 18px; }
 .subtitle { font-size: 11px; color: #8a90a0; }
@@ -1518,16 +1530,7 @@ body { margin: 0; }
   font-size: 10px; opacity: 0.85;
 }
 .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
-/* 卡片 hover 时右下角「定位」按钮（虚拟网格与非虚拟网格共用） */
-.pg-reveal {
-  position: absolute; right: 6px; bottom: 6px;
-  border: 1px solid rgba(255,255,255,.35); border-radius: 4px;
-  background: rgba(20,22,30,.70); color: #fff;
-  font-size: 10px; padding: 2px 7px; cursor: pointer;
-  opacity: 0; transition: opacity .12s;
-}
-.card:hover .pg-reveal { opacity: 1; }
-.pg-reveal:hover { background: rgba(20,22,30,.9); }
+/* 卡片定位改由统一右键菜单提供：无需Hover按钮，也避免遮挡缩略图 */
 .thumb-placeholder { font-size: 12px; color: #aab0bd; }
 .card-meta { padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
 .card-name {
@@ -1710,11 +1713,5 @@ body { margin: 0; }
 }
 .viewer-name { font-size: 13px; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-meta { font-size: 11px; color: #9aa0ad; }
-.viewer-reveal {
-  pointer-events: auto; margin-top: 5px;
-  border: 1px solid rgba(255,255,255,.24); border-radius: 5px;
-  background: rgba(20,22,30,.72); color: #e8eaef;
-  font-size: 11px; padding: 3px 10px; cursor: pointer;
-}
-.viewer-reveal:hover { background: rgba(255,255,255,.18); }
+.viewer-hint { font-size: 11px; color: #9aa0ad; }
 </style>
