@@ -44,6 +44,8 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("TagInfo", &["color", "id", "kind", "name", "photoCount"]),
     ("TagChange", &["changed"]),
     ("DeleteTagResult", &["removedRelations"]),
+    ("ColorBackfillResult", &["cancelled", "failed", "processed", "remaining", "skipped"]),
+    ("ColorReport", &["byBucket", "remaining", "total", "withColor"]),
     // 注：model_status / ocr_status / face_status 命令返回的是手工 json!，
     // 前端 interface 是其子集（且带 loaded/error/paths 等附加键），
     // 结构体本身带 snake_case 路径字段，不直接序列化给前端，故不进快照。
@@ -184,6 +186,28 @@ fn contract_snapshot_tags() {
     assert_keys("DeleteTagResult", &DeleteTagResult { removed_relations: 5 });
 }
 
+/// P1-3 主色回填的两个返回结构（I6 契约）。
+#[test]
+fn contract_snapshot_color_backfill() {
+    use lumina_lib::dominant_color::{ColorBackfillResult, ColorReport};
+
+    assert_keys("ColorBackfillResult", &ColorBackfillResult {
+        processed: 1,
+        skipped: 2,
+        failed: 3,
+        cancelled: false,
+        remaining: 4,
+    });
+    let mut by_bucket = std::collections::BTreeMap::new();
+    by_bucket.insert("red".to_string(), 1);
+    assert_keys("ColorReport", &ColorReport {
+        total: 10,
+        with_color: 8,
+        remaining: 2,
+        by_bucket,
+    });
+}
+
 #[test]
 fn contract_snapshot_list_photos_item_keys() {
     // Photo 是命令内 serde_json::json! 手写的，前端 interface Photo 有 7 个键。
@@ -305,7 +329,7 @@ fn property_cosine_similarity_symmetric_and_bounded() {
     }
 }
 
-// ============ 3. 迁移链幂等：空库 v0 → v6，重复执行 ============
+// ============ 3. 迁移链幂等：空库 v0 → v7，重复执行 ============
 
 #[test]
 fn migration_chain_is_idempotent_and_preserves_data() {
@@ -314,7 +338,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第一次：空库跑全链
     db::run_migrations(&conn).unwrap();
     let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v, 6, "空库迁移后 user_version 应为 6");
+    assert_eq!(v, 7, "空库迁移后 user_version 应为 7");
 
     // 造一行数据，验证重复迁移不破坏它
     conn.execute(
@@ -325,7 +349,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第二次：重复执行必须幂等（ALTER TABLE ADD COLUMN 曾在此踩坑）
     db::run_migrations(&conn).unwrap();
     let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v2, 6, "重复迁移后 user_version 不应变化");
+    assert_eq!(v2, 7, "重复迁移后 user_version 不应变化");
 
     // 完整性检查
     let integrity: String = conn
@@ -337,7 +361,8 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     let n: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 1, "重复迁移丢失了数据");
     for table in ["scan_roots", "photos", "files", "thumbnails", "embeddings",
-                  "faces", "persons", "face_person", "image_hashes", "ocr_docs", "jobs"] {
+                  "faces", "persons", "face_person", "image_hashes", "ocr_docs", "jobs",
+                  "color_backfill_state", "color_backfill_items"] {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
             rusqlite::params![table], |r| r.get(0),
@@ -355,6 +380,16 @@ fn migration_chain_is_idempotent_and_preserves_data() {
         [], |r| r.get(0),
     ).unwrap();
     assert!(has_idx, "0004 的 idx_jobs_active 唯一索引缺失");
+    // 0007 的 photos 三列与回填状态初始行都要在
+    for col in ["dominant_color", "color_bucket", "color_version"] {
+        let has: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name='{col}')"),
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(has, "0007 的 photos.{col} 列缺失");
+    }
+    let state_rows: i64 = conn.query_row("SELECT COUNT(*) FROM color_backfill_state", [], |r| r.get(0)).unwrap();
+    assert_eq!(state_rows, 1, "0007 应插入 color_backfill_state 初始行");
 }
 
 // ============ 4. 并发压测：多线程原子 claim ============

@@ -4,6 +4,7 @@
 pub mod clip;
 pub mod commands;
 pub mod db;
+pub mod dominant_color;
 pub mod exif_reader;
 pub mod face;
 pub mod face_cluster;
@@ -124,6 +125,9 @@ pub fn run() {
             commands::tag_photos,
             commands::untag_photos,
             commands::tags_for_photo,
+            commands::backfill_colors,
+            commands::cancel_color_backfill,
+            commands::color_report,
             commands::verify_thumbnails,
             commands::regenerate_thumbs,
             commands::index_report,

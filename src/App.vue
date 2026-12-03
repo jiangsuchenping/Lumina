@@ -417,6 +417,21 @@ interface TagInfo {
 interface TagChange { changed: number }
 interface DeleteTagResult { removedRelations: number }
 
+// P1-3 主色回填（specs/dominant-color/CONTRACT.md §2，键名由 contract.test.mjs 钉死）
+interface ColorBackfillResult {
+  processed: number;
+  skipped: number;
+  failed: number;
+  cancelled: boolean;
+  remaining: number;
+}
+interface ColorReport {
+  total: number;
+  withColor: number;
+  remaining: number;
+  byBucket: Record<string, number>;
+}
+
 const PAGE = 200;            // 每页元数据条数（DESIGN §3.1）
 const MAX_PAGES = 5;        // 页 LRU 上限：保留最近 5 页（≈1000 条元数据）
 /**

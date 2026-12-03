@@ -69,3 +69,20 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # scripts/download-models.sh 统一下载并做 SHA256 校验）与 download-binaries
 # （构建期不联网），改用 load-dynamic 复用应用已加载的 onnxruntime.dll。
 rapidocr-core = { version = "0.3.1", default-features = false, features = ["load-dynamic"] }
+
+# ===== dev profile 覆盖：图片解码链开优化 =====
+# cargo test 跑在 debug profile，image/zune-jpeg 无优化时解码慢 5-10 倍，
+# 会让 color_one P95（SPEC 验收线 30ms）虚高失真。只优化这几个解码 crate，
+# 不动其余依赖的编译时间；release profile 不受影响（本就 -O）。
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3

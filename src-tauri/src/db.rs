@@ -17,7 +17,9 @@ pub const MIGRATION_0004: &str = include_str!("../../migrations/0004_jobs_active
 pub const MIGRATION_0005: &str = include_str!("../../migrations/0005_files_path_mtime_index.sql");
 /// 0006 标签 schema：两条索引。列由下方守卫 ALTER，不写进 SQL 文件。
 pub const MIGRATION_0006: &str = include_str!("../../migrations/0006_tag_schema.sql");
-const SCHEMA_VERSION: u32 = 6;
+/// 0007 主色：回填状态表/索引/初始行。photos 三列由下方守卫 ALTER。
+pub const MIGRATION_0007: &str = include_str!("../../migrations/0007_dominant_color.sql");
+const SCHEMA_VERSION: u32 = 7;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -85,6 +87,17 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             "TEXT NOT NULL DEFAULT ''",
         )?;
         tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
+    if current < 7 {
+        // 0007 自身原子：状态表、索引、初始行、三列、user_version 同一事务。
+        // 失败时 Transaction 丢弃即回滚（I1 的失败注入用同名表制造索引冲突）。
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_0007)?;
+        add_column_if_missing(&tx, "photos", "dominant_color", "TEXT")?;
+        add_column_if_missing(&tx, "photos", "color_bucket", "TEXT")?;
+        add_column_if_missing(&tx, "photos", "color_version", "TEXT")?;
+        tx.pragma_update(None, "user_version", 7)?;
         tx.commit()?;
     }
     Ok(())
@@ -394,6 +407,17 @@ mod tests {
         conn
     }
 
+    /// 真实 v6 状态：批次 1–6 + 0006 的三列守卫 ALTER（复刻 run_migrations 的 v6 分支）。
+    fn open_v6() -> Connection {
+        let conn = open_v5();
+        conn.execute_batch(MIGRATION_0006).unwrap();
+        add_column_if_missing(&conn, "tags", "color", "TEXT").unwrap();
+        add_column_if_missing(&conn, "tags", "created_at", "TEXT NOT NULL DEFAULT ''").unwrap();
+        add_column_if_missing(&conn, "photo_tags", "created_at", "TEXT NOT NULL DEFAULT ''").unwrap();
+        conn.pragma_update(None, "user_version", 6u32).unwrap();
+        conn
+    }
+
     fn insert_photo(conn: &Connection, id: &str, hash: &str) {
         conn.execute(
             "INSERT INTO photos (id, content_hash, created_at, updated_at) VALUES (?1, ?2, 't', 't')",
@@ -467,8 +491,8 @@ mod tests {
         );
 
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(SCHEMA_VERSION, 7);
     }
 
     /// G6：0006 事务中途失败 → 索引 / 三列 / user_version 全部回滚（故障注入）。
@@ -533,13 +557,13 @@ mod tests {
             .unwrap();
         assert!(tags_rows >= 0 && pt_rows >= 0, "既有数据可读");
 
-        // 5. 清除故障条件后能正常升到 v6（回滚不留不可恢复状态）
+        // 5. 清除故障条件后能正常升到最新版（回滚不留不可恢复状态）
         conn.execute_batch("DROP TABLE idx_photo_tags_tag").unwrap();
         run_migrations(&conn).unwrap();
         let v2: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v2, 6, "移除故障条件后应能正常迁移到 v6");
+        assert_eq!(v2, SCHEMA_VERSION, "移除故障条件后应能正常迁移到最新版");
         assert!(
             table_has_column(&conn, "tags", "color").unwrap(),
             "正常迁移后应有 tags.color"
@@ -608,7 +632,7 @@ mod tests {
         assert_eq!(tags, 1);
         assert_eq!(links, 1);
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, SCHEMA_VERSION);
     }
 
     /// G5：3 张照片、2 个标签、2 条关联，迁移前后原字段逐字一致。
@@ -689,6 +713,103 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unknown, 2, "升级前的标签创建时间必须留空");
+    }
+
+    /// I1：v6 → v7 加 photos 三列 + 2 张状态表，幂等且数据不丢；
+    /// 故障注入（同名占位表撞索引名）时整体回滚、版本不推进。
+    #[test]
+    fn migration_0007_from_v6_adds_color_schema() {
+        let conn = open_v6();
+        insert_photo(&conn, "p1", "h1");
+        conn.execute(
+            "INSERT INTO tags (id, name, kind, source, confidence) VALUES ('t1','风景','auto','model',0.5)",
+            [],
+        )
+        .unwrap();
+
+        // 1. 正常迁移：3 列 + 2 表 + 索引 + 初始行 + 版本 7
+        run_migrations(&conn).unwrap();
+        for col in ["dominant_color", "color_bucket", "color_version"] {
+            let (ty, notnull, dflt) = column_def(&conn, "photos", col);
+            assert_eq!(ty, "TEXT", "photos.{col} 应为 TEXT");
+            assert_eq!(notnull, 0, "photos.{col} 可空（历史行留 NULL）");
+            assert!(dflt.is_none(), "photos.{col} 无默认值");
+        }
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+                 AND name IN ('color_backfill_state','color_backfill_items')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2, "两张回填状态表必须建成");
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_color_backfill_status'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "状态索引必须建成");
+        let (sid, cancelled): (i64, i64) = conn
+            .query_row("SELECT id, cancelled FROM color_backfill_state", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((sid, cancelled), (1, 0), "初始状态行 id=1 cancelled=0");
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 7);
+
+        // 2. 幂等 + 数据不丢：跑两遍，行数与字段不变
+        run_migrations(&conn).unwrap();
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        let tags: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
+        assert_eq!((photos, tags), (1, 1), "重复迁移不得丢数据");
+        let color_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('photos') \
+                 WHERE name IN ('dominant_color','color_bucket','color_version')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(color_cols, 3, "重复迁移不得重复加列");
+
+        // 3. 故障注入（独立 fresh v6 连接）：占位表撞索引名 → 0007 事务整体回滚
+        let f = open_v6();
+        f.execute_batch("CREATE TABLE idx_color_backfill_status(x)").unwrap();
+        let err = run_migrations(&f).unwrap_err();
+        assert!(
+            err.to_string().contains("idx_color_backfill_status"),
+            "错误应指向冲突对象，实际: {err}"
+        );
+        let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 6, "失败后版本不得推进");
+        let tables: i64 = f
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+                 AND name IN ('color_backfill_state','color_backfill_items')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "回滚不得留下 0007 的半成品表");
+        let color_cols: i64 = f
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('photos') \
+                 WHERE name IN ('dominant_color','color_bucket','color_version')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(color_cols, 0, "回滚不得留下 0007 的半成品列");
+
+        // 4. 清除故障 → 正常升到 7，数据完好
+        f.execute_batch("DROP TABLE idx_color_backfill_status").unwrap();
+        run_migrations(&f).unwrap();
+        let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 7, "清除故障后应升到 7");
+        let tags: i64 = f.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
+        assert_eq!(tags, 0, "恢复后 fresh 库可正常迁移");
     }
 
     /// G4：加列之后，删标签清关联但留照片；删照片清关联但留标签。

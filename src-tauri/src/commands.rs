@@ -46,6 +46,9 @@ pub struct AppState {
     /// 文件监听句柄（P0-6）：None=未监听。`Arc<Mutex<Option<..>>>` 便于 `State` 克隆共享；
     /// `watch_stop` 时 `take()` 后 drop → 停止监听（WatchHandle 的 Drop 会 join worker）。
     pub watch: Arc<Mutex<Option<crate::watcher::WatchHandle>>>,
+    /// P1-3 主色回填取消标志：每张前检查，置位后当前张跑完即停、pending 保留。
+    /// 红线：取消不是删除；回填状态可抛弃，删库后从原图重算。
+    pub color_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 一个 kind 的 runner 句柄。drop 时 stop 置位、线程自然退出。
@@ -104,6 +107,7 @@ pub(crate) fn build_state(conn: Connection, data_dir: PathBuf) -> Result<AppStat
         face_enabled: Arc::new(Mutex::new(face_on)),
         runners: Arc::new(Mutex::new(std::collections::HashMap::new())),
         watch: Arc::new(Mutex::new(None)),
+        color_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
 }
 
@@ -711,6 +715,53 @@ pub fn tags_for_photo(
 ) -> Result<Vec<crate::tags::TagInfo>, String> {
     let c = state.conn.lock().map_err(|e| e.to_string())?;
     crate::tags::tags_for_photo(&c, &photo_id)
+}
+
+// ===== P1-3 主色提取与回填（验收 I1–I6）=====
+//
+// 回填用独立连接（DESIGN §3.3：不整段持有主连接锁）；取消标志放 AppState，
+// 重启后默认 false。每张短事务写回由 dominant_color::process_one 负责。
+
+/// 分批回填主色。`limit` 缺省 200（1..=2000），`retry_failed` 缺省 false。
+#[tauri::command(async)]
+pub fn backfill_colors(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    retry_failed: Option<bool>,
+) -> Result<crate::dominant_color::ColorBackfillResult, String> {
+    // 新一轮开始：清掉上一轮的取消残留（否则上次取消会立刻打断本次）
+    state
+        .color_cancel
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let conn = crate::db::open_database(&state.data_dir)
+        .map_err(|e| format!("主色回填失败: {e}"))?;
+    let cancel = state.color_cancel.clone();
+    let thumb_dir = state.thumb_dir.clone();
+    crate::dominant_color::backfill_colors(
+        &conn,
+        limit.unwrap_or(200),
+        retry_failed.unwrap_or(false),
+        &move || cancel.load(std::sync::atomic::Ordering::Relaxed),
+        &thumb_dir,
+    )
+}
+
+/// 取消进行中的回填（只置标志，当前张跑完后停；pending 不删）。
+#[tauri::command(async)]
+pub fn cancel_color_backfill(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .color_cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(serde_json::json!({ "cancelled": true }))
+}
+
+/// 主色报告（sync，只读短锁）：总量/已上色/剩余/色桶分布。
+#[tauri::command]
+pub fn color_report(state: State<'_, AppState>) -> Result<crate::dominant_color::ColorReport, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::dominant_color::color_report(&c)
 }
 
 /// 导出索引诊断报告为纯文本（P0-5 T4.3 / E1，DESIGN §3.5）。

@@ -99,6 +99,8 @@ const PAIRS = [
   ['src/App.vue', 'TagInfo', 'TagInfo'],
   ['src/App.vue', 'TagChange', 'TagChange'],
   ['src/App.vue', 'DeleteTagResult', 'DeleteTagResult'],
+  ['src/App.vue', 'ColorBackfillResult', 'ColorBackfillResult'],
+  ['src/App.vue', 'ColorReport', 'ColorReport'],
   // PhotoPage 的 items 是 Photo[]，前端无顶层 interface，由 Rust 侧 list_photos 测试单独钉死
 ];
 

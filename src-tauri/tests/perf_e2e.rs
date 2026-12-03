@@ -61,6 +61,37 @@ fn real_scan_writes_parseable_perf_logs() {
     }
     eprintln!("[PERF-E2E] 20 条 index_one 埋点已落盘且可解析: {}", log_path.display());
 
+    // P1-3 主色（I6）：真实扫描 20 张 → 覆盖率 20/20，单张 color_one P95 < 30ms
+    let report = lumina_lib::dominant_color::color_report(&conn).unwrap();
+    assert_eq!(report.total, 20, "报告总量应为 20");
+    assert_eq!(report.with_color, 20, "扫描后主色覆盖率应 20/20");
+    assert_eq!(report.remaining, 0, "增量写入后无待回填项");
+    let bucket_sum: i64 = report.by_bucket.values().sum();
+    assert_eq!(bucket_sum, 20, "色桶分布之和应等于 20");
+
+    let mut color_ms: Vec<u128> = text
+        .lines()
+        .filter(|l| l.contains("[perf] op=color_one"))
+        .map(|l| {
+            l.split("elapsed_ms=")
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse().ok())
+                .expect("color_one 行应含 elapsed_ms")
+        })
+        .collect();
+    assert_eq!(color_ms.len(), 20, "应写入 20 条 color_one perf 行，实际 {}", color_ms.len());
+    color_ms.sort_unstable();
+    let p95 = color_ms[(color_ms.len() as f64 * 0.95).ceil() as usize - 1];
+    eprintln!(
+        "[PERF-E2E] color_one 单张耗时: min={} p50={} p95={} max={} ms",
+        color_ms[0],
+        color_ms[color_ms.len() / 2],
+        p95,
+        color_ms[color_ms.len() - 1]
+    );
+    assert!(p95 < 30, "color_one P95 应 <30ms，实际 {p95}ms");
+
     // 留存证据到固定位置，供 scripts/perf-report.py 离线聚合（真机实测数据，非合成）
     let evidence_dir = PathBuf::from(r"C:\t\evidence");
     if std::fs::create_dir_all(&evidence_dir).is_ok() {

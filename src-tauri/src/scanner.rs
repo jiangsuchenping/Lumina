@@ -249,6 +249,20 @@ pub(crate) fn index_one(
         );
     }
 
+    // 主色（P1-3）：缩略图优先，失败回退原图；两路都失败只不写颜色，
+    // 不影响照片入库（与缩略图同策略）。只在新照片/内容变化时走到这里
+    // （未变化的快速路径已在上面 return），回填命令负责存量。
+    let tc = std::time::Instant::now();
+    let color_src = crate::dominant_color::from_path(&thumb_path)
+        .or_else(|_| crate::dominant_color::from_path(path));
+    if let Ok((hex, bucket)) = color_src {
+        let _ = conn.execute(
+            "UPDATE photos SET dominant_color=?1, color_bucket=?2, color_version=?3 WHERE id=?4",
+            params![hex, bucket, crate::dominant_color::COLOR_VERSION, photo_id],
+        );
+    }
+    crate::log_duration!("color_one", tc, "photo={}", photo_id);
+
     // 感知哈希（重复/相似检测）：只算一次，已存在则不重算（缩略图生成已够重）
     ensure_phash(conn, &photo_id, path);
     crate::log_duration!("index_one", t0, "photo={}", photo_id);
