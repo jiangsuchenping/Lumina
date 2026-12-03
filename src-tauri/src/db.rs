@@ -15,7 +15,9 @@ pub const MIGRATION_0004: &str = include_str!("../../migrations/0004_jobs_active
 /// 0005 占位迁移：files (path,mtime) 索引经 EXPLAIN 判定当前不需要，故为空迁移
 /// （详见 0005 文件头注释；保留 user_version=5 供 P0-6 接 notify 的 V 单元做统一 schema 基线）
 pub const MIGRATION_0005: &str = include_str!("../../migrations/0005_files_path_mtime_index.sql");
-const SCHEMA_VERSION: u32 = 5;
+/// 0006 标签 schema：两条索引。列由下方守卫 ALTER，不写进 SQL 文件。
+pub const MIGRATION_0006: &str = include_str!("../../migrations/0006_tag_schema.sql");
+const SCHEMA_VERSION: u32 = 6;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -68,7 +70,23 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         // 保留它让 user_version=5 成为 P0-6 接 notify 各单元的统一 schema 基线。
         conn.execute_batch(MIGRATION_0005)?;
     }
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    if current < 6 {
+        // 0006 自身原子：索引、三列、user_version 同一事务。
+        // 0001 含 journal_mode=WAL，不能把 v0→v6 整链包进一个事务。
+        // 失败时 Transaction 丢弃即回滚；rusqlite::Error 由启动层归为迁移失败。
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_0006)?;
+        add_column_if_missing(&tx, "tags", "color", "TEXT")?;
+        add_column_if_missing(&tx, "tags", "created_at", "TEXT NOT NULL DEFAULT ''")?;
+        add_column_if_missing(
+            &tx,
+            "photo_tags",
+            "created_at",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        tx.pragma_update(None, "user_version", 6)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -122,6 +140,14 @@ pub fn quick_check(conn: &Connection) -> Result<bool> {
 /// 把 WAL 内容回写主库并截断 `-wal` 为 0 字节。启动时与队列结束后各调用一次。
 pub fn wal_checkpoint(conn: &Connection) -> Result<()> {
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    Ok(())
+}
+
+/// 列不存在才 ALTER。SQLite 的 ADD COLUMN 没有 IF NOT EXISTS。
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    if !table_has_column(conn, table, column)? {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+    }
     Ok(())
 }
 
@@ -355,6 +381,289 @@ mod tests {
         run_migrations(&conn).unwrap();
         let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v2, SCHEMA_VERSION);
+    }
+
+    fn open_v5() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_0001).unwrap();
+        conn.execute_batch(MIGRATION_0002).unwrap();
+        conn.execute_batch(MIGRATION_0003).unwrap();
+        conn.execute_batch(MIGRATION_0004).unwrap();
+        conn.execute_batch(MIGRATION_0005).unwrap();
+        conn.pragma_update(None, "user_version", 5u32).unwrap();
+        conn
+    }
+
+    fn insert_photo(conn: &Connection, id: &str, hash: &str) {
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, created_at, updated_at) VALUES (?1, ?2, 't', 't')",
+            rusqlite::params![id, hash],
+        )
+        .unwrap();
+    }
+
+    fn column_def(conn: &Connection, table: &str, column: &str) -> (String, i64, Option<String>) {
+        conn.query_row(
+            &format!(
+                "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('{table}') WHERE name='{column}'"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// G1/G3：v5 → v6 补 3 列、2 索引，版本号为 6，且不重建既有表。
+    #[test]
+    fn migration_0006_from_v5_extends_tag_schema() {
+        let conn = open_v5();
+        run_migrations(&conn).unwrap();
+
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('tags','photo_tags')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2, "不得重建或漏掉 tags / photo_tags");
+
+        let (ty, notnull, dflt) = column_def(&conn, "tags", "color");
+        assert_eq!(ty, "TEXT");
+        assert_eq!(notnull, 0, "tags.color 可空");
+        assert!(dflt.is_none(), "tags.color 无默认值");
+
+        let (ty, notnull, dflt) = column_def(&conn, "tags", "created_at");
+        assert_eq!(ty, "TEXT");
+        assert_eq!(notnull, 1);
+        assert_eq!(dflt.as_deref(), Some("''"), "历史行用空串，不伪造时间");
+
+        let (ty, notnull, dflt) = column_def(&conn, "photo_tags", "created_at");
+        assert_eq!(ty, "TEXT");
+        assert_eq!(notnull, 1);
+        assert_eq!(dflt.as_deref(), Some("''"));
+
+        for name in ["idx_tags_name", "idx_photo_tags_tag"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    rusqlite::params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "应建立索引 {name}");
+        }
+
+        let fk_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='photo_tags'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            fk_sql.matches("ON DELETE CASCADE").count() >= 2,
+            "加列不得改掉 photo_tags 外键级联: {fk_sql}"
+        );
+
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 6);
+        assert_eq!(SCHEMA_VERSION, 6);
+    }
+
+    /// G2：迁移跑两遍（含把版本打回 5 再进 0006 事务）后，行与字段不变。
+    #[test]
+    fn migration_0006_is_idempotent_and_keeps_data() {
+        let conn = open_v5();
+        insert_photo(&conn, "p1", "h1");
+        conn.execute(
+            "INSERT INTO tags (id, name, kind, source, confidence) VALUES ('t1','风景','auto','model',0.5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photo_tags (photo_id, tag_id, confidence, source) VALUES ('p1','t1',1.0,'user')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+
+        // 版本已是 6 时第二次是空操作。打回 5 再跑，才会重入加列守卫。
+        conn.pragma_update(None, "user_version", 5u32).unwrap();
+        run_migrations(&conn).unwrap();
+
+        let (name, kind, source, confidence, created_at): (String, String, String, f64, String) = conn
+            .query_row(
+                "SELECT name, kind, source, confidence, created_at FROM tags WHERE id='t1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "风景");
+        assert_eq!(kind, "auto");
+        assert_eq!(source, "model");
+        assert_eq!(confidence, 0.5);
+        assert_eq!(created_at, "");
+
+        let (confidence, source, created_at): (f64, String, String) = conn
+            .query_row(
+                "SELECT confidence, source, created_at FROM photo_tags WHERE photo_id='p1' AND tag_id='t1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(confidence, 1.0);
+        assert_eq!(source, "user");
+        assert_eq!(created_at, "");
+
+        let tags: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
+        let links: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photo_tags", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tags, 1);
+        assert_eq!(links, 1);
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 6);
+    }
+
+    /// G5：3 张照片、2 个标签、2 条关联，迁移前后原字段逐字一致。
+    #[test]
+    fn migration_0006_preserves_existing_tags() {
+        let conn = open_v5();
+        insert_photo(&conn, "p1", "h1");
+        insert_photo(&conn, "p2", "h2");
+        insert_photo(&conn, "p3", "h3");
+        conn.execute(
+            "INSERT INTO tags (id, name, kind, source, confidence) VALUES \
+             ('t1','风景','auto','model',0.5), ('t2','旅行','manual','user',1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photo_tags (photo_id, tag_id, confidence, source) VALUES \
+             ('p1','t1',0.5,'auto'), ('p2','t2',1.0,'user')",
+            [],
+        )
+        .unwrap();
+
+        let before_tags: Vec<(String, String, String, String, f64)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, name, kind, source, confidence FROM tags ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        let before_links: Vec<(String, String, f64, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT photo_id, tag_id, confidence, source FROM photo_tags ORDER BY photo_id, tag_id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        run_migrations(&conn).unwrap();
+
+        let after_tags: Vec<(String, String, String, String, f64)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, name, kind, source, confidence FROM tags ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        let after_links: Vec<(String, String, f64, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT photo_id, tag_id, confidence, source FROM photo_tags ORDER BY photo_id, tag_id",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(before_tags, after_tags);
+        assert_eq!(before_links, after_links);
+        assert_eq!(before_tags.len(), 2);
+        assert_eq!(before_links.len(), 2);
+
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 3);
+        let unknown: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tags WHERE created_at=''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unknown, 2, "升级前的标签创建时间必须留空");
+    }
+
+    /// G4：加列之后，删标签清关联但留照片；删照片清关联但留标签。
+    #[test]
+    fn photo_tags_cascade_both_directions() {
+        let conn = open_v5();
+        insert_photo(&conn, "pa", "ha");
+        insert_photo(&conn, "pb", "hb");
+        conn.execute(
+            "INSERT INTO tags (id, name) VALUES ('ta','甲'), ('tb','乙')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO photo_tags (photo_id, tag_id) VALUES ('pa','ta'), ('pb','tb')",
+            [],
+        )
+        .unwrap();
+        run_migrations(&conn).unwrap();
+
+        let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1, "级联依赖外键开关");
+
+        conn.execute("DELETE FROM tags WHERE id='ta'", []).unwrap();
+        let gone: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_tags WHERE tag_id='ta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gone, 0, "删标签应级联清掉关联");
+        let photo_kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photos WHERE id='pa'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(photo_kept, 1, "删标签不得删照片");
+        let other: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_tags WHERE photo_id='pb' AND tag_id='tb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other, 1, "另一条关联应保留");
+
+        conn.execute("DELETE FROM photos WHERE id='pb'", []).unwrap();
+        let gone: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photo_tags WHERE photo_id='pb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gone, 0, "删照片应级联清掉关联");
+        let tag_kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tags WHERE id='tb'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tag_kept, 1, "删照片不得删标签");
     }
 
     #[test]
