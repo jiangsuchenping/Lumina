@@ -34,6 +34,11 @@ onnxruntime*.dll
 # 用 scripts/download-face-fixtures.sh 重建（含 SHA256 校验）
 src-tauri/tests/fixtures/faces/
 
+# ========== Python 测试脚本产物 ==========
+# tests/test_schema.py 运行后生成，纯编译缓存可随时重建
+__pycache__/
+*.pyc
+
 # ========== 本机配置 ==========
 .env
 .env.local
