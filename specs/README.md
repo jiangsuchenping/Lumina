@@ -45,6 +45,27 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 
 ---
 
+## P1 扩展规范集（第一梯队，2026-12-03 立）
+
+来源：参考项目差距评估的第一梯队 4 项能力，按「一个可独立验收的能力 = 一个目录」拆成 8 个细小模块。全部状态 **草案**，未写任何实现代码；编号前缀 G–N 与 P0 的 A–F 隔离，便于 TESTPLAN 对照。
+
+| 目录 | 功能 | 验收编号 | 依赖 | 对应梯队项 |
+|---|---|---|---|---|
+| [`tag-schema/`](./tag-schema/SPEC.md) | 标签/颜色数据模型与迁移 | G1–G5 | 无 | 标签体系 |
+| [`tag-crud/`](./tag-crud/SPEC.md) | 标签增删改 + 照片打标/去标 | H1–H6 | P1-1 | 标签体系 |
+| [`dominant-color/`](./dominant-color/SPEC.md) | 主色提取与回填 | I1–I5 | P1-1 | 多维筛选 |
+| [`multi-filter/`](./multi-filter/SPEC.md) | 多维筛选查询 + 筛选面板 | J1–J6 | P1-1、P1-3 | 多维筛选 |
+| [`nightly-face-backfill/`](./nightly-face-backfill/SPEC.md) | 人脸聚类夜间补漏 | K1–K5 | 无（复用 P0-1 队列） | 夜间补漏 |
+| [`dedupe-operations/`](./dedupe-operations/SPEC.md) | 去重决策 + 撤销闭环 | L1–L6 | 无 | 去重闭环 |
+| [`dedupe-ui/`](./dedupe-ui/SPEC.md) | 去重前端流程与二次确认 | M1–M5 | P1-6 | 去重闭环 |
+| [`xmp-sidecar/`](./xmp-sidecar/SPEC.md) | XMP sidecar 写回（默认关） | N1–N7 | 无 | XMP sidecar |
+
+**P1 建议顺序**：P1-1 → P1-2 → P1-3 → P1-4（标签链）；P1-6 → P1-7（去重链）；P1-5、P1-8 可并行插队。三条链互不依赖，可分别验收。
+
+⚠️ P1 全部为**草案**：README 的 P0 状态段不包含 P1；不要把 P1 当作已实现功能对外宣称。P1 里凡涉及用户数据的操作（P1-6 去重移除、P1-8 sidecar 写回）一律二次确认，见各自 SPEC 红线段。
+
+---
+
 ## 迁移编号分配（防并行开发撞号）
 
 | 编号 | 归属 | 内容 | 状态 |
@@ -52,7 +73,11 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | `0001`–`0003` | — | 已存在（init / scan_excludes / face_quality_rejected） | 已上线 |
 | `0004` | P0-1 | `idx_jobs_active`（部分唯一索引） | 已占用（2026-12-02 落地） |
 | `0005` | P0-6 | `idx_files_path_mtime`（**占位空迁移**：EXPLAIN 判定当前无需建索引，仅注册 `SCHEMA_VERSION=5`；建表语句注释保留） | 已占用（2026-12-03 V2 落地占位） |
-| `0006+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
+| `0006` | P1-1 | `tags` / `photo_tags` / `photos.color_bucket` | 已登记（P1-1 草案，未落地） |
+| `0007` | P1-3 | `photos.dominant_color`（如 G/I 决定用独立列） | 已登记（P1-3 草案，未落地） |
+| `0008` | P1-6 | `dedupe_actions`（撤销记录） | 已登记（P1-6 草案，未落地） |
+| `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已登记（P1-8 草案，未落地） |
+| `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
 
 ---
 
