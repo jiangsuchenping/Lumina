@@ -7,8 +7,10 @@ import FaceAlbum from "./components/FaceAlbum.vue";
 import StartupError, { type StartupStatus } from "./components/StartupError.vue";
 import JobFailures from "./components/JobFailures.vue";
 import IndexHealth from "./components/IndexHealth.vue";
+import DuplicateFinder from "./components/DuplicateFinder.vue";
 import PhotoGrid from "./components/PhotoGrid.vue";
 import { LruCache } from "./lruCache";
+import { revealFile } from "./revealFile";
 import { kneeCut } from "./searchRank";
 
 interface Photo {
@@ -227,6 +229,24 @@ async function refreshFailureCounts() {
 interface IndexAnomaly { total: number }
 const indexAnomalyCount = ref(0);
 const showIndexHealth = ref(false);
+// 完全重复 / 几乎相同检测面板
+const showDuplicateFinder = ref(false);
+
+/** 前端日志桥（2026-12-03）：写进后端同一份落盘日志；失败静默，绝不影响业务。 */
+function logFrontend(level: "debug" | "info" | "warn" | "error", message: string, source?: string) {
+  void invoke("log_frontend", { level, message, source: source ?? null }).catch(() => {});
+}
+
+/** 全局错误兜底：双击 exe 时没有开发者工具，必须把前端异常落到文件里。 */
+function onGlobalError(e: ErrorEvent) {
+  logFrontend("error", `${e.message} @ ${e.filename}:${e.lineno}:${e.colno}`, "window.error");
+}
+function onUnhandledRejection(e: PromiseRejectionEvent) {
+  const reason = e.reason instanceof Error
+    ? `${e.reason.message} | ${e.reason.stack ?? ""}`
+    : String(e.reason);
+  logFrontend("error", `未处理的 Promise 拒绝: ${reason}`, "unhandledrejection");
+}
 
 async function refreshIndexAnomaly() {
   try {
@@ -824,6 +844,12 @@ function onBackdropClick() {
 }
 
 /** 按 photoId 打开查看器（人物相册点头像查看原图用）。 */
+/** 在资源管理器中定位并选中这张照片的原图（失败只提示，不影响浏览）。 */
+async function revealPhoto(photo: Photo) {
+  const err = await revealFile(photo.filePath);
+  message.value = err ? `定位文件失败: ${err}` : `已定位到: ${photo.filePath}`;
+}
+
 function openViewerById(photoId: string) {
   const p = photos.value.find((x) => x.id === photoId);
   if (p) openViewer(p);
@@ -966,6 +992,9 @@ onMounted(async () => {
   }
   window.addEventListener("keydown", onViewerKey);
   window.addEventListener("wheel", onViewerWheel, { passive: false });
+  // 前端异常落盘（无开发者工具也能事后定位）
+  window.addEventListener("error", onGlobalError);
+  window.addEventListener("unhandledrejection", onUnhandledRejection);
   await listen<{ scanned: number; indexed: number; root?: string; index?: number; total?: number }>("scan-progress", (event) => {
     progress.value = { ...progress.value, ...event.payload };
   });
@@ -985,6 +1014,12 @@ onMounted(async () => {
   await listen<{ upserted: number; deleted: number; scans: number }>("watch-progress", (event) => {
     void onWatchProgress(event.payload);
   });
+  // 启动对账完成：异常数可能已从 N 降到 0，必须即时刷新侧栏（2026-12-03）
+  await listen<{ cleared: number; stillMissing: number }>("reconcile-complete", (event) => {
+    message.value = `启动对账：已恢复 ${event.payload.cleared} 个实际存在的文件标记`;
+    void refreshIndexAnomaly();
+    logFrontend("info", `启动对账 cleared=${event.payload.cleared} stillMissing=${event.payload.stillMissing}`, "reconcile");
+  });
   queuePollTimer = window.setInterval(() => { void refreshJobStats(); }, 1000);
   await refresh();
   await initVirtualGrid(); // P0-4：首屏拉第 0 页 + 年份尺
@@ -1001,6 +1036,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onViewerKey);
   window.removeEventListener("wheel", onViewerWheel);
+  window.removeEventListener("error", onGlobalError);
+  window.removeEventListener("unhandledrejection", onUnhandledRejection);
   if (queuePollTimer !== null) {
     window.clearInterval(queuePollTimer);
     queuePollTimer = null;
@@ -1080,6 +1117,12 @@ onBeforeUnmount(() => {
         @click="showIndexHealth = true"
       >
         <span>索引状态 · {{ indexAnomalyCount > 0 ? `${indexAnomalyCount} 项异常` : "正常" }}</span>
+        <span class="chev">›</span>
+      </button>
+
+      <!-- 完全重复 / 几乎相同照片检测入口（2026-12-03） -->
+      <button class="index-health-entry" @click="showDuplicateFinder = true">
+        <span>重复与相似照片</span>
         <span class="chev">›</span>
       </button>
 
@@ -1211,6 +1254,7 @@ onBeforeUnmount(() => {
           :thumb-urls="thumbUrls"
           :total="browseTotalEffective"
           @select="openViewer"
+          @reveal="revealPhoto"
           @range="onGridRange"
         />
 
@@ -1224,6 +1268,7 @@ onBeforeUnmount(() => {
                 :alt="photo.name"
               />
               <div v-else class="thumb-placeholder">{{ photo.width ? `${photo.width}×${photo.height}` : "暂无缩略图" }}</div>
+              <button class="pg-reveal" title="在文件夹中显示原图" @click.stop="revealPhoto(photo)">定位</button>
               <!-- 统一搜索命中：综合匹配度% + 来源标签（语义/文字）。
                    语义无清晰边界（弱相关）时不显示百分比，避免把噪声包装成"匹配"。 -->
               <span v-if="photo.score !== undefined" class="score-badge" :class="{ weak: resultOf(photo.id)?.weak }">
@@ -1256,7 +1301,10 @@ onBeforeUnmount(() => {
         @changed="refreshIndexAnomaly"
       />
 
-      <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 */
+      <!-- 重复与相似照片面板：点侧栏入口才挂载（2026-12-03） -->
+      <DuplicateFinder v-if="showDuplicateFinder" @close="showDuplicateFinder = false" />
+
+      <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 -->
       <transition name="watch-toast">
         <div v-if="watchToast" class="watch-toast">{{ watchToast }}</div>
       </transition>
@@ -1292,6 +1340,7 @@ onBeforeUnmount(() => {
         <div class="viewer-caption">
           <span class="viewer-name">{{ viewerPhoto.name }}</span>
           <span class="viewer-meta">{{ formatDate(viewerPhoto.takenAt) }} · {{ viewerPhoto.width }}×{{ viewerPhoto.height }}</span>
+          <button class="viewer-reveal" title="在文件夹中显示（选中原图）" @click.stop="revealPhoto(viewerPhoto!)">定位文件</button>
         </div>
       </div>
     </main>
@@ -1469,6 +1518,16 @@ body { margin: 0; }
   font-size: 10px; opacity: 0.85;
 }
 .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* 卡片 hover 时右下角「定位」按钮（虚拟网格与非虚拟网格共用） */
+.pg-reveal {
+  position: absolute; right: 6px; bottom: 6px;
+  border: 1px solid rgba(255,255,255,.35); border-radius: 4px;
+  background: rgba(20,22,30,.70); color: #fff;
+  font-size: 10px; padding: 2px 7px; cursor: pointer;
+  opacity: 0; transition: opacity .12s;
+}
+.card:hover .pg-reveal { opacity: 1; }
+.pg-reveal:hover { background: rgba(20,22,30,.9); }
 .thumb-placeholder { font-size: 12px; color: #aab0bd; }
 .card-meta { padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
 .card-name {
@@ -1651,4 +1710,11 @@ body { margin: 0; }
 }
 .viewer-name { font-size: 13px; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-meta { font-size: 11px; color: #9aa0ad; }
+.viewer-reveal {
+  pointer-events: auto; margin-top: 5px;
+  border: 1px solid rgba(255,255,255,.24); border-radius: 5px;
+  background: rgba(20,22,30,.72); color: #e8eaef;
+  font-size: 11px; padding: 3px 10px; cursor: pointer;
+}
+.viewer-reveal:hover { background: rgba(255,255,255,.18); }
 </style>

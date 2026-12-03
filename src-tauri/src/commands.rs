@@ -7,7 +7,7 @@ use crate::ocr_store;
 use crate::scanner;
 use crate::thumbnail::RustThumbnailer;
 use crate::vector_store::{self, SearchHit, VecRecord, VectorStore};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
@@ -493,7 +493,7 @@ pub fn regenerate_thumbs(
             Ok(()) => ok.push(id.clone()),
             Err(e) => {
                 failed.push(id.clone());
-                eprintln!("[regenerate_thumbs] {} 失败: {}", id, e);
+                crate::log_error!("[regenerate_thumbs] {} 失败: {}", id, e);
             }
         }
     }
@@ -938,7 +938,7 @@ fn run_loop(
             let conn = match state.conn.lock() {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("[jobs] 取任务锁失败: {}", e);
+                    crate::log_error!("[jobs] 取任务锁失败: {}", e);
                     break;
                 }
             };
@@ -961,7 +961,7 @@ fn run_loop(
                 continue;
             }
             Err(e) => {
-                eprintln!("[jobs] 取任务失败: {}", e);
+                crate::log_error!("[jobs] 取任务失败: {}", e);
                 break;
             }
         };
@@ -989,7 +989,7 @@ fn run_loop(
             done += 1;
         } else if let Err(ref e) = outcome {
             failed += 1;
-            eprintln!("[jobs] {} 处理失败 {}: {}", kind.as_str(), photo_id, e);
+            crate::log_error!("[jobs] {} 处理失败 {}: {}", kind.as_str(), photo_id, e);
         }
 
         // settle 单条失败不影响整队
@@ -1011,7 +1011,7 @@ fn run_loop(
     // P0-3：队列结束后做一次 TRUNCATE checkpoint，避免 -wal 长期累积。
     if let Ok(conn) = state.conn.lock() {
         if let Err(e) = crate::db::wal_checkpoint(&conn) {
-            eprintln!("[jobs] WAL checkpoint 失败: {}", e);
+            crate::log_error!("[jobs] WAL checkpoint 失败: {}", e);
         }
     }
 
@@ -1022,6 +1022,13 @@ fn run_loop(
             .map(|s| s.pending)
             .unwrap_or(0)
     };
+    crate::log_info!(
+        "[queue] runner 结束 kind={} done={} failed={} pending={}",
+        kind.as_str(),
+        done,
+        failed,
+        pending
+    );
     emit_progress(state, app, kind, done, failed);
     let _ = app.emit(
         "job-progress",
@@ -1057,6 +1064,58 @@ fn emit_progress(
 // ---------------------------------------------------------------------------
 // 队列命令（P0-1）
 // ---------------------------------------------------------------------------
+
+/// 在系统文件管理器中定位到文件/目录并选中它（2026-12-03）。
+///
+/// 用 std::process::Command 直接调系统命令，不引入 tauri-plugin-opener 依赖：
+/// - Windows：`explorer.exe /select, <path>`（两段传参，路径含空格也可靠）；
+/// - macOS：`open -R <path>`；
+/// - Linux：`xdg-open <父目录>`。
+/// 失败只返回可读错误，前端提示用户；日志留痕。
+#[tauri::command]
+pub fn reveal_in_folder(path: String) -> Result<(), String> {
+    use std::path::Path;
+    let target = Path::new(&path);
+    if !target.exists() {
+        return Err(format!("文件不存在: {}", path));
+    }
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(&path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开文件管理器失败: {}", e));
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open")
+        .arg("-R")
+        .arg(&path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("打开文件管理器失败: {}", e));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let result = {
+        let parent = target.parent().unwrap_or(target);
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开文件管理器失败: {}", e))
+    };
+    match &result {
+        Ok(()) => crate::log_info!("[reveal] 定位到文件: {}", path),
+        Err(e) => crate::log_warn!("[reveal] 定位失败 {}: {}", path, e),
+    }
+    result
+}
+
+/// 前端日志桥（2026-12-03）：浏览器侧错误/关键流程写进同一份落盘日志。
+/// 失败也返回 Ok —— 日志写入本身绝不能让前端调用方报错。
+#[tauri::command]
+pub fn log_frontend(level: String, message: String, source: Option<String>) -> Result<(), String> {
+    crate::logging::frontend_log(&level, message, source);
+    Ok(())
+}
 
 #[tauri::command]
 pub fn job_stats(state: State<'_, AppState>, kind: String) -> Result<crate::jobs::JobStats, String> {
@@ -1110,6 +1169,7 @@ pub fn run_jobs(
 
     let state_arc = state.inner().clone();
     let started = start_runner(&state_arc, app, k)?;
+    crate::log_info!("[queue] run_jobs kind={} started={}", kind, started);
     Ok(serde_json::json!({ "started": started }))
 }
 
@@ -1184,6 +1244,7 @@ pub fn job_runner_states(state: State<'_, AppState>) -> Result<Vec<RunnerState>,
 pub fn pause_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
     let k = crate::jobs::JobKind::parse(&kind)?;
     let (paused, running) = set_runner_paused(&state, k, true)?;
+    crate::log_info!("[queue] pause kind={} paused={} running={}", kind, paused, running);
     Ok(serde_json::json!({ "paused": paused, "running": running }))
 }
 
@@ -1192,6 +1253,7 @@ pub fn pause_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json
 pub fn resume_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
     let k = crate::jobs::JobKind::parse(&kind)?;
     let (paused, running) = set_runner_paused(&state, k, false)?;
+    crate::log_info!("[queue] resume kind={} paused={} running={}", kind, paused, running);
     Ok(serde_json::json!({ "paused": paused, "running": running }))
 }
 
@@ -1255,7 +1317,7 @@ pub fn retry_job(
     };
     let state_arc = state.inner().clone();
     if let Err(e) = start_runner(&state_arc, app, kind) {
-        eprintln!("[jobs] 重试后自动拉起 {} runner 失败（任务保持 pending）: {}", kind.as_str(), e);
+        crate::log_error!("[jobs] 重试后自动拉起 {} runner 失败（任务保持 pending）: {}", kind.as_str(), e);
     }
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -1313,7 +1375,7 @@ where
             Ok(()) => processed += 1,
             Err(e) => {
                 failed += 1;
-                eprintln!("[jobs] 同步排空 {} 失败 {}: {}", kind.as_str(), photo_id, e);
+                crate::log_error!("[jobs] 同步排空 {} 失败 {}: {}", kind.as_str(), photo_id, e);
             }
         }
         {
@@ -1996,7 +2058,7 @@ pub fn open_data_dir(state: State<'_, Mutex<crate::startup::StartupStatus>>) -> 
     }
     #[cfg(not(windows))]
     {
-        eprintln!("[startup] 打开数据目录（非 Windows 仅记录路径）: {}", path);
+        crate::log_debug!("[startup] 打开数据目录（非 Windows 仅记录路径）: {}", path);
     }
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -2234,8 +2296,224 @@ pub fn autostart_watch(app: &tauri::AppHandle, state: &AppState) {
         return;
     }
     if let Err(e) = do_watch_start(state, make_emit(app.clone())) {
-        eprintln!("[watch] 自动启动监听失败: {}", e);
+        crate::log_error!("[watch] 自动启动监听失败: {}", e);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 完全重复 / 几乎相同（2026-12-03）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub content_hash: String,
+    pub photo_id: String,
+    pub name: String,
+    pub paths: Vec<String>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarMatch {
+    pub photo_id: String,
+    pub name: String,
+    pub path: String,
+    pub distance: u8,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarGroup {
+    pub photo_id: String,
+    pub name: String,
+    pub path: String,
+    pub matches: Vec<SimilarMatch>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillResult {
+    pub computed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// 完全重复：content_hash 相同的文件在扫描时已复用同一 photo_id，
+/// 因此按 photo 分组列出其所有路径即可（SQL 层不做内容比对）。
+fn duplicate_groups_core(conn: &Connection) -> Result<Vec<DuplicateGroup>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.content_hash, COALESCE(p.display_name, '') \
+         FROM photos p WHERE (SELECT COUNT(*) FROM files f WHERE f.photo_id=p.id) > 1 \
+         ORDER BY p.content_hash",
+    )
+    .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (photo_id, hash, name) = row.map_err(|e| e.to_string())?;
+        let mut ps = conn
+            .prepare("SELECT path FROM files WHERE photo_id=?1 ORDER BY path")
+            .map_err(|e| e.to_string())?;
+        let paths: Vec<String> = ps
+            .query_map(params![photo_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        let count = paths.len();
+        out.push(DuplicateGroup {
+            content_hash: hash,
+            photo_id,
+            name,
+            paths,
+            count,
+        });
+    }
+    crate::log_info!("[dedupe] duplicate_groups 返回 {} 组", out.len());
+    Ok(out)
+}
+
+#[tauri::command(async)]
+pub fn duplicate_groups(state: State<'_, AppState>) -> Result<Vec<DuplicateGroup>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    duplicate_groups_core(&conn)
+}
+
+/// 几乎相同：对 image_hashes 的 pHash 做两两汉明距离比较（阈值默认 8/64）。
+/// 上限 5000 张防止超大库 O(n²) 把命令拖死；超出时记 warn 并只比较前 5000 张。
+fn similar_groups_core(conn: &Connection, thr: u8) -> Result<Vec<SimilarGroup>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT h.photo_id, h.hash, COALESCE(p.display_name, ''), \
+                COALESCE((SELECT f.path FROM files f WHERE f.photo_id=h.photo_id AND f.role='primary' LIMIT 1), '') \
+         FROM image_hashes h LEFT JOIN photos p ON p.id=h.photo_id \
+         WHERE h.algorithm='phash_v1' ORDER BY h.photo_id",
+    )
+    .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut items: Vec<(String, [u8; 8], String, String)> = Vec::new();
+    for row in rows {
+        let (id, blob, name, path) = row.map_err(|e| e.to_string())?;
+        if let Some(hash) = crate::perceptual_hash::from_blob(&blob) {
+            items.push((id, hash, name, path));
+        }
+    }
+    if items.len() > 5000 {
+        crate::log_warn!("[dedupe] pHash 数量 {} 超过 5000，本次只比较前 5000 张", items.len());
+        items.truncate(5000);
+    }
+
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut matches = Vec::new();
+        let mut has_newer = false;
+        for j in 0..items.len() {
+            if i == j {
+                continue;
+            }
+            let d = crate::perceptual_hash::hamming(&items[i].1, &items[j].1);
+            if d <= thr {
+                matches.push(SimilarMatch {
+                    photo_id: items[j].0.clone(),
+                    name: items[j].2.clone(),
+                    path: items[j].3.clone(),
+                    distance: d,
+                });
+                if items[j].0 > items[i].0 {
+                    has_newer = true;
+                }
+            }
+        }
+        // 对每对只出一个组（id 字典序较小的一侧作为代表），避免 A→B 与 B→A 重复
+        if has_newer {
+            matches.sort_by_key(|m| m.distance);
+            out.push(SimilarGroup {
+                photo_id: items[i].0.clone(),
+                name: items[i].2.clone(),
+                path: items[i].3.clone(),
+                matches,
+            });
+        }
+    }
+    crate::log_info!(
+        "[dedupe] similar_groups threshold={} hashes={} groups={}",
+        thr,
+        items.len(),
+        out.len()
+    );
+    Ok(out)
+}
+
+#[tauri::command(async)]
+pub fn similar_groups(
+    state: State<'_, AppState>,
+    threshold: Option<i32>,
+) -> Result<Vec<SimilarGroup>, String> {
+    let thr = threshold.unwrap_or(8).clamp(1, 24) as u8;
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    similar_groups_core(&conn, thr)
+}
+
+/// 为已有照片补算 pHash（老库升级 / 扫描前就存在的照片）。幂等：已有则跳过。
+fn backfill_image_hashes_core(conn: &Connection) -> Result<BackfillResult, String> {
+    let pending: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT p.id, f.path FROM photos p \
+             JOIN files f ON f.photo_id=p.id AND f.role='primary' \
+             WHERE NOT EXISTS (SELECT 1 FROM image_hashes h \
+                               WHERE h.photo_id=p.id AND h.algorithm='phash_v1')",
+        )
+        .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let found: Vec<(String, String)> = rows.filter_map(|r| r.ok()).collect();
+        found
+    };
+    let mut result = BackfillResult {
+        computed: 0,
+        skipped: 0,
+        failed: 0,
+    };
+    for (photo_id, path) in pending {
+        if crate::scanner::ensure_phash(&conn, &photo_id, std::path::Path::new(&path)) {
+            result.computed += 1;
+        } else if !std::path::Path::new(&path).exists() {
+            result.skipped += 1;
+        } else {
+            result.failed += 1;
+        }
+    }
+    crate::log_info!(
+        "[dedupe] backfill 完成 computed={} skipped={} failed={}",
+        result.computed,
+        result.skipped,
+        result.failed
+    );
+    Ok(result)
+}
+
+#[tauri::command(async)]
+pub fn backfill_image_hashes(state: State<'_, AppState>) -> Result<BackfillResult, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    backfill_image_hashes_core(&conn)
 }
 
 #[cfg(test)]
@@ -2453,6 +2731,73 @@ mod tests {
         assert!(!guard.contains_key("ocr"), "ocr 未跑");
         drop(guard);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 完全重复：同一 photo 下两个文件应归为一组（content_hash 唯一 → 同内容共享 photo）。
+    #[test]
+    fn duplicate_groups_groups_same_content_files() {
+        let dir = std::env::temp_dir().join(format!("lumina-dupgrp-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let now = "2024-01-01T00:00:00+00:00";
+        conn.execute(
+            "INSERT INTO photos (id,content_hash,display_name,created_at,updated_at) \
+             VALUES ('p1','h1','a.jpg',?1,?1)", params![now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO photos (id,content_hash,display_name,created_at,updated_at) \
+             VALUES ('p2','h2','b.jpg',?1,?1)", params![now],
+        ).unwrap();
+        for (id, photo, path) in [("f1", "p1", "x:/a.jpg"), ("f2", "p1", "y:/a-copy.jpg"), ("f3", "p2", "x:/b.jpg")] {
+            conn.execute(
+                "INSERT INTO files (id,photo_id,path,size_bytes,mtime,file_type,indexed_at) \
+                 VALUES (?1,?2,?3,1,?4,'jpg',?4)",
+                params![id, photo, path, now],
+            ).unwrap();
+        }
+        let state = build_state(conn, dir.clone()).unwrap();
+        let guard = state.conn.lock().unwrap();
+        let groups = duplicate_groups_core(&guard).unwrap();
+        assert_eq!(groups.len(), 1, "只有 p1 有两个路径");
+        assert_eq!(groups[0].photo_id, "p1");
+        assert_eq!(groups[0].count, 2);
+        assert!(groups[0].paths.contains(&"y:/a-copy.jpg".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 几乎相同：pHash 距离在阈值内才成组，且每对只出一个代表组。
+    #[test]
+    fn similar_groups_uses_hamming_threshold() {
+        let dir = std::env::temp_dir().join(format!("lumina-simgrp-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let now = "2024-01-01T00:00:00+00:00";
+        let mut near = [0u8; 8];
+        near[0] = 0b0000_1111; // 距离 4
+        let far = [0xffu8; 8];
+        for (id, hash, name) in [("pa", [0u8;8], "a.jpg"), ("pb", near, "b.jpg"), ("pc", far, "c.jpg")] {
+            conn.execute(
+                "INSERT INTO photos (id,content_hash,display_name,created_at,updated_at) \
+                 VALUES (?1,?2,?3,?4,?4)",
+                params![id, format!("h-{}", id), name, now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO image_hashes (photo_id,algorithm,hash,created_at) \
+                 VALUES (?1,'phash_v1',?2,?3)",
+                params![id, hash.as_slice(), now],
+            ).unwrap();
+        }
+        let state = build_state(conn, dir.clone()).unwrap();
+        let guard = state.conn.lock().unwrap();
+        let groups = similar_groups_core(&guard, 8).unwrap();
+        assert_eq!(groups.len(), 1, "只有 pa/pb 在阈值内，且只出一个代表组");
+        assert_eq!(groups[0].photo_id, "pa");
+        assert_eq!(groups[0].matches.len(), 1);
+        assert_eq!(groups[0].matches[0].photo_id, "pb");
+        assert_eq!(groups[0].matches[0].distance, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

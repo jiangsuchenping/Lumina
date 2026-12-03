@@ -153,7 +153,7 @@ fn apply_pending_rebuild(data_dir: &Path) -> Result<bool, String> {
     }
     std::fs::remove_file(&marker)
         .map_err(|e| format!("无法删除重建标记 {}: {}", marker.display(), e))?;
-    eprintln!(
+    crate::log_error!(
         "[startup] 已按请求重建索引库，旧库保留为 lumina.db.corrupt-{}（请求时间 {}）",
         stamp,
         requested_at.trim()
@@ -166,6 +166,7 @@ fn apply_pending_rebuild(data_dir: &Path) -> Result<bool, String> {
 /// 1 锁 → 2 重建标记 → 3 打开库 → 4 迁移 → 5 quick_check → 6 stale 复位
 /// → 7 checkpoint → 8 组装 AppState。corrupted 时跳过 6–8，只返回错误状态。
 pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
+    crate::log_info!("[startup] try_init 开始 data_dir={}", data_dir.display());
     // 1. 单实例锁必须最先：拿不到锁就绝不碰 DB，否则会把另一实例的活跃任务复位。
     let lock = acquire_lock(&data_dir).map_err(|e| {
         if is_lock_contention(&e) {
@@ -185,7 +186,7 @@ pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
 
     // 2. 用户在错误页确认过重建，标记只在下次启动时执行（避开文件占用）。
     if let Err(e) = apply_pending_rebuild(&data_dir) {
-        eprintln!("[startup] 处理重建标记失败（不阻止启动）: {}", e);
+        crate::log_error!("[startup] 处理重建标记失败（不阻止启动）: {}", e);
     }
 
     // 3. 打开库。打开阶段就报「not a database」的，直接归类为损坏。
@@ -206,7 +207,7 @@ pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
     let healthy = match crate::db::quick_check(&conn) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("[startup] quick_check 执行失败: {}", e);
+            crate::log_error!("[startup] quick_check 执行失败: {}", e);
             false
         }
     };
@@ -234,20 +235,21 @@ pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
 
     // 6. P0-1 的 stale running 复位；失败不阻止启动（下次启动再试）。
     if let Err(e) = crate::jobs::reset_stale_running(&conn) {
-        eprintln!("[startup] stale 任务复位失败: {}", e);
+        crate::log_error!("[startup] stale 任务复位失败: {}", e);
     }
     // 7. P0-6 启用 scan_state 前的占位调用；当前为空操作。
     if let Err(e) = crate::scanner::reset_stale_scan_state(&conn) {
-        eprintln!("[startup] 扫描状态复位失败: {}", e);
+        crate::log_error!("[startup] 扫描状态复位失败: {}", e);
     }
     // 8. checkpoint 必须在复位之后，把复位产生的 WAL 一并回写。
     if let Err(e) = crate::db::wal_checkpoint(&conn) {
-        eprintln!("[startup] WAL checkpoint 失败: {}", e);
+        crate::log_error!("[startup] WAL checkpoint 失败: {}", e);
     }
 
     let app_state = crate::commands::build_state(conn, data_dir.clone())
         .map_err(|e| fail("dbOpenFailed", e, &data_dir))?;
     let status = StartupStatus::ok(&data_dir);
+    crate::log_info!("[startup] try_init 成功 data_dir={}", data_dir.display());
     Ok(Initialized {
         app_state,
         status,

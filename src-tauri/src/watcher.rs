@@ -344,7 +344,7 @@ pub(crate) fn flush(
         match crate::scanner::index_one(conn, &path, thumb_dir, engine) {
             Ok(true) => stats.upserted += 1,
             Ok(false) => {}
-            Err(e) => eprintln!("[watch] 索引 {} 失败: {}", path.display(), e),
+            Err(e) => crate::log_error!("[watch] 索引 {} 失败: {}", path.display(), e),
         }
     }
     for path in deletes {
@@ -354,6 +354,14 @@ pub(crate) fn flush(
 
     // 新增照片才入队（DESIGN §3.3）；Face 受 face_enabled 门控（T4.3）。
     enqueue_after_flush(conn, stats.upserted, face_enabled);
+    if stats.upserted > 0 || stats.deleted > 0 || stats.scans > 0 {
+        crate::log_info!(
+            "[watch] flush upserted={} deleted={} scans={}",
+            stats.upserted,
+            stats.deleted,
+            stats.scans
+        );
+    }
     stats
 }
 
@@ -366,14 +374,14 @@ fn enqueue_after_flush(conn: &rusqlite::Connection, upserted: usize, face_enable
         return;
     }
     if let Err(e) = crate::jobs::enqueue_missing(conn, crate::jobs::JobKind::Embed) {
-        eprintln!("[watch] 入队 Embed 失败: {}", e);
+        crate::log_error!("[watch] 入队 Embed 失败: {}", e);
     }
     if let Err(e) = crate::jobs::enqueue_missing(conn, crate::jobs::JobKind::Ocr) {
-        eprintln!("[watch] 入队 Ocr 失败: {}", e);
+        crate::log_error!("[watch] 入队 Ocr 失败: {}", e);
     }
     if face_enabled {
         if let Err(e) = crate::jobs::enqueue_missing(conn, crate::jobs::JobKind::Face) {
-            eprintln!("[watch] 入队 Face 失败: {}", e);
+            crate::log_error!("[watch] 入队 Face 失败: {}", e);
         }
     }
 }

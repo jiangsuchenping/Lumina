@@ -13,9 +13,11 @@ pub mod hash;
 pub mod index_report;
 pub mod jobs;
 pub mod job_errors;
+pub mod logging;
 pub mod model_registry;
 pub mod ocr;
 pub mod ocr_store;
+pub mod perceptual_hash;
 pub mod scanner;
 pub mod startup;
 pub mod thumbnail;
@@ -23,7 +25,7 @@ pub mod vector_store;
 pub mod watcher;
 
 use std::sync::Mutex;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -35,7 +37,7 @@ pub fn run() {
             let data_dir = match app.path().app_data_dir() {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("[startup] 无法定位应用数据目录: {}", e);
+                    log_error!("[startup] 无法定位应用数据目录: {}", e);
                     app.manage(Mutex::new(startup::StartupStatus {
                         state: "dbOpenFailed".to_string(),
                         message: Some(format!("无法定位应用数据目录: {}", e)),
@@ -46,9 +48,42 @@ pub fn run() {
                     return Ok(());
                 }
             };
+            // 日志最早初始化：连 startup 自身的失败也要留下现场（2026-12-03）
+            logging::init(&data_dir);
             match startup::try_init(data_dir.clone()) {
                 Ok(init) => {
                     app.manage(Mutex::new(init.status));
+                    // 启动对账（SPEC §10 承诺的兜底）：把「盘上存在却标着缺失」的记录恢复。
+                    // 后台线程 + 短锁，不阻塞首屏；完成后发事件让前端刷新异常数。
+                    let reconcile_state = init.app_state.clone();
+                    let reconcile_app = app.handle().clone();
+                    if let Err(e) = std::thread::Builder::new()
+                        .name("lumina-reconcile".to_string())
+                        .spawn(move || {
+                            let guard = match reconcile_state.conn.lock() {
+                                Ok(g) => g,
+                                Err(e) => {
+                                    log_error!("[reconcile] 拿连接锁失败: {}", e);
+                                    return;
+                                }
+                            };
+                            let (cleared, still) = scanner::reconcile_missing_files(&guard);
+                            drop(guard);
+                            log_info!(
+                                "[reconcile] 启动对账完成 cleared={} still_missing={}",
+                                cleared,
+                                still
+                            );
+                            if cleared > 0 {
+                                let _ = reconcile_app.emit(
+                                    "reconcile-complete",
+                                    serde_json::json!({ "cleared": cleared, "stillMissing": still }),
+                                );
+                            }
+                        })
+                    {
+                        log_error!("[reconcile] 启动对账线程失败: {}", e);
+                    }
                     app.manage(init.app_state);
                     // 锁句柄必须活到进程退出；drop 即释放，强杀也由 OS 回收。
                     app.manage(init.lock);
@@ -58,7 +93,7 @@ pub fn run() {
                     commands::autostart_watch(app.handle(), &state);
                 }
                 Err(e) => {
-                    eprintln!("[startup] 初始化失败({}): {}", e.state, e.message);
+                    log_error!("[startup] 初始化失败({}): {}", e.state, e.message);
                     app.manage(Mutex::new(e.to_status()));
                 }
             }
@@ -108,6 +143,12 @@ pub fn run() {
             commands::reassign_face,
             commands::unassign_face,
             commands::set_face_excluded,
+            commands::log_frontend,
+            commands::reveal_in_folder,
+            // 完全重复 / 几乎相同（2026-12-03）
+            commands::duplicate_groups,
+            commands::similar_groups,
+            commands::backfill_image_hashes,
             commands::job_stats,
             commands::enqueue_jobs,
             commands::run_jobs,
@@ -132,7 +173,7 @@ pub fn run() {
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {
-        eprintln!("[startup] 应用运行失败: {}", e);
+        log_error!("[startup] 应用运行失败: {}", e);
     }
 }
 

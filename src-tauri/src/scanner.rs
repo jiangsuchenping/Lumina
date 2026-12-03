@@ -50,6 +50,12 @@ pub fn scan_root_with_excludes<'a>(
     let mut added = 0usize;
     let mut skipped = 0usize;
     let mut errors = 0usize;
+    crate::log_info!(
+        "[scan] 开始 root={} excludes={} thumb_dir={}",
+        root.display(),
+        excludes.len(),
+        thumb_dir.display()
+    );
     let root_id = ensure_root(conn, root);
 
     std::fs::create_dir_all(thumb_dir).ok();
@@ -98,7 +104,7 @@ pub fn scan_root_with_excludes<'a>(
             Ok(false) => skipped += 1,
             Err(e) => {
                 errors += 1;
-                eprintln!("[scan] 跳过 {}: {}", path.display(), e);
+                crate::log_warn!("[scan] 跳过 {}: {}", path.display(), e);
             }
         }
 
@@ -121,6 +127,13 @@ pub fn scan_root_with_excludes<'a>(
     if let Some(cb) = on_progress {
         cb(added + skipped + errors, added, skipped);
     }
+    crate::log_info!(
+        "[scan] 结束 root={} added={} skipped={} errors={}",
+        root.display(),
+        added,
+        skipped,
+        errors
+    );
     (added, skipped, errors)
 }
 
@@ -234,7 +247,42 @@ pub(crate) fn index_one(
             params![photo_id, thumb_path.to_string_lossy().to_string(), now_iso()],
         );
     }
+
+    // 感知哈希（重复/相似检测）：只算一次，已存在则不重算（缩略图生成已够重）
+    ensure_phash(conn, &photo_id, path);
     Ok(true)
+}
+
+/// 为一张照片补算 64bit pHash 并写入 image_hashes（幂等：已有 phash_v1 直接跳过）。
+/// 失败只记日志，不影响入库结果——感知哈希只是附加索引，不是照片身份。
+pub(crate) fn ensure_phash(conn: &Connection, photo_id: &str, path: &Path) -> bool {
+    let known: bool = conn
+        .query_row(
+            "SELECT 1 FROM image_hashes WHERE photo_id=?1 AND algorithm='phash_v1'",
+            params![photo_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if known {
+        return false;
+    }
+    match crate::perceptual_hash::phash(path) {
+        Ok(h) => {
+            let wrote = conn
+                .execute(
+                    "INSERT OR REPLACE INTO image_hashes (photo_id, algorithm, hash, created_at) \
+                     VALUES (?1, 'phash_v1', ?2, ?3)",
+                    params![photo_id, h.as_slice(), now_iso()],
+                )
+                .is_ok();
+            crate::log_debug!("[phash] 计算 photo={} path={} 写入={}", photo_id, path.display(), wrote);
+            wrote
+        }
+        Err(e) => {
+            crate::log_warn!("[phash] 计算失败 photo={} path={}: {}", photo_id, path.display(), e);
+            false
+        }
+    }
 }
 
 /// 确保 scan_roots 有记录，返回其 id
@@ -269,11 +317,24 @@ fn mark_missing_files(conn: &Connection, root_id: &str) {
             // 避免把全部文件误标缺失。
             return;
         }
-        let _ = conn.execute(
-            "UPDATE files SET is_missing=1 WHERE is_missing=0 \
-             AND substr(path, 1, length(?1)) = ?1 \
-             AND substr(path, length(?1) + 1, 1) IN ('/', '\\')",
-            params![prefix],
+        let changed = conn
+            .execute(
+                "UPDATE files SET is_missing=1 WHERE is_missing=0 \
+                 AND substr(path, 1, length(?1)) = ?1 \
+                 AND substr(path, length(?1) + 1, 1) IN ('/', '\\')",
+                params![prefix],
+            )
+            .unwrap_or_else(|e| {
+                crate::log_error!("标缺失失败 root={} prefix={}: {}", root_id, prefix, e);
+                0
+            });
+        // 开发阶段留现场：扫描后到底标了多少文件为缺失（266 项异常的定位关键）
+        crate::log_info!(
+            "mark_missing root={} path={} prefix={} 标记 {} 个文件为缺失",
+            root_id,
+            root_path,
+            prefix,
+            changed
         );
     }
 }
@@ -288,6 +349,50 @@ pub(crate) fn mark_one_missing(conn: &Connection, path: &Path) {
         "UPDATE files SET is_missing = 1 WHERE path = ?1 AND is_missing = 0",
         params![path_str],
     );
+}
+
+/// 启动对账：把「仍标着缺失、但文件其实在盘上」的记录恢复为 `is_missing=0`。
+///
+/// 为什么需要（2026-12-03）：发布版实测出现 266 个文件全部 `is_missing=1`，
+/// 而 266 个路径**全部真实存在**——缺失标记是旧扫描/监听留下的陈旧状态，
+/// 与磁盘不符。SPEC §10「已知限制」承诺「应用未运行期间的变化靠启动对账兜底」，
+/// 但此前只有扫描结束时的 `mark_missing_files`，没有反向恢复。本函数补上这一半。
+///
+/// 返回 `(cleared, still_missing)`。只做 `Path::exists()`，不读文件内容、不算哈希；
+/// 266 个路径实测 <10ms。放后台线程调用，避免超大库阻塞首屏。
+pub(crate) fn reconcile_missing_files(conn: &Connection) -> (usize, usize) {
+    let paths: Vec<String> = {
+        let mut stmt = match conn.prepare("SELECT path FROM files WHERE is_missing=1") {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log_error!("[reconcile] 查询缺失文件失败: {}", e);
+                return (0, 0);
+            }
+        };
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0));
+        match rows {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(e) => {
+                crate::log_error!("[reconcile] 读取缺失文件失败: {}", e);
+                return (0, 0);
+            }
+        }
+    };
+    let total = paths.len();
+    let mut cleared = 0usize;
+    for path in paths {
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        match conn.execute(
+            "UPDATE files SET is_missing=0 WHERE path=?1 AND is_missing=1",
+            params![path],
+        ) {
+            Ok(n) => cleared += n,
+            Err(e) => crate::log_warn!("[reconcile] 恢复 {} 失败: {}", path, e),
+        }
+    }
+    (cleared, total.saturating_sub(cleared))
 }
 
 /// 列出照片（按拍摄时间倒序，分页），供 Vue 网格浏览
@@ -688,6 +793,35 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    /// 启动对账：盘上存在却标着缺失的记录恢复，真丢失的保持缺失。
+    #[test]
+    fn reconcile_restores_existing_files_only() {
+        let dir = fixture_dir();
+        let present = dir.join("still-here.jpg");
+        std::fs::write(&present, b"x").unwrap();
+        let gone = dir.join("really-gone.jpg");
+
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        insert_photo(&conn, "pr", "2020-01-01T00:00:00+00:00");
+        let p1 = present.to_string_lossy().to_string();
+        let p2 = gone.to_string_lossy().to_string();
+        insert_file(&conn, "pr", &p1);
+        insert_file(&conn, "pr", &p2);
+        conn.execute("UPDATE files SET is_missing=1", []).unwrap();
+
+        let (cleared, still) = reconcile_missing_files(&conn);
+        assert_eq!(cleared, 1, "只恢复盘上存在的那条");
+        assert_eq!(still, 1, "真丢失的保持缺失");
+        assert_eq!(is_missing(&conn, &p1), 0);
+        assert_eq!(is_missing(&conn, &p2), 1);
+
+        // 幂等：再跑一次不应有变化
+        let (cleared2, still2) = reconcile_missing_files(&conn);
+        assert_eq!((cleared2, still2), (0, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// T0.2 / F5：兄弟目录不被误标缺失。

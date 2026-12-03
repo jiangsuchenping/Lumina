@@ -28,6 +28,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "select", photo: Photo): void;
+  (e: "reveal", photo: Photo): void;
   // 可见行 ±buffer 覆盖的全库序号范围（含），供 App 换算成要加载的页
   (e: "range", r: { from: number; to: number }): void;
 }>();
@@ -198,6 +199,11 @@ defineExpose({
               <div v-else class="thumb-placeholder">
                 {{ p.width ? `${p.width}×${p.height}` : "暂无缩略图" }}
               </div>
+              <button
+                class="pg-reveal"
+                title="在文件夹中显示原图"
+                @click.stop="emit('reveal', p)"
+              >定位</button>
             </div>
             <div class="card-meta">
               <span class="card-name">{{ p.name || '未命名' }}</span>
@@ -242,6 +248,16 @@ defineExpose({
   gap: var(--gap);
   height: var(--card-h);
 }
+/* 定位到文件：hover 缩略图时出现在右下角，点击不触发卡片选择 */
+.pg-reveal {
+  position: absolute; right: 6px; bottom: 6px;
+  border: 1px solid rgba(255,255,255,.35); border-radius: 4px;
+  background: rgba(20,22,30,.70); color: #fff;
+  font-size: 10px; padding: 2px 7px; cursor: pointer;
+  opacity: 0; transition: opacity .12s;
+}
+.pg-card:hover .pg-reveal { opacity: 1; }
+.pg-reveal:hover { background: rgba(20,22,30,.9); }
 /* 卡片在虚拟网格里固定高度（搜索模式原 .grid 的卡片仍走 App 样式） */
 .photo-grid .card {
   height: var(--card-h);
