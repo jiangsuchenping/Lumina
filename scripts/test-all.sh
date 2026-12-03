@@ -3,14 +3,16 @@
 #
 # 按层执行，全部来自真实运行（不 mock、不伪造）：
 #   L1-Rust   lib 单测（186）+ 加固集成测试（9：契约快照/属性/迁移/并发）
+#             + 启动性能 E2E（2：冷/温启动 <3s，临时库）
 #             + 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
+#             + 真机监听 E2E（3：TC-F1/F2/F4，真实 notify + 临时库，不碰真实照片）
 #   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑 + 契约交叉校验
 #   静态      doctor.sh 环境自检 + check-specs.mjs 规范一致性
 #
 # 用法：
-#   bash scripts/test-all.sh            # 全量（含真实模型 E2E，约 1 分钟）
-#   bash scripts/test-all.sh --no-e2e   # 跳过真实模型 E2E（快速回归，秒级）
-#   bash scripts/test-all.sh --only-e2e # 只跑真实模型 E2E
+#   bash scripts/test-all.sh            # 全量（含真实模型 + 真机 E2E，约 1.5 分钟）
+#   bash scripts/test-all.sh --no-e2e   # 跳过真实模型/真机 E2E（快速回归，秒级）
+#   bash scripts/test-all.sh --only-e2e # 只跑 E2E（真实模型 + 真机监听）
 #
 # 模型从仓库 models/ 读取（已 SHA256 校验）；也可通过 LUMINA_*_MODELS_DIR 覆盖。
 set -uo pipefail
@@ -63,6 +65,16 @@ if [ "$ONLY_E2E" -eq 0 ]; then
     grep -E "FAILED|panicked" /tmp/lumina-hardening.log | head -10
   fi
 
+  head1 "L1-Rust 启动性能 E2E（冷/温启动 <3s，临时库）"
+  (cd src-tauri && cargo test --test startup_e2e > /tmp/lumina-startup-e2e.log 2>&1)
+  if [ $? -eq 0 ]; then
+    N=$(grep -oE "[0-9]+ passed" /tmp/lumina-startup-e2e.log | tail -1)
+    ok "启动性能全过（${N:-?}）"
+  else
+    bad "启动性能存在失败（详见 /tmp/lumina-startup-e2e.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-startup-e2e.log | head -10
+  fi
+
   head1 "L2-前端纯逻辑 + 契约交叉校验"
   for task in test:rank test:lru test:logic test:contract; do
     npm run "$task" >/dev/null 2>&1 && ok "$task" || bad "$task 失败"
@@ -74,10 +86,20 @@ if [ "$NO_E2E" -eq 0 ]; then
   (cd src-tauri && cargo test --test clip_e2e --test ocr_e2e --test ocr_pipeline_e2e \
       --test face_e2e --test face_pipeline_e2e > /tmp/lumina-e2e.log 2>&1)
   if [ $? -eq 0 ]; then
-    ok "全部 E2E 通过（含 13 项真实模型链路，无跳过）"
+    ok "全部模型 E2E 通过（含 13 项真实模型链路，无跳过）"
   else
-    bad "E2E 存在失败（详见 /tmp/lumina-e2e.log）"
+    bad "模型 E2E 存在失败（详见 /tmp/lumina-e2e.log）"
     grep -E "FAILED|panicked" /tmp/lumina-e2e.log | head -10
+  fi
+
+  head1 "L1-真机监听 E2E（TC-F1/F2/F4，真实 OS 事件 + 临时库）"
+  (cd src-tauri && cargo test --test watch_e2e -- --test-threads=1 > /tmp/lumina-watch-e2e.log 2>&1)
+  if [ $? -eq 0 ]; then
+    N=$(grep -oE "[0-9]+ passed" /tmp/lumina-watch-e2e.log | tail -1)
+    ok "真机监听全过（${N:-?}，TC-F1/F2/F4）"
+  else
+    bad "真机监听存在失败（详见 /tmp/lumina-watch-e2e.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-watch-e2e.log | head -10
   fi
 fi
 

@@ -81,7 +81,21 @@ cargo test --lib                                            → 172 passed; 0 fa
 | TC-F8 | F8 | 连点 3 次「开启监听」 | 状态栏仍显示「监听中 · N 个目录」；任务管理器里线程数不增长 |
 | TC-F9 | F9 | UNC 根下 `touch` 一个文件（改 mtime） | ≤90s 内被发现（`upserted ≥1` 或 `photos` +1）；`watch_status().degraded` 含该路径 |
 
-**§2.2 执行状态（2026-12-03）**：**全部未执行**——TC-F1/F2/F3/F4/F6/F7 需拷/删/改名真实文件（会改动用户照片与真实库），TC-F9 需可用的 UNC 共享。按项目口径留用户执行；执行前 `SPEC.md` 不标「已验收」。TC-F8 已由 `watch_start_is_idempotent` 自动化覆盖（连点 3 次不累积），无需再手工重复。
+**§2.2 执行状态（2026-12-03 更新）**：
+
+| 用例 | 状态 | 证据 |
+|---|---|---|
+| TC-F1 | ✅ 已自动化实测 | `src-tauri/tests/watch_e2e.rs::tc_f1_new_file_indexed_within_3s`。3 轮稳定 256~382ms，photos +1，embed 入队，批次 `[(1,0,1)]` |
+| TC-F2 | ✅ 已自动化实测 | 同上 `tc_f2_burst_500_files_coalesced`。500 张内容唯一 PNG，拷入 ~3.2s，flush 批次 **1 次**，files 表恰好 500 行、无重复；连跑 3 轮全过 |
+| TC-F4 | ✅ 已自动化实测 | 同上 `tc_f4_rename_keeps_photo_id`。改名后 photo_id 不变、photos 计数不变、旧路径 `is_missing=1` |
+| TC-F8 | ✅ 自动化覆盖 | `commands::tests::watch_start_is_idempotent`（连点不累积） |
+| TC-F3 / F6 / F7 / F9 | ⬜ 未执行 | 需在**用户真实目录**删/改名图片（F3/F6），或需 CDP 9222（F7，实测未开放）、UNC 共享（F9）。按红线留用户执行；`SPEC.md` 不因此标「已验收」 |
+
+**自动化与手工的差异（重要，不得混淆）**：自动化版用 `start_watch` + **真实 OS 事件**（notify::RecommendedWatcher）+ 临时 SQLite 库 + 真实缩略图，跑完整 worker→flush 链路；data_dir 是临时目录，**不碰用户真实照片与真实库**。它验证的是后端入库语义，不验证 GUI 状态栏/前端事件订阅。
+
+**F2 统计口径说明**：Windows notify 对批量创建不保证每文件一个独立 Upsert 事件（实测 `upserted` 在 0~500 间波动），目录级事件 normalize 成 `ScanDir` 走全扫兜底（DESIGN「宁可多扫」）。故断言改为「`upserted ≤500` 且 files 恰好 500 行」，而非硬钉 `upserted=500`。
+
+**已知时序点（测试侧，非产品 bug）**：`start_watch` 返回后 worker 线程才异步建 OS watcher；测试须等 ~400ms 再写首文件，否则事件落在建 watch 前（F1 首轮即踩此坑，补等待后 3 轮稳定）。生产环境由启动对账兜底，用户无法在窗口建立前拷贝文件。
 
 ---
 
