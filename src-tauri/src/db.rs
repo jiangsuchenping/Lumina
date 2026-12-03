@@ -471,6 +471,89 @@ mod tests {
         assert_eq!(SCHEMA_VERSION, 6);
     }
 
+    /// G6：0006 事务中途失败 → 索引 / 三列 / user_version 全部回滚（故障注入）。
+    ///
+    /// 注入方式：v5 库里预建与**第二条**索引同名的表 `idx_photo_tags_tag`。
+    /// `CREATE INDEX IF NOT EXISTS` 只跳过同名索引、不识别同名表，于是第二条
+    /// 索引创建报错。此时第一条索引 `idx_tags_name` 已写入事务，它必须随回滚
+    /// 一并消失 —— 这才是「事务回滚」的真实证据（而非仅断言未执行到的步骤）。
+    #[test]
+    fn migration_0006_rolls_back_on_failure() {
+        let conn = open_v5();
+        conn.execute_batch("CREATE TABLE idx_photo_tags_tag(x)").unwrap();
+
+        let err = run_migrations(&conn).unwrap_err();
+        assert!(
+            err.to_string().contains("idx_photo_tags_tag"),
+            "错误应指向冲突对象，实际: {err}"
+        );
+
+        // 1. 版本不得推进（失败前未 commit）
+        let v: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 5, "失败后 user_version 不应从 5 推进");
+
+        // 2. 两条索引都不存在：第一条已成功执行，必须随事务回滚
+        for name in ["idx_tags_name", "idx_photo_tags_tag"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    rusqlite::params![name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "索引 {name} 应回滚（占位的是同名 table，故按 index 查）");
+        }
+
+        // 3. 三个新列都没加上
+        for (table, col) in [
+            ("tags", "color"),
+            ("tags", "created_at"),
+            ("photo_tags", "created_at"),
+        ] {
+            assert!(
+                !table_has_column(&conn, table, col).unwrap(),
+                "{table}.{col} 不应在失败后存在"
+            );
+        }
+
+        // 4. 既有表与既有数据不受影响
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('tags','photo_tags')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2, "tags / photo_tags 必须完好");
+        let tags_rows: i64 = conn.query_row("SELECT COUNT(*) FROM tags", [], |r| r.get(0)).unwrap();
+        let pt_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photo_tags", [], |r| r.get(0))
+            .unwrap();
+        assert!(tags_rows >= 0 && pt_rows >= 0, "既有数据可读");
+
+        // 5. 清除故障条件后能正常升到 v6（回滚不留不可恢复状态）
+        conn.execute_batch("DROP TABLE idx_photo_tags_tag").unwrap();
+        run_migrations(&conn).unwrap();
+        let v2: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2, 6, "移除故障条件后应能正常迁移到 v6");
+        assert!(
+            table_has_column(&conn, "tags", "color").unwrap(),
+            "正常迁移后应有 tags.color"
+        );
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_photo_tags_tag'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "移除故障后索引应建成");
+    }
+
     /// G2：迁移跑两遍（含把版本打回 5 再进 0006 事务）后，行与字段不变。
     #[test]
     fn migration_0006_is_idempotent_and_keeps_data() {

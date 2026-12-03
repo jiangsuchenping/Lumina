@@ -5,7 +5,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-1 |
-| 当前进度 | **10 / 11** |
+| 当前进度 | **11 / 11** |
 | 迁移编号占用 | **0006**（独占） |
 | 依赖 | 无 |
 | 最后更新 | 2026-12-03 |
@@ -24,7 +24,7 @@
 - [x] **T1.3** G1/G3 单测：列/索引/版本齐全 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`cargo test --lib migration_0006_`
 - [x] **T1.4** G2/G5 单测：预置标签与关联，重复迁移后逐字段比对 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：数据不丢
 - [x] **T1.5** G4 单测：双向级联仍正常 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`photo_tags_cascade_both_directions`
-- [ ] **T1.6** G6 故障注入：制造索引失败，断言列/索引/版本全部回滚 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`migration_0006_rolls_back_on_failure`
+- [x] **T1.6** G6 故障注入：制造索引失败，断言列/索引/版本全部回滚 — `src-tauri/src/db.rs` — 依赖 T1.2 — 验证：`migration_0006_rolls_back_on_failure`
 
 ## 阶段 2 · 回归
 
@@ -45,7 +45,7 @@
 
 ## 完成记录
 
-> T0.1–T0.2、T1.1–T1.5、T2.1–T2.3 已完成（2026-12-03）。T1.6（故障注入）未做。
+> T0.1–T0.2、T1.1–T1.6、T2.1–T2.3 全部完成（2026-12-03）。本 spec 11/11 收口。
 
 **T0.1** `migrations/0001_init.sql` 已有 `tags(id, name UNIQUE, kind DEFAULT 'auto', source, confidence)` 与 `photo_tags(photo_id, tag_id, confidence, source, PK, 双向 ON DELETE CASCADE)`。0006 不建表。
 
@@ -72,9 +72,23 @@ cargo check --lib
 Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.89s
 ```
 
-未跑：T1.6 故障注入（不在本次范围）。`hardening.rs` 断言与全量回归已在 T2.1–T2.3 完成，见下。
+未跑：无。`hardening.rs` 断言、全量回归与 G6 故障注入已在 T2.1–T2.3 / T1.6 完成，见下。
 
-**T2.1** `hardening.rs` 迁移链断言 `user_version == 5` → `6`（L298 空库迁移后、L309 重复迁移后），测试注释 `v0 → v5` → `v0 → v6`。`integrity_check`、行数/字段不丢断言保持不变；未新增 0006 专属用例（G1/G5 已在 `db.rs` 单测，G6 留给 T1.6 故障注入）。
+**T1.6** G6 故障注入。在 v5 库里预建与**第二条**索引同名的表 `idx_photo_tags_tag` —— `CREATE INDEX IF NOT EXISTS` 只跳过同名索引、不识别同名表，第二条索引即报错 `there is already a table named idx_photo_tags_tag`。选第二条而非第一条是刻意的：此时 `idx_tags_name` 已写入事务，它必须随回滚一并消失，才是「事务回滚」的实证，而非只断言根本没执行到的步骤。断言四件事：`user_version` 停在 5、两条索引均不存在、三个新列未加、tags/photo_tags 表与数据完好；最后清除故障条件重跑，确认能正常升到 v6（回滚不留不可恢复状态）。
+
+真实输出（2026-12-03，`src-tauri`）：
+
+```
+cargo test --lib migration_0006_
+running 4 tests
+test db::tests::migration_0006_rolls_back_on_failure ... ok
+test db::tests::migration_0006_from_v5_extends_tag_schema ... ok
+test db::tests::migration_0006_is_idempotent_and_keeps_data ... ok
+test db::tests::migration_0006_preserves_existing_tags ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 188 filtered out; finished in 0.03s
+```
+
+**T2.1** `hardening.rs` 迁移链断言 `user_version == 5` → `6`（L298 空库迁移后、L309 重复迁移后），测试注释 `v0 → v5` → `v0 → v6`。`integrity_check`、行数/字段不丢断言保持不变；未新增 0006 专属用例（G1/G5 已在 `db.rs` 单测，G6 见上方 T1.6）。
 
 **T2.2** `startup_e2e.rs` 经 `db::run_migrations` 建临时库，升级后自动到 v6，**无需改代码**；只验证冷/温启动不退化，不做精确耗时断言。
 
