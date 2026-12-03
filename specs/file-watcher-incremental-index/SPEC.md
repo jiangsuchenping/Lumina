@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-6 |
-| 状态 | 草案 |
+| 状态 | 实现中（已开工 V1–V10：`mark_missing_files` 前缀误伤修复 + 兄弟/通配两单测 + 迁移 0005 占位 + `watcher.rs` 事件归一化 `normalize` + 16 单测 + 防抖合并器 `Debouncer` + 4 单测 + 接 `notify` 的 `WatchHandle`/worker/`flush`/`watch-progress` + 3 单测 + 降级与风暴保护（UNC→`PollWatcher`、30s 离线恢复、`StormGuard`）+ 3 单测 + 5 命令/`AppState.watch`/启动自启 + 幂等单测 + 与 P0-1 打通入队（Embed/Ocr，Face 门控 `face_enabled`）+ 门控单测 + 前端监听 UI（状态栏状态/降级黄标、自动监听开关、`watch-progress` 轻提示与顶部刷新）+ 验收（12 条自动化用例全过、四条 DoD 全绿、`check-specs.mjs` 过）；TASKS 24/26，剩 T6.1 真机 7 条（F1/F2/F3/F4/F6/F7/F9，留用户）与 T6.3 翻「已验收」——真机执行前不标「已验收」） |
 | 优先级 | P0（最高） |
 | 依赖 | P0-1（任务队列；监听事件只入队，不直接跑推理） |
 | 参考 | Immich（watch library、library scan 队列）、digiKam（Auto-detect collection） |
@@ -325,3 +325,7 @@ jobs::enqueue_missing(conn, JobKind::Embed)?;  // 内部已是 INSERT ... SELECT
 - 单进程模型：应用未运行时发生的变化不会被感知，下次启动靠「启动后一次全量对账」兜底（复用现有扫描，但只跑一次、且可配）。
 - `mtime` 精度依赖文件系统：FAT32 是 2 秒粒度，同一 2 秒内「改大小且 mtime 不变」的极端情况会漏。`index_one` 已同时比 `size_bytes`，漏的概率极低。
 - `substr` 前缀判断走全表扫，仅在删除/离线路径使用；若将来文件表到百万级且删除频繁，再考虑加 `root_id` 列（`ALTER TABLE ADD COLUMN`，符合红线 5）。
+- **映射盘（如 `Z:\`）无法可靠识别为网络盘**：只能按 `\\` 前缀判定 UNC，`Z:\` 会被当本地根走 `RecommendedWatcher`。若该映射指向 SMB，`ReadDirectoryChangesW` 可能静默失效（不报错也不来事件）——靠 worker 每 30s 的离线探测（`path.exists()`）与启动对账兜底，最坏表现是「变化延迟到下次启动才被发现」，不会数据丢失（V10 补记）。
+- **UNC / 轮询根有固有延迟**：`PollWatcher` 间隔默认 60s，故 F9 的「≤90s 被发现」是上限而非典型值；改小间隔会增加网络与 CPU 开销，不做默认。
+- **风暴暂停期的事件会被丢弃**：>500 事件/秒持续 5s 触发 `ScanDir` + 该根暂停 30s，暂停期内的事件直接丢弃——由那次全量 `ScanDir` 兜住，语义上等价，但单文件级「谁变了」的精度会丢（只需最终一致）。
+- **前端只在「全部」视图且停在顶部时刷新第一页**：搜索/人物/年份筛选或已向下滚动时只刷统计数字，避免后台事件抢走滚动位置；用户需手动刷新才能看到新照片（有意为之，见 T5.3）。

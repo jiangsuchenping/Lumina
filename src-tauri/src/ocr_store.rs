@@ -267,6 +267,57 @@ pub fn get_ocr_text(
     }
 }
 
+/// 按引擎批量删除 OCR 记录（P0-5 T2.1 / E3）。
+///
+/// 关键约束（DESIGN §0.1，最易出错处）：`ocr_fts` 是 FTS5 **外部内容表**，
+/// 索引存的是 **bigram 文本**（`build_index_text`），不是原文。
+/// 因此删除必须逐行 `INSERT INTO ocr_fts(ocr_fts,rowid,text) VALUES('delete',?,<bigram>)`
+/// 再 `DELETE FROM ocr_docs`，且 `text` 必须是被删行的 **bigram 索引文本**——
+/// **严禁**改用 FTS 单参数 rebuild 命令（会用 `ocr_docs` 原文重建索引，
+/// 破坏 bigram 且不报错，T2.3 反例测试会钉死这一点）。
+///
+/// 每 500 行包一个事务（T2.1）。返回实际删除的 `ocr_docs` 行数。
+pub fn delete_ocr_docs_by_engine(
+    conn: &Connection,
+    engine_version: &str,
+) -> Result<usize> {
+    // 先取出该引擎全部待删行的 (rowid, 原文)，原文用于现算 bigram 索引文本
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT rowid, text FROM ocr_docs WHERE engine_version=?1",
+        )?;
+        let mut out = Vec::new();
+        let r = stmt.query_map(rusqlite::params![engine_version], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in r {
+            out.push(row?);
+        }
+        out
+    };
+
+    let mut deleted = 0usize;
+    for chunk in rows.chunks(500) {
+        conn.execute_batch("BEGIN")?;
+        for &(rowid, ref text) in chunk {
+            // ① 先从 FTS 索引移除（带 bigram 索引文本，外部内容表必须）
+            let index_text = build_index_text(text);
+            conn.execute(
+                "INSERT INTO ocr_fts(ocr_fts, rowid, text) VALUES('delete', ?1, ?2)",
+                rusqlite::params![rowid, index_text],
+            )?;
+            // ② 再删内容表对应行（按 rowid，与本批事务精确配对）
+            conn.execute(
+                "DELETE FROM ocr_docs WHERE rowid=?1",
+                rusqlite::params![rowid],
+            )?;
+        }
+        conn.execute_batch("COMMIT")?;
+        deleted += chunk.len();
+    }
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +509,83 @@ mod tests {
             .unwrap();
         assert_eq!(fts, docs, "FTS 索引行数应与内容表一致");
         assert_eq!(fts, 2);
+    }
+
+    /// T2.2 往返单测（DESIGN §0.1 必过）：
+    /// 写 2 条 OCR（引擎 e1）→ 搜到 → 按引擎删除 → **搜不到** → 再写 1 条 → **又能搜到**。
+    /// 同时验证 FTS 索引行数与内容表始终一致（外部内容表未被破坏）。
+    #[test]
+    fn delete_by_engine_roundtrip() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        seed_photo(&conn, "p1");
+        seed_photo(&conn, "p2");
+        seed_photo(&conn, "p3");
+
+        write_ocr_doc(&conn, "p1", &result_with("ALPHAONE document"), "e1").unwrap();
+        write_ocr_doc(&conn, "p2", &result_with("BETATWO document"), "e1").unwrap();
+
+        // 删除前：两条都能搜到
+        assert_eq!(search_text_in_image(&conn, "ALPHAONE", 10).unwrap().len(), 1);
+        assert_eq!(search_text_in_image(&conn, "BETATWO", 10).unwrap().len(), 1);
+        assert_eq!(count_ocr_docs(&conn, "e1").unwrap(), 2);
+
+        // 按引擎删除
+        let removed = delete_ocr_docs_by_engine(&conn, "e1").unwrap();
+        assert_eq!(removed, 2, "应删除该引擎全部 2 条");
+        assert_eq!(count_ocr_docs(&conn, "e1").unwrap(), 0, "内容表该引擎清零");
+
+        // 删除后：搜不到（若 FTS 没清干净，索引残留会让旧词仍命中 → 破坏 bigram 一致性）
+        assert_eq!(search_text_in_image(&conn, "ALPHAONE", 10).unwrap().len(), 0);
+        assert_eq!(search_text_in_image(&conn, "BETATWO", 10).unwrap().len(), 0);
+
+        // FTS 行数与内容表保持一致（都不含该引擎）
+        let fts: i64 = conn.query_row("SELECT COUNT(*) FROM ocr_fts", [], |r| r.get(0)).unwrap();
+        let docs: i64 = conn.query_row("SELECT COUNT(*) FROM ocr_docs", [], |r| r.get(0)).unwrap();
+        assert_eq!(fts, docs, "删除后 FTS 索引行数应与内容表一致");
+
+        // 再写 1 条新引擎 → 又能搜到（证明删除没把 FTS 索引搞坏）
+        write_ocr_doc(&conn, "p3", &result_with("GAMMATHREE document"), "e2").unwrap();
+        assert_eq!(search_text_in_image(&conn, "GAMMATHREE", 10).unwrap().len(), 1);
+        assert_eq!(search_text_in_image(&conn, "document", 10).unwrap().len(), 1, "新引擎共享词仍可命中");
+    }
+
+    /// T2.2 边界：按引擎删除不误删其它引擎的同名文本。
+    #[test]
+    fn delete_by_engine_only_removes_target_engine() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        seed_photo(&conn, "p1");
+        seed_photo(&conn, "p2");
+        // p1 用 e1，p2 用 e2，文本都含 SHAREDWORD
+        write_ocr_doc(&conn, "p1", &result_with("SHAREDWORD"), "e1").unwrap();
+        write_ocr_doc(&conn, "p2", &result_with("SHAREDWORD"), "e2").unwrap();
+
+        let removed = delete_ocr_docs_by_engine(&conn, "e1").unwrap();
+        assert_eq!(removed, 1, "只删 e1 的 1 条");
+        assert_eq!(count_ocr_docs(&conn, "e1").unwrap(), 0);
+        assert_eq!(count_ocr_docs(&conn, "e2").unwrap(), 1, "e2 不受影响");
+        // SHAREDWORD 仍能被 e2 那条命中
+        assert_eq!(search_text_in_image(&conn, "SHAREDWORD", 10).unwrap().len(), 1);
+    }
+
+    /// T2.3 反例断言（DESIGN §0.1 红线）：生产代码里**不得**出现「外部内容表
+    /// FTS 的单参数 rebuild 命令」。外部内容表 rebuild 会用 `ocr_docs` 的原文
+    /// （而非 bigram 索引文本）重建索引，静默破坏中文检索且不报错。
+    /// 用 `include_str!` 读本文件源码自动化钉死。
+    ///
+    /// 说明：危险片段是完整命令 `VALUES(` + `'rebuild'` + `)`。测试里用拼接构造
+    /// 该串，使字面量在源码中不连续出现（`"VALUES('"` 与 `"rebuild')"` 分开写），
+    /// 避免"搜到了自己"。真正的生产删除路径 `delete_ocr_docs_by_engine` 用的是
+    /// `'delete'` 命令（带 bigram 文本），不会命中。
+    #[test]
+    fn no_fts_rebuild_command_in_source() {
+        let src = std::include_str!("./ocr_store.rs");
+        // 完整危险命令片段：单参数 rebuild 命令（上面用拼接构造，字面量不连续）
+        let bad_frag = format!("VALUES('{}", "rebuild')");
+        assert!(
+            !src.contains(&bad_frag),
+            "ocr_store.rs 出现了 FTS 单参数 rebuild 命令，会用原文重建并破坏 bigram 索引（T2.3 红线）"
+        );
     }
 }

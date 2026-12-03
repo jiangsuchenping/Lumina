@@ -10,6 +10,7 @@ pub mod face_cluster;
 pub mod face_quality;
 pub mod face_store;
 pub mod hash;
+pub mod index_report;
 pub mod jobs;
 pub mod job_errors;
 pub mod model_registry;
@@ -19,6 +20,7 @@ pub mod scanner;
 pub mod startup;
 pub mod thumbnail;
 pub mod vector_store;
+pub mod watcher;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -50,6 +52,10 @@ pub fn run() {
                     app.manage(init.app_state);
                     // 锁句柄必须活到进程退出；drop 即释放，强杀也由 OS 回收。
                     app.manage(init.lock);
+                    // P0-6 T4.2：按 settings.watch.enabled（默认 true）自动启动监听。
+                    // 失败只打日志，绝不阻塞启动。
+                    let state = app.state::<commands::AppState>();
+                    commands::autostart_watch(app.handle(), &state);
                 }
                 Err(e) => {
                     eprintln!("[startup] 初始化失败({}): {}", e.state, e.message);
@@ -75,6 +81,12 @@ pub fn run() {
             commands::remove_scan_exclude,
             commands::read_thumbnail,
             commands::read_face_thumbnail,
+            commands::verify_thumbnails,
+            commands::regenerate_thumbs,
+            commands::index_report,
+            commands::storage_usage,
+            commands::rebuild_index,
+            commands::export_index_report,
             commands::model_status,
             commands::load_model,
             commands::embed_photos,
@@ -100,6 +112,10 @@ pub fn run() {
             commands::enqueue_jobs,
             commands::run_jobs,
             commands::cancel_jobs,
+            // P0-1 T5.4：暂停 / 继续
+            commands::pause_jobs,
+            commands::resume_jobs,
+            commands::job_runner_states,
             commands::retry_failed_jobs,
             commands::list_job_failures,
             commands::failure_counts,
@@ -108,6 +124,11 @@ pub fn run() {
             commands::startup_status,
             commands::open_data_dir,
             commands::rebuild_index_db,
+            commands::watch_status,
+            commands::watch_start,
+            commands::watch_stop,
+            commands::watch_rescan,
+            commands::watch_set_autostart,
         ])
         .run(tauri::generate_context!());
     if let Err(e) = result {

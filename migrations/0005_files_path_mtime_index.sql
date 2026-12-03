@@ -1,0 +1,40 @@
+-- 0005 占位迁移：idx_files_path_mtime（经 EXPLAIN 判定当前不需要，故为空迁移）
+--
+-- 背景：P0-6（文件监听与自动增量索引）DESIGN §2.1 提出，轮询对账（PollWatcher）
+-- 与增量 diff 要按 path 查 mtime，而 files 表当时只有 idx_files_photo（按 photo_id），
+-- 「按 path 查」被担心是全表扫，故预留了 (path, mtime) 联合索引 idx_files_path_mtime。
+--
+-- ⚠️ 本迁移「不建索引」，是有意为之的占位（空迁移），原因见下方「EXPLAIN 结论」。
+-- 仍然注册 user_version=5，让 db.rs 的递进式迁移框架与后续 V 单元（接 notify）
+-- 有统一的 schema 基线；未来若某条查询确实需要真索引，在此处补 CREATE 即可。
+--
+-- ─────────────────────────────────────────────────────────────
+-- EXPLAIN 结论（2026-12-03 实测，见 P0-6 TASKS T0.4 完成记录）
+-- 对 DESIGN §4.2 / §4.3 两条关键查询，对比「现状」与「加 idx_files_path_mtime 后」：
+--
+--   §4.2 单文件标缺失  UPDATE files SET is_missing=1 WHERE path=? AND is_missing=0
+--        → SEARCH files USING INDEX sqlite_autoindex_files_2 (path=?)
+--          隐式唯一索引（files.path UNIQUE）已覆盖，点查 O(log n)，无需再建。
+--
+--   按 path 取 mtime   SELECT path,mtime FROM files WHERE path=?
+--        → 同样走 sqlite_autoindex_files_2（隐式）；即使联合索引也不比它快。
+--
+--   §4.3 轮询对账      SELECT path,mtime,size_bytes FROM files WHERE is_missing=0
+--                      AND substr(path,1,length(?))=? AND substr(path,length(?)+1,1) IN('/','\')
+--        → SCAN files（全表扫）；加不加 idx_files_path_mtime 计划「完全不变」。
+--          根因：substr(path,...) 把列包了函数，B-tree 索引无法参与，只能全表扫。
+--
+-- 结论：三条查询中两条点查已被隐式唯一索引覆盖，第三条（对账）是全表扫但
+-- 加索引也救不了（函数包裹列）。且对账查询只在「轮询兜底」时跑（默认 60s 间隔、
+-- 仅 UNC/映射盘根），频率极低，全表扫可接受。故本周期不建索引，避免白付写放大
+-- （每次 files 写都要维护一棵多余的 B-tree）。
+--
+-- 未来若需要真索引：把下面注释掉的建表语句取消注释即可（需确认对账查询已改成
+-- 不依赖 substr() 函数包裹列的等价写法，否则索引仍不会被采用）。
+--
+--   CREATE INDEX IF NOT EXISTS idx_files_path_mtime ON files(path, mtime);
+--
+-- 来源：specs/file-watcher-incremental-index/DESIGN.md §2.1（P0-6）
+-- 注：空迁移必须幂等——下面这条无害语句保证迁移体「非空」（有些迁移框架要求
+-- 每个 .sql 至少一条语句），且 IF NOT EXISTS / no-op 特性保证重复执行安全。
+SELECT 1;

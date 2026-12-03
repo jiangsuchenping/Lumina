@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-5 |
-| 状态 | 草案 |
+| 状态 | 实现中（U1–U7 自动化验收完成：只读聚合 + storage_usage + 单测（含空库）+ OCR 按引擎删除往返 + 缩略图检查补生成 + rebuild_index/export_index_report + 前端诊断面板 IndexHealth.vue/侧栏入口 + 10 自动化用例 + 四条 DoD；TASKS 19/21，剩真机 TC-E1/E2/E3/E5/E6（留用户）与 T6.3，真机过前不标「已验收」） |
 | 优先级 | P0 |
 | 依赖 | 无（失败项展示可选依赖 P0-2） |
 | 参考 | digiKam（维护 / 重建缩略图）、PhotoPrism（索引状态与重建） |
@@ -45,19 +45,24 @@
 {
   "photos": 266,
   "files": 268,
-  "thumbs": { "records": 266, "missingFiles": 2 },   // DB 有记录但磁盘没文件
+  "thumbs": { "records": 266 },                    // 缩略图记录数（DB 有记录，medium 尺寸）
   "embeddings": [                                     // 按 model_version 分组
     { "version": "cn-clip-vit-b16-onnx-v2-preproc2", "count": 266, "active": true },
     { "version": "cn-clip-vit-b16-onnx-v1", "count": 264, "active": false }
   ],
-  "ocr": { "docs": 266, "engine": "ppocr-v5" },
+  "ocr": { "docs": 266, "activeDocs": 266, "engine": "ppocrv5-mobile-onnx-v1" },
   "faces": { "total": 72, "excluded": 19, "persons": 0, "engine": "yunet-sface-onnx-v1" },
   "jobs": { "pending": 0, "running": 0, "failed": 2 }, // 若 P0-1 未落地则全 0
-  "storage": { "dbBytes": 5242880, "walBytes": 0, "thumbBytes": 10485760 },
+  "storage": { "dbBytes": 5242880, "walBytes": 0 },  // 只放两个文件 metadata()，不含 thumbBytes
   "lastScanAt": "2026-12-02T02:12:31Z",
   "modelDirOk": true
 }
 ```
+
+> **2026-12-02 修订（对齐 DESIGN §0.2）**：`thumbBytes` 已从 `storage` 拆到独立命令 `storage_usage`
+> 返回 `{ thumbBytes, thumbFiles, elapsedMs }`——遍历缩略图目录 10 万文件要 400–900ms，
+> 与 `index_report` 的 <200ms 预算不可兼得。面板先渲染 `index_report`，`storage_usage` 后台补位。
+> `thumbs` 只保留 `records`（DB 记录数）；"文件缺失" 检查走 `verify_thumbnails(limit)` 按需触发。
 
 实现要点：
 
@@ -68,8 +73,9 @@
 
 | 命令 | 语义 | 约束 |
 |---|---|---|
-| `index_report()` | 只读诊断 | async（IO 计数） |
-| `verify_thumbnails(limit)` | 检查缩略图文件是否存在，返回缺失 photo_id 列表 | 只读 |
+| `index_report()` | 只读诊断（纯 SQL + 两个文件 metadata()，不含目录遍历） | async |
+| `storage_usage()` | 缩略图目录占用（遍历 thumb_dir，按需触发，与 index_report 拆分） | async，只读 |
+| `verify_thumbnails(limit, offset)` | 分页检查缩略图文件是否存在，返回缺失 photo_id 列表 | 只读 |
 | `regenerate_thumbs(photo_ids)` | 为指定照片重生成缩略图 | 只写缩略图目录 |
 | `rebuild_index(kind, confirm)` | `kind ∈ {embed, ocr}`；删除该 kind 的当前版本数据并重新入队 | `confirm=true` 必须；二次确认弹窗 |
 | `export_index_report()` | 返回纯文本报告（前端复制/保存） | 只读 |

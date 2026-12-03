@@ -160,6 +160,8 @@ defineExpose({
   columns: () => columns.value,
   totalRows: () => totalRows.value,
   totalHeight: () => totalHeight.value,
+  // P0-6 V9：监听更新时判断"是否停在列表顶部"，据此决定是否刷新第一页
+  scrollTop: () => scrollTop.value,
   // 年份尺跳转：滚到第 index 张所在的行首（DESIGN §5.2，floor(offset/columns)*rowHeight）
   scrollToIndex(index: number) {
     const r = Math.max(0, Math.floor(index / columns.value));

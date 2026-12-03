@@ -43,11 +43,19 @@ pub struct AppState {
     pub face_enabled: Arc<Mutex<bool>>,
     /// 每种 kind 的 runner 运行状态：用于 run_jobs 判断"已在跑"与取消信号。
     pub runners: Arc<Mutex<std::collections::HashMap<String, RunnerHandle>>>,
+    /// 文件监听句柄（P0-6）：None=未监听。`Arc<Mutex<Option<..>>>` 便于 `State` 克隆共享；
+    /// `watch_stop` 时 `take()` 后 drop → 停止监听（WatchHandle 的 Drop 会 join worker）。
+    pub watch: Arc<Mutex<Option<crate::watcher::WatchHandle>>>,
 }
 
 /// 一个 kind 的 runner 句柄。drop 时 stop 置位、线程自然退出。
+///
+/// `paused`（P0-1 T5.4）：暂停标志。置位后 worker **不再 claim 新任务**，但线程
+/// 保持存活（每 100ms 空转一次），因此「继续」只是清标志、无需重建线程；
+/// 正在处理的那一张会自然跑完（不打断推理，避免半成品向量/OCR 记录）。
 pub struct RunnerHandle {
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[allow(dead_code)]
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -95,6 +103,7 @@ pub(crate) fn build_state(conn: Connection, data_dir: PathBuf) -> Result<AppStat
         face_error: Arc::new(Mutex::new(None)),
         face_enabled: Arc::new(Mutex::new(face_on)),
         runners: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        watch: Arc::new(Mutex::new(None)),
     })
 }
 
@@ -456,6 +465,194 @@ pub fn read_face_thumbnail(state: State<'_, AppState>, face_id: String) -> Resul
     ))
 }
 
+/// 补生成缺失的 medium 缩略图（P0-5 T3.2 / E2，DESIGN §3.4）。
+///
+/// 只补缩略图，**不重新入库**（不重算 hash / EXIF）。逐张调
+/// `index_report::regenerate_one`（取 primary 原图、跳过缺失、成功才写记录）；
+/// 部分失败返回 `{ ok, failed }` 而非 Err（一张坏图不中断其余，DESIGN §6 表）。
+///
+/// ⚠️ 必须 `async`：每张都要读原图 + 解码 + 编码 + 写盘，IO 密集。
+#[tauri::command(async)]
+pub fn regenerate_thumbs(
+    state: State<'_, AppState>,
+    photo_ids: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let conn = state.conn.clone();
+    let thumb_dir = state.thumb_dir.clone();
+
+    let mut ok: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for id in &photo_ids {
+        // 每张单独加锁（生成耗时，不整批占锁），失败计入 failed 不中断
+        let res = {
+            let c = conn.lock().map_err(|e| e.to_string())?;
+            crate::index_report::regenerate_one(&c, &thumb_dir, id)
+        };
+        match res {
+            Ok(()) => ok.push(id.clone()),
+            Err(e) => {
+                failed.push(id.clone());
+                eprintln!("[regenerate_thumbs] {} 失败: {}", id, e);
+            }
+        }
+    }
+
+    Ok(serde_json::json!({ "ok": ok, "failed": failed }))
+}
+
+/// 分页检查 medium 缩略图是否仍在磁盘（P0-5 T3.1 / E2）。
+///
+/// 只读不写，不调 `wal_checkpoint`。返回本批 `checked` 数、缺失的 `missing` 列表、
+/// `has_more`（是否还有剩余）与 `total`（面板显示「已检查 X/total」）。
+#[tauri::command]
+pub fn verify_thumbnails(
+    state: State<'_, AppState>,
+    limit: i64,
+    offset: i64,
+) -> Result<crate::index_report::VerifyThumbs, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::index_report::verify_thumbnails(&conn, limit, offset)
+}
+
+/// 只读索引诊断报告（P0-5 T1.1 / E1，CONTRACT §1/§5）。
+///
+/// 聚合 11 条只读 SQL + 2 次文件 `metadata()`，**不写 DB、不遍历目录、不调
+/// `wal_checkpoint`**（E5：打开面板不得改变 `lumina.db` 的 mtime）。
+/// ⚠️ 必须 `async`：聚合虽快，但首屏 invoke 落在主线程会阻塞事件循环。
+#[tauri::command(async)]
+pub fn index_report(
+    state: State<'_, AppState>,
+) -> Result<crate::index_report::IndexReport, String> {
+    let data_dir = state.data_dir.clone();
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::index_report::build_index_report(&conn, &data_dir)
+}
+
+/// 缩略图目录占用（P0-5 T1.2 / E6，CONTRACT §1/§5，DESIGN §0.2）。
+///
+/// 遍历 `thumb_dir` 累加每个文件体积，返回 `{ thumbBytes, thumbFiles, elapsedMs }`。
+/// 目录不可读返回 Err（前端显示「无法计算」占位，不影响 `index_report` 其它数据）。
+/// ⚠️ 必须 `async`：10 万文件目录遍历可达 1–2s，不能占主线程。
+#[tauri::command(async)]
+pub fn storage_usage(
+    state: State<'_, AppState>,
+) -> Result<crate::index_report::StorageUsage, String> {
+    let thumb_dir = state.thumb_dir.clone();
+    crate::index_report::storage_usage(&thumb_dir)
+}
+
+/// 手动重建索引（P0-5 T4.1 / E3/E4，DESIGN §3.3）。
+///
+/// `kind` 取值：`embed` / `ocr`（`face` **拒绝**，红线 DESIGN §0.3——重建人脸会级联删
+/// `face_person` → 丢用户命名与锁定）；`confirm` 必须为 `true`，否则**零副作用**直接 Err
+/// （E4：`confirm=false` 后目标表行数不变）。
+/// - `embed`：`DELETE FROM embeddings WHERE model_version = CLIP_MODEL_VERSION` + 入队 Embed
+/// - `ocr`：`ocr_store::delete_ocr_docs_by_engine(OCR_ENGINE_VERSION)` + 入队 Ocr
+/// 返回 `{ deleted, enqueued }`。旧版本向量保留（删当前版本，不删全部，DESIGN §3.3 尾注）。
+#[tauri::command]
+pub fn rebuild_index(
+    state: State<'_, AppState>,
+    kind: String,
+    confirm: bool,
+) -> Result<serde_json::Value, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    rebuild_index_core(&c, &kind, confirm)
+}
+
+/// `rebuild_index` 的核心逻辑（抽出以便单测 T4.2 的零副作用断言）。
+///
+/// `confirm=false` 或 `kind="face"` 时**不碰数据库**直接 Err；`embed`/`ocr` 则删当前版本
+/// 并 `enqueue_missing`。返回 `{ deleted, enqueued }`。
+pub fn rebuild_index_core(
+    conn: &Connection,
+    kind: &str,
+    confirm: bool,
+) -> Result<serde_json::Value, String> {
+    // face 红线：无论 confirm 与否都拒绝（且零副作用）
+    if kind == "face" {
+        return Err("人脸索引不提供手动重建（会级联删除人物归属，丢失命名与锁定）".into());
+    }
+    // E4：confirm=false 零副作用直接拒绝
+    if !confirm {
+        return Err("需要二次确认（confirm=true）".into());
+    }
+
+    let deleted: i64 = match kind {
+        "embed" => conn
+            .execute(
+                "DELETE FROM embeddings WHERE model_version = ?1",
+                rusqlite::params![crate::model_registry::CLIP_MODEL_VERSION],
+            )
+            .map_err(|e| e.to_string())? as i64,
+        "ocr" => {
+            let removed = crate::ocr_store::delete_ocr_docs_by_engine(
+                conn,
+                crate::model_registry::OCR_ENGINE_VERSION,
+            )
+            .map_err(|e| e.to_string())?;
+            removed as i64
+        }
+        _ => return Err(format!("未知重建类型: {}", kind)),
+    };
+
+    let enqueued: i64 = {
+        let jkind = crate::jobs::JobKind::parse(kind).map_err(|e| e.to_string())?;
+        crate::jobs::enqueue_missing(conn, jkind).map_err(|e| e.to_string())? as i64
+    };
+
+    Ok(serde_json::json!({ "deleted": deleted, "enqueued": enqueued }))
+}
+
+/// 导出索引诊断报告为纯文本（P0-5 T4.3 / E1，DESIGN §3.5）。
+///
+/// 把 `index_report` 转成人类可读文本（不含文件路径，除非 `include_paths`），
+/// 返回 `{ text }`。只读。
+#[tauri::command]
+pub fn export_index_report(
+    state: State<'_, AppState>,
+    include_paths: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let include_paths = include_paths.unwrap_or(false);
+    let report = {
+        let c = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::index_report::build_index_report(&c, &state.data_dir)
+            .map_err(|e| e.to_string())?
+    };
+
+    let mut s = String::new();
+    s.push_str(&format!("Lumina 索引诊断报告（生成于 {}）\n\n", chrono::Utc::now().to_rfc3339()));
+    s.push_str(&format!("照片: {}    文件: {}（缺失 {}）\n", report.photos, report.files, report.files_missing));
+    s.push_str(&format!("缩略图(medium) 记录: {}\n\n", report.thumbs.records));
+
+    s.push_str("向量（按模型版本）：\n");
+    if report.embeddings.is_empty() {
+        s.push_str("  （无）\n");
+    } else {
+        for g in &report.embeddings {
+            s.push_str(&format!("  {:<32} {} 条{}\n",
+                g.version, g.count, if g.active { "  ← 当前版本" } else { "" }));
+        }
+    }
+    s.push_str(&format!("\nOCR: 共 {} 条，当前引擎 {} 条（引擎 {}）\n",
+        report.ocr.docs, report.ocr.active_docs, report.ocr.engine));
+    s.push_str(&format!("人脸: 共 {} 张（排除 {}），人物簇 {} 个（引擎 {}）\n",
+        report.faces.total, report.faces.excluded, report.faces.persons, report.faces.engine));
+    s.push_str(&format!("任务: 待处理 {} / 运行 {} / 失败 {}\n",
+        report.jobs.pending, report.jobs.running, report.jobs.failed));
+    s.push_str(&format!("存储: DB {} B, WAL {} B\n", report.storage.db_bytes, report.storage.wal_bytes));
+    if let Some(ls) = &report.last_scan_at {
+        s.push_str(&format!("最近扫描: {}\n", ls));
+    }
+    s.push_str(&format!("模型目录: {}\n", if report.model_dir_ok { "可用" } else { "缺失（语义搜索不可用）" }));
+    if include_paths {
+        s.push_str(&format!("\n（含路径，data_dir: {}）\n", state.data_dir.display()));
+    }
+
+    Ok(serde_json::json!({ "text": s }))
+}
+
+
 // ===== 阶段 2：语义检索 =====
 
 /// 模型就绪状态（供前端显示"是否需要下载模型"）。
@@ -667,18 +864,20 @@ pub(crate) fn start_runner(
             kind.as_str().to_string(),
             RunnerHandle {
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 join: None,
             },
         );
     }
 
     let cancel = state.runners.lock().unwrap()[kind.as_str()].cancel.clone();
+    let paused = state.runners.lock().unwrap()[kind.as_str()].paused.clone();
     let kind_str = kind.as_str().to_string();
     let s = state.clone();
     let join = std::thread::Builder::new()
         .name(format!("lumina-job-{}", kind_str))
         .spawn(move || {
-            run_loop(&s, &app, kind, &cancel);
+            run_loop(&s, &app, kind, &cancel, &paused);
             // 线程结束：清掉自己的 handle，使下次 run_jobs 能重新启动
             if let Ok(mut guard) = s.runners.lock() {
                 guard.remove(&kind_str);
@@ -706,11 +905,18 @@ pub(crate) fn cancel_runner(state: &AppState, kind: crate::jobs::JobKind) -> Res
     crate::jobs::cancel_pending(&conn, kind)
 }
 
+/// 本轮是否该取任务：既未取消、也未暂停。抽成纯函数以便单测（T5.4）。
+fn should_claim(paused: &std::sync::atomic::AtomicBool, cancel: &std::sync::atomic::AtomicBool) -> bool {
+    !cancel.load(std::sync::atomic::Ordering::SeqCst)
+        && !paused.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn run_loop(
     state: &AppState,
     app: &tauri::AppHandle,
     kind: crate::jobs::JobKind,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    paused: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut done = 0usize;
     let mut failed = 0usize;
@@ -720,6 +926,12 @@ fn run_loop(
     loop {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             break;
+        }
+        // 暂停（T5.4）：不 claim、不 exit —— 线程留着，「继续」只清标志即可恢复。
+        // 若这里 break，线程会退出并清掉 handle，用户点「继续」就得重建线程（还要过模型检查）。
+        if !should_claim(paused, cancel) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
         }
 
         let job = {
@@ -906,6 +1118,81 @@ pub fn cancel_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_jso
     let k = crate::jobs::JobKind::parse(&kind)?;
     let cancelled = cancel_runner(&state, k)?;
     Ok(serde_json::json!({ "cancelled": cancelled }))
+}
+
+// ---------------------------------------------------------------------------
+// 暂停 / 继续（P0-1 T5.4）
+// ---------------------------------------------------------------------------
+
+/// 暂停/继续的共用实现：**只在 runner 存在时生效**。
+///
+/// 返回 `(paused, running)`：`running=false` 表示该 kind 当前没有 worker 线程
+/// （队列没在跑，或已取消/排空退出）。此时不报错、也不凭空起线程——起线程要先过
+/// 模型检查，那是 `run_jobs` 的职责；前端据此把按钮渲染成「未运行」而不是「继续」。
+fn set_runner_paused(
+    state: &AppState,
+    kind: crate::jobs::JobKind,
+    paused: bool,
+) -> Result<(bool, bool), String> {
+    let guard = state.runners.lock().map_err(|e| e.to_string())?;
+    match guard.get(kind.as_str()) {
+        Some(h) => {
+            h.paused
+                .store(paused, std::sync::atomic::Ordering::SeqCst);
+            Ok((paused, true))
+        }
+        None => Ok((false, false)),
+    }
+}
+
+/// runner 运行态（供前端决定显示「暂停」还是「继续」）。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerState {
+    pub kind: String,
+    pub running: bool,
+    pub paused: bool,
+}
+
+/// 一次返回三种 kind 的运行态，省掉前端 3 次 invoke（T5.4）。
+#[tauri::command]
+pub fn job_runner_states(state: State<'_, AppState>) -> Result<Vec<RunnerState>, String> {
+    let guard = state.runners.lock().map_err(|e| e.to_string())?;
+    Ok([
+        crate::jobs::JobKind::Embed,
+        crate::jobs::JobKind::Ocr,
+        crate::jobs::JobKind::Face,
+    ]
+    .iter()
+    .map(|k| match guard.get(k.as_str()) {
+        Some(h) => RunnerState {
+            kind: k.as_str().to_string(),
+            running: true,
+            paused: h.paused.load(std::sync::atomic::Ordering::SeqCst),
+        },
+        None => RunnerState {
+            kind: k.as_str().to_string(),
+            running: false,
+            paused: false,
+        },
+    })
+    .collect())
+}
+
+/// 暂停某 kind 的队列：不 claim 新任务，线程保留；正在处理的那一张会跑完。
+#[tauri::command]
+pub fn pause_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    let (paused, running) = set_runner_paused(&state, k, true)?;
+    Ok(serde_json::json!({ "paused": paused, "running": running }))
+}
+
+/// 继续某 kind 的队列：清暂停标志，worker 下一轮（≤100ms）即恢复 claim。
+#[tauri::command]
+pub fn resume_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
+    let k = crate::jobs::JobKind::parse(&kind)?;
+    let (paused, running) = set_runner_paused(&state, k, false)?;
+    Ok(serde_json::json!({ "paused": paused, "running": running }))
 }
 
 #[tauri::command(async)]
@@ -1730,9 +2017,232 @@ pub fn rebuild_index_db(
     Ok(serde_json::json!({ "ok": true, "needRestart": true }))
 }
 
+// ───────────────────────── P0-6 文件监听命令 ─────────────────────────
+
+/// 读 settings 表的数字（u64），key 不存在或解析失败返回 None。
+fn read_setting_u64(conn: &rusqlite::Connection, key: &str) -> Option<u64> {
+    conn.query_row("SELECT value_json FROM settings WHERE key = ?1", [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|v| serde_json::from_str::<u64>(&v).ok())
+}
+
+/// 监听相关设置（默认值见 CONTRACT §5）：enabled=true / debounce_ms=800 / poll_interval_s=60。
+fn watch_settings(conn: &rusqlite::Connection) -> (bool, u64, u64) {
+    (
+        read_setting_bool(conn, "watch.enabled").unwrap_or(true),
+        read_setting_u64(conn, "watch.debounce_ms").unwrap_or(800),
+        read_setting_u64(conn, "watch.poll_interval_s").unwrap_or(60),
+    )
+}
+
+/// 由 AppHandle 构造事件发射回调（`watcher` 模块不依赖 tauri，便于单测注入空回调）。
+fn make_emit(app: tauri::AppHandle) -> crate::watcher::EmitFn {
+    use tauri::Emitter;
+    Arc::new(move |name, payload| {
+        let _ = app.emit(name, payload);
+    })
+}
+
+/// 启动监听的核心逻辑（命令与启动自启共用；emit 注入便于单测）。
+///
+/// **幂等**：已有句柄直接返回当前状态，不新建（F8：三次 start 不累积线程）。
+pub(crate) fn do_watch_start(
+    state: &AppState,
+    emit: crate::watcher::EmitFn,
+) -> Result<crate::watcher::WatchActionResult, String> {
+    // 幂等：已在监听 → 直接返回
+    {
+        let guard = state.watch.lock().map_err(|e| e.to_string())?;
+        if let Some(h) = guard.as_ref() {
+            return Ok(crate::watcher::WatchActionResult {
+                ok: true,
+                roots: h.root_count(),
+                failed: h
+                    .degraded_failures()
+                    .into_iter()
+                    .map(|(path, reason)| crate::watcher::WatchFailure { path, reason })
+                    .collect(),
+            });
+        }
+    }
+
+    let (roots, excludes, debounce_ms, poll_interval_s) = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT path FROM scan_roots WHERE enabled=1 ORDER BY created_at")
+            .map_err(|e| e.to_string())?;
+        let roots: Vec<PathBuf> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .map(PathBuf::from)
+            .collect();
+        let excludes = scanner::list_excludes(&conn);
+        let (_, debounce_ms, poll_interval_s) = watch_settings(&conn);
+        (roots, excludes, debounce_ms, poll_interval_s)
+    };
+
+    if roots.is_empty() {
+        return Err("尚未添加扫描目录".to_string());
+    }
+
+    // 人脸门控：取运行时隐私开关（与 settings.face_enabled 同步），监听入队时据此决定是否入 Face。
+    let face_enabled = *state.face_enabled.lock().map_err(|e| e.to_string())?;
+    let cfg = crate::watcher::WatchConfig {
+        data_dir: (*state.data_dir).clone(),
+        thumb_dir: (*state.thumb_dir).clone(),
+        roots,
+        excludes,
+        debounce_ms,
+        poll_interval_s,
+        face_enabled,
+    };
+    let handle = crate::watcher::start_watch(cfg, emit)?;
+    let roots_n = handle.root_count();
+    let failed: Vec<crate::watcher::WatchFailure> = handle
+        .degraded_failures()
+        .into_iter()
+        .map(|(path, reason)| crate::watcher::WatchFailure { path, reason })
+        .collect();
+    *state.watch.lock().map_err(|e| e.to_string())? = Some(handle);
+    Ok(crate::watcher::WatchActionResult {
+        ok: roots_n > 0,
+        roots: roots_n,
+        failed,
+    })
+}
+
+/// 监听状态（sync，读内存，亚毫秒）。
+#[tauri::command]
+pub fn watch_status(state: State<'_, AppState>) -> Result<crate::watcher::WatchStatus, String> {
+    let autostart = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        read_setting_bool(&conn, "watch.enabled").unwrap_or(true)
+    };
+    let guard = state.watch.lock().map_err(|e| e.to_string())?;
+    Ok(match guard.as_ref() {
+        Some(h) => crate::watcher::WatchStatus {
+            active: true,
+            root_count: h.root_count(),
+            degraded: h.degraded(),
+            last_event_at: h.last_event_at(),
+            last_error: h.last_error(),
+            autostart,
+        },
+        None => crate::watcher::WatchStatus {
+            active: false,
+            root_count: 0,
+            degraded: Vec::new(),
+            last_event_at: None,
+            last_error: None,
+            autostart,
+        },
+    })
+}
+
+/// 启动监听（async：建 OS 句柄可能阻塞数百毫秒，尤其网络盘）。
+#[tauri::command(async)]
+pub fn watch_start(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<crate::watcher::WatchActionResult, String> {
+    do_watch_start(&state, make_emit(app))
+}
+
+/// 停止监听（drop 句柄 → worker 退出，OS 句柄关闭）。
+#[tauri::command(async)]
+pub fn watch_stop(state: State<'_, AppState>) -> Result<crate::watcher::WatchActionResult, String> {
+    let mut guard = state.watch.lock().map_err(|e| e.to_string())?;
+    *guard = None; // drop → cancel + join worker
+    Ok(crate::watcher::WatchActionResult {
+        ok: true,
+        roots: 0,
+        failed: Vec::new(),
+    })
+}
+
+/// 对指定根触发一次全扫（不受监听暂停影响）。
+#[tauri::command(async)]
+pub fn watch_rescan(
+    state: State<'_, AppState>,
+    root_id: String,
+) -> Result<crate::watcher::WatchActionResult, String> {
+    let path = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT path FROM scan_roots WHERE id=?1",
+            rusqlite::params![root_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    };
+    let path = match path {
+        Some(p) => PathBuf::from(p),
+        None => return Err(format!("扫描目录不存在: {}", root_id)),
+    };
+    let excludes = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        scanner::list_excludes(&conn)
+    };
+    let scan_conn = open_scan_conn(&state)?;
+    let engine = RustThumbnailer;
+    let _ = scanner::scan_root_with_excludes(
+        &scan_conn,
+        &path,
+        &state.thumb_dir,
+        &engine,
+        &excludes,
+        None,
+    );
+    Ok(crate::watcher::WatchActionResult {
+        ok: true,
+        roots: 1,
+        failed: Vec::new(),
+    })
+}
+
+/// 设置「自动监听目录变化」开关；关闭时立即停止当前监听。
+#[tauri::command(async)]
+pub fn watch_set_autostart(
+    state: State<'_, AppState>,
+    on: bool,
+) -> Result<serde_json::Value, String> {
+    {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        write_setting_bool(&conn, "watch.enabled", on)?;
+    }
+    if !on {
+        let mut guard = state.watch.lock().map_err(|e| e.to_string())?;
+        *guard = None;
+    }
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// 启动自启：按 `settings.watch.enabled`（默认 true）自动 start（T4.2）。
+/// 失败只打日志，不影响应用启动。
+pub fn autostart_watch(app: &tauri::AppHandle, state: &AppState) {
+    let enabled = {
+        let conn = match state.conn.lock() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        read_setting_bool(&conn, "watch.enabled").unwrap_or(true)
+    };
+    if !enabled {
+        return;
+    }
+    if let Err(e) = do_watch_start(state, make_emit(app.clone())) {
+        eprintln!("[watch] 自动启动监听失败: {}", e);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db;
+    use crate::model_registry;
 
     fn keys(v: &serde_json::Value) -> Vec<String> {
         let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -1760,5 +2270,189 @@ mod tests {
         );
         assert_ne!(keys(&embed), keys(&ocr));
         assert_ne!(keys(&ocr), keys(&face));
+    }
+
+    /// T4.2：`confirm=false` 后 `embeddings` 行数不变；`kind="face"` 后
+    /// `faces`/`face_person` 行数不变（E4 零副作用）。
+    #[test]
+    fn rebuild_requires_confirm_and_rejects_face() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let now = "2024-01-01T00:00:00+00:00";
+
+        // 造数：1 张当前版本向量 + 1 张人脸 + 1 条 face_person 归属
+        {
+            conn.execute(
+                "INSERT INTO photos (id, content_hash, created_at, updated_at)
+                 VALUES ('p1', 'h1', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO embeddings (photo_id, model_version, dim, vector, normalized, created_at)
+                 VALUES ('p1', ?1, 8, x'0101', 1, ?2)",
+                rusqlite::params![model_registry::CLIP_MODEL_VERSION, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO faces (id, photo_id, bbox_x, bbox_y, bbox_w, bbox_h,
+                 model_version, vector, created_at)
+                 VALUES ('f1', 'p1', 0.0, 0.0, 10.0, 10.0, ?1, x'01', ?2)",
+                rusqlite::params![model_registry::FACE_ENGINE_VERSION, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO persons (id, created_at, updated_at) VALUES ('per1', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO face_person (face_id, person_id, source, assigned_at)
+                 VALUES ('f1', 'per1', 'seed', ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        }
+
+        // ① confirm=false（embed）→ Err，且 embeddings 行数不变
+        let r = rebuild_index_core(&conn, "embed", false);
+        assert!(r.is_err(), "confirm=false 应拒绝");
+        let emb: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(emb, 1, "confirm=false 零副作用：向量仍在");
+
+        // ② kind=face（confirm=true 也拒绝）→ Err，且 faces / face_person 不变
+        let r = rebuild_index_core(&conn, "face", true);
+        assert!(r.is_err(), "face 应拒绝（红线）");
+        let faces: i64 = conn.query_row("SELECT COUNT(*) FROM faces", [], |r| r.get(0)).unwrap();
+        let fp: i64 = conn
+            .query_row("SELECT COUNT(*) FROM face_person", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(faces, 1, "face 拒绝零副作用：人脸仍在");
+        assert_eq!(fp, 1, "face 拒绝零副作用：归属仍在");
+
+        // ③ kind=embed, confirm=true → 删当前版本向量（1 条），入队 Embed
+        let v = rebuild_index_core(&conn, "embed", true).unwrap();
+        assert_eq!(v["deleted"], 1, "应删除 1 条当前版本向量");
+        let emb2: i64 = conn.query_row("SELECT COUNT(*) FROM embeddings", [], |r| r.get(0)).unwrap();
+        assert_eq!(emb2, 0, "重建后向量清零（等待队列重算）");
+        // 删掉 p1 当前版本向量后 p1 变成"缺向量"，enqueue_embed_batch 重新入队 1 条
+        let enq: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind='embed' AND status='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(enq, 1, "删向量后应入队 1 条 Embed 任务（p1）");
+        assert_eq!(v["enqueued"], 1, "返回的 enqueued 应为 1");
+
+        // ④ 未知 kind → Err
+        assert!(rebuild_index_core(&conn, "bogus", true).is_err());
+    }
+
+    /// P0-6 F8：`watch_start` 三次调用不累积（幂等）。
+    ///
+    /// 用真实临时目录 + 真实 watcher，验证第二次/第三次 start 直接复用已有句柄
+    /// （不新建线程、不重复 watch），并在 stop 后句柄清空。
+    #[test]
+    fn watch_start_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("lumina-watch-idem-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO scan_roots (id, path, created_at) VALUES ('r1', ?1, 't')",
+            rusqlite::params![dir.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+        let state = build_state(conn, dir.clone()).unwrap();
+        let emit: crate::watcher::EmitFn = Arc::new(|_, _| {});
+
+        let r1 = do_watch_start(&state, emit.clone()).unwrap();
+        let r2 = do_watch_start(&state, emit.clone()).unwrap();
+        let r3 = do_watch_start(&state, emit).unwrap();
+
+        assert_eq!(r1.roots, 1, "首次启动应建立 1 个根");
+        assert_eq!(r2.roots, 1, "重复 start 复用同一句柄");
+        assert_eq!(r3.roots, 1, "三次 start 不累积");
+        assert!(state.watch.lock().unwrap().is_some(), "句柄仍在");
+
+        // stop 后清空（drop 触发 worker 退出）
+        *state.watch.lock().unwrap() = None;
+        assert!(state.watch.lock().unwrap().is_none(), "stop 后无句柄");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T5.4：暂停/取消任一置位都不该 claim 新任务（run_loop 的取任务门）。
+    #[test]
+    fn should_claim_gates_on_pause_and_cancel() {
+        use std::sync::atomic::AtomicBool;
+        let fresh = AtomicBool::new(false);
+        let set = AtomicBool::new(true);
+        assert!(should_claim(&fresh, &fresh), "未暂停未取消应取任务");
+        assert!(!should_claim(&set, &fresh), "暂停期间不取任务");
+        assert!(!should_claim(&fresh, &set), "取消期间不取任务");
+        assert!(!should_claim(&set, &set), "两者都置位不取任务");
+    }
+
+    /// T5.4：没有 runner 时 pause/resume 不报错、也不凭空起线程，
+    /// 返回 (paused=false, running=false) 让前端按「未运行」渲染。
+    #[test]
+    fn pause_resume_requires_running_runner() {
+        let dir = std::env::temp_dir().join(format!("lumina-pause-idle-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let state = build_state(conn, dir.clone()).unwrap();
+
+        let k = crate::jobs::JobKind::Embed;
+        assert_eq!(set_runner_paused(&state, k, true).unwrap(), (false, false));
+        assert_eq!(set_runner_paused(&state, k, false).unwrap(), (false, false));
+        assert!(
+            state.runners.lock().unwrap().is_empty(),
+            "不应凭空创建 runner 句柄"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T5.4：有 runner 时 pause 置位、resume 清位，running 始终为 true。
+    #[test]
+    fn pause_resume_toggles_existing_runner() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("lumina-pause-toggle-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let state = build_state(conn, dir.clone()).unwrap();
+
+        // 手工放一个「已在跑」的句柄（不真起线程，避免依赖模型）
+        let paused = Arc::new(AtomicBool::new(false));
+        state.runners.lock().unwrap().insert(
+            "embed".to_string(),
+            RunnerHandle {
+                cancel: Arc::new(AtomicBool::new(false)),
+                paused: paused.clone(),
+                join: None,
+            },
+        );
+
+        let k = crate::jobs::JobKind::Embed;
+        assert_eq!(set_runner_paused(&state, k, true).unwrap(), (true, true));
+        assert!(paused.load(Ordering::SeqCst), "暂停标志已置位");
+        assert_eq!(set_runner_paused(&state, k, false).unwrap(), (false, true));
+        assert!(!paused.load(Ordering::SeqCst), "继续后标志已清");
+
+        // job_runner_states 的映射语义（直接查同一份 HashMap，避开 tauri State 构造）
+        let guard = state.runners.lock().unwrap();
+        assert!(guard.contains_key("embed"), "embed 在跑");
+        assert!(!guard.contains_key("ocr"), "ocr 未跑");
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

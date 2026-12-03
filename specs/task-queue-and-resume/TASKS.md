@@ -6,13 +6,13 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-1 |
-| 当前进度 | **24 / 27** |
+| 当前进度 | **25 / 27** |
 | 迁移编号占用 | `0004_jobs_active_index.sql` |
-| 最后更新 | 2026-12-02 |
+| 最后更新 | 2026-12-03 |
 
-> ⚠️ 未完成 3 项均为**需要真实 GUI / 真实库**的验收，不在本次自动化范围内：
-> T2.3（旧命令真机计数回归）、T5.4（暂停/继续，契约 v1 未包含，延后 P0-2）、
-> T6.4（强杀续跑 / 坏图重试 / 取消计时 / 进程内存峰值）。
+> ⚠️ 未完成 2 项均为**需要真实 GUI / 真实库**的验收，不在本次自动化范围内：
+> T2.3（旧命令真机计数回归）、T6.4（强杀续跑 / 坏图重试 / 取消计时 / 进程内存峰值）。
+> T5.4（暂停/继续）已于 2026-12-03 补齐（契约 v1.1，见「阶段 5 补充」）。
 > 因此 `SPEC.md` 状态为「实现中」，不是「已验收」。
 
 ---
@@ -56,7 +56,7 @@
 - [x] **T5.1** 状态栏队列进度：`job-progress` 增量 + `job_stats` 1s 轮询兜底，显示「已处理 N · 待处理 M · 失败 K」 — `src/App.vue` — 验证：`npm run build` 通过（`vue-tsc` + Vite）
 - [x] **T5.2** 取消按钮 + 失败重试入口（契约 v1 只定义 cancel / retry_failed_jobs，暂停/继续不在其中） — `src/App.vue` — 验证：`cancelQueue` / `retryQueueFailures` 已接命令，`npm run build` 通过
 - [x] **T5.3** 删除 `embed-progress` 与 `ocr-progress` 残留，统一由 `job-progress` 供展示 — `commands.rs`、`src/App.vue` — 验证：`grep` 两文件均无 `embed-progress` / `ocr-progress`；`face-progress` 保留（FaceAlbum 在用）
-- [ ] **T5.4** 暂停/继续按钮与后端命令 — `src/App.vue`、`commands.rs`、`CONTRACT.md` — 验证：待 P0-2；契约 v1 冻结时未包含 pause/resume，本次不擅自扩接口，见 SPEC §3 已知限制
+- [x] **T5.4** 暂停/继续按钮与后端命令 — `src/App.vue`、`commands.rs`、`CONTRACT.md` — 验证：**契约扩到 v1.1**（`CONTRACT.md` §1 + §2.4 新增 `pause_jobs`/`resume_jobs`/`job_runner_states` 三命令与 `RunnerState` 类型）。后端：`RunnerHandle` 加 `paused: Arc<AtomicBool>`，`run_loop` 顶部先查 cancel 再查 `should_claim(paused, cancel)`——暂停时**不 claim、不退出**（100ms 空转，线程保留，「继续」只清标志，不用重建线程/再过模型检查），正在处理的那一张自然跑完；`set_runner_paused` 只在 runner 存在时生效，无 runner 返回 `(false,false)` 不报错不起线程（起线程属 `run_jobs` 职责）；`job_runner_states` 一次返回三种 kind 的 `{kind,running,paused}`（省 3 次 invoke）。前端：`runnerStates` + `queueRunningKinds`（只有 worker 在跑才显示按钮）+ `pauseQueue`/`resumeQueue`，按钮在「暂停」/「继续」间切换且暂停态变琥珀色，队列条文案追加「已暂停」标签。单测 3 条：`should_claim_gates_on_pause_and_cancel`（暂停/取消/都置位都不取任务）、`pause_resume_requires_running_runner`（无 runner 返回 `(false,false)` 且不凭空建句柄）、`pause_resume_toggles_existing_runner`（置位/清位 + running 恒 true）。`cargo test --lib` **175 passed**（+3）、`cargo check --lib` 0 源码 warning、`npm run build` 通过
 
 ## 阶段 6 · 验收与收尾
 
@@ -137,6 +137,51 @@ dist/assets/index-C7VZC0BI.js   107.41 kB │ gzip: 41.00 kB
 
 $ grep -n "embed-progress\|ocr-progress" src/App.vue src-tauri/src/commands.rs
 （无匹配；face-progress 保留）
+```
+
+### 阶段 5 补充 · 暂停/继续（T5.4，2026-12-03）
+
+```
+背景：契约 v1 冻结时只定义 cancel_jobs / retry_failed_jobs，T5.4 一直挂起（SPEC §3 记为已知限制）。
+本轮按用户要求补齐，契约扩到 v1.1——CONTRACT.md §1 命令表 + 新增 §2.4「暂停/继续语义」。
+
+后端（commands.rs）：
+  · RunnerHandle 加 paused: Arc<AtomicBool>（与 cancel 并列）。
+  · run_loop 顶部顺序：先查 cancel（置位即 break 退出）→ 再查 should_claim(paused, cancel)；
+    暂停时 sleep(100ms) + continue，**不 claim、不 break**。
+    为什么不能 break：break 会让线程退出并清掉 handle，用户点「继续」就得重建线程、
+    还要再过一次模型加载检查；留着线程让「继续」退化成一次 store(false)。
+  · 正在处理的那一张不打断（不设中断点）：避免半成品向量/OCR 记录。
+  · set_runner_paused(state, kind, paused) -> (paused, running)：只在 runner 存在时生效；
+    无 runner 返回 (false,false) 不报错、不凭空起线程（起线程要过模型检查，属 run_jobs 职责）。
+  · 三个命令：pause_jobs / resume_jobs（sync，只改内存标志）/ job_runner_states
+    （sync，一次返回 [{kind,running,paused}]，省前端 3 次 invoke）。均已在 lib.rs 注册。
+  · RunnerState{kind,running,paused} 用 #[serde(rename_all="camelCase")] 对齐契约。
+
+前端（App.vue）：
+  · runnerStates ref + queueRunningKinds computed（只有 worker 在跑才显示按钮，避免误导）。
+  · pauseQueue / resumeQueue 调命令后 message 反馈 + refreshJobStats 回读（不乐观更新）；
+    resume 返回 running=false 时提示「队列已结束，请重新开始」。
+  · 队列条：每个在跑的 kind 一个按钮，文案在「暂停」/「继续」间切换，暂停态加 .paused（琥珀色）；
+    文案后追加「已暂停」标签（queuePausedAny）。
+  · refreshJobStats 顺带拉 job_runner_states（job-progress 终态 + 1s 轮询都会走到）。
+
+单测（3 条）：
+  · should_claim_gates_on_pause_and_cancel —— 未暂停未取消=true；暂停=false；取消=false；两者都置位=false。
+  · pause_resume_requires_running_runner —— 无 runner 时 pause/resume 均返回 (false,false)，
+    且 runners 仍为空（不凭空建句柄）。
+  · pause_resume_toggles_existing_runner —— 手工放一个 RunnerHandle，pause→(true,true) 且标志置位，
+    resume→(false,true) 且标志清零；顺带断言 embed 在跑、ocr 未跑。
+
+验证：
+  $ cargo test --lib
+    test result: ok. 175 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+  $ cargo check --lib
+    0 error；唯一 warning 是 Windows 增量编译锁 os error 5（grep -E '--> src/' 为空，源码级 0 warning）
+  $ npm run build
+    ✓ 39 modules transformed；dist/assets/index-CD6cCxT9.js 148.96 kB / gzip 53.79 kB；✓ built in 1.84s
+  → 真机「暂停后进度不再增长、继续后恢复」留用户按 TESTPLAN 手工确认（会改真实库）。
+进度 24/27 → 25/27。
 ```
 
 ### 阶段 6 · 最终 DoD

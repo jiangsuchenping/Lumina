@@ -21,10 +21,17 @@
 | `run_jobs` | async | `kind: String` | `RunResult` | 是（已在跑则 `started:false`） |
 | `cancel_jobs` | async | `kind: String` | `CancelResult` | 是 |
 | `retry_failed_jobs` | async | `kind: String` | `RetryResult` | 是（无失败项返回 0） |
+| `pause_jobs` | sync | `kind: String` | `PauseResult` | 是（重复暂停仍 `paused:true`） |
+| `resume_jobs` | sync | `kind: String` | `PauseResult` | 是（未暂停时调用返回 `paused:false`） |
+| `job_runner_states` | sync | — | `RunnerState[]` | 是（纯内存读） |
 
 `kind` 取值：`"embed"` / `"ocr"` / `"face"`。**大小写敏感**，其它值返回 `Err("未知任务类型: <kind>")`。
 
 `job_stats` 保持同步：纯内存计数查询，实测亚毫秒，放主线程不会卡。其余四个都会写库或起线程，必须 async。
+
+> **契约 v1.1 增补（2026-12-03，P0-1 T5.4）**：v1 冻结时未含暂停/继续，本轮按用户要求补齐
+> `pause_jobs` / `resume_jobs` / `job_runner_states` 三个命令。它们**只读/只改内存标志**
+> （`RunnerHandle.paused`），不写库、不起线程，故为 sync；语义见 §2.4。
 
 ---
 
@@ -118,9 +125,32 @@ await invoke<EnqueueResult>("enqueue_jobs", { kind: "embed" });
 const { started } = await invoke<RunResult>("run_jobs", { kind: "embed" });
 await invoke<CancelResult>("cancel_jobs", { kind: "embed" });
 await invoke<RetryResult>("retry_failed_jobs", { kind: "embed" });
+await invoke<PauseResult>("pause_jobs", { kind: "embed" });   // v1.1
+await invoke<PauseResult>("resume_jobs", { kind: "embed" });  // v1.1
+const states = await invoke<RunnerState[]>("job_runner_states"); // v1.1
 ```
 
 ⚠️ 参数名必须 `kind`（与 Rust 形参同名），值必须是小写枚举串。
+
+### 2.4 暂停 / 继续语义（v1.1，P0-1 T5.4）
+
+```rust
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerState { pub kind: String, pub running: bool, pub paused: bool }
+
+// pause_jobs / resume_jobs 的返回（JSON 对象，非强类型）
+// { "paused": bool, "running": bool }
+```
+
+| 项 | 语义 |
+|---|---|
+| `paused` | 置位后 worker **不再 claim 新任务**；线程保持存活（100ms 空转），继续只需清标志 |
+| 正在处理的那一张 | **不打断**，自然跑完再停（避免半成品向量 / OCR 记录） |
+| `running` | 该 kind 当前是否有 worker 线程。`false` 时 `pause_jobs` 不报错、不凭空起线程，返回 `{paused:false, running:false}` |
+| `resume_jobs` 在 `running=false` 时 | 同样返回 `{paused:false, running:false}`——**不自动起线程**（起线程要过模型检查，属 `run_jobs` 职责），前端提示「队列已结束，请重新开始」 |
+| 与 `cancel_jobs` 的关系 | 取消优先：`run_loop` 先查 cancel 再查 paused，取消期间即使 paused 也退出线程 |
+| 持久化 | **不持久化**（纯内存标志）。应用重启后队列不自动续跑，暂停状态自然消失 |
 
 ---
 

@@ -6,8 +6,8 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-6 |
-| 用例总数 | 15（自动化 7 / 手工 8） |
-| 最后更新 | 2026-12-02 |
+| 用例总数 | 20（自动化 12 / 手工 8） |
+| 最后更新 | 2026-12-03 |
 
 ---
 
@@ -42,6 +42,32 @@
 | `watch_start_is_idempotent` | F8 | 已 `watch_start` | 再调 2 次 | `rootCount` 不变；`degraded` 不累积 |
 | `watch_respects_face_privacy_switch` | F10 | `settings.face_enabled=false` 的库 | 拷入 1 张内容唯一的新图 → 等 flush | `jobs WHERE kind='face'` 为 **0**；embed/ocr 任务正常入队；失败清单无「人脸识别未启用」 |
 
+**§2.1 执行结果（2026-12-03，V10）**：12 条全部通过，实际单测名与命令如下（用例名 → 代码里的单测名）：
+
+| 用例 | 实际单测 | 结果 |
+|---|---|---|
+| `normalize_create_file` | `watcher::tests::create_file_is_upsert` | ✅ |
+| `normalize_rename_both` | `watcher::tests::rename_both_splitted` | ✅ |
+| `normalize_rename_split` | `watcher::tests::rename_from_to` | ✅ |
+| `normalize_access_dropped` | `watcher::tests::access_is_dropped` | ✅ |
+| `normalize_other_triggers_scan` | `watcher::tests::any_and_other_is_scan_dir` | ✅ |
+| `debounce_coalesces_same_path` | `watcher::tests::debounce_sequence_merges_and_covers` | ✅ |
+| `debounce_flushes_after_window` | `watcher::tests::debounce_sequence_merges_and_covers` | ✅ |
+| `scandir_clears_batch` | `watcher::tests::debounce_scan_dir_clears_batch` | ✅ |
+| `mark_missing_respects_boundary` | `scanner::tests::mark_missing_does_not_hit_sibling_dir` | ✅ |
+| `mark_missing_handles_wildcards` | `scanner::tests::mark_missing_does_not_treat_like_wildcards` | ✅ |
+| `watch_start_is_idempotent` | `commands::tests::watch_start_is_idempotent` | ✅ |
+| `watch_respects_face_privacy_switch` | `watcher::tests::flush_enqueues_jobs_and_gates_face` | ✅ |
+
+```
+cargo test --lib -- watcher::tests                          → 27 passed; 0 failed
+cargo test --lib -- scanner::tests::mark_missing            →  2 passed; 0 failed
+cargo test --lib -- commands::tests::watch_start_is_idempotent → 1 passed; 0 failed
+cargo test --lib                                            → 172 passed; 0 failed（0.87s）
+```
+
+> `debounce_coalesces_same_path` 与 `debounce_flushes_after_window` 由同一个单测覆盖（它同时断言「后到者覆盖前到者」与「799ms 不 flush / 800ms flush 3 条」）；`normalize_*` 系列另有 11 条补充用例（folder/unknown/data/metadata/remove/empty_paths 等），共 27 条 watcher 单测。
+
 ### 2.2 手工（真机）
 
 | 用例 | 对应验收 | 步骤 | 期望 / 阈值 |
@@ -54,6 +80,8 @@
 | TC-F7 | F7 | 见 §4.4（拷 3000 张期间 CDP 计时） | `list_photos` 响应 **< 100ms**；`watch_status` < 10ms |
 | TC-F8 | F8 | 连点 3 次「开启监听」 | 状态栏仍显示「监听中 · N 个目录」；任务管理器里线程数不增长 |
 | TC-F9 | F9 | UNC 根下 `touch` 一个文件（改 mtime） | ≤90s 内被发现（`upserted ≥1` 或 `photos` +1）；`watch_status().degraded` 含该路径 |
+
+**§2.2 执行状态（2026-12-03）**：**全部未执行**——TC-F1/F2/F3/F4/F6/F7 需拷/删/改名真实文件（会改动用户照片与真实库），TC-F9 需可用的 UNC 共享。按项目口径留用户执行；执行前 `SPEC.md` 不标「已验收」。TC-F8 已由 `watch_start_is_idempotent` 自动化覆盖（连点 3 次不累积），无需再手工重复。
 
 ---
 

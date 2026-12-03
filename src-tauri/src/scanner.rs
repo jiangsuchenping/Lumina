@@ -125,7 +125,9 @@ pub fn scan_root_with_excludes<'a>(
 }
 
 /// 判断单文件是否变化并入库。返回 Ok(true)=新增/更新, Ok(false)=未变化跳过。
-fn index_one(
+///
+/// `pub(crate)`：文件监听（P0-6 `watcher::flush`）复用同一份入库逻辑，**不复制**。
+pub(crate) fn index_one(
     conn: &Connection,
     path: &Path,
     thumb_dir: &Path,
@@ -255,12 +257,37 @@ fn mark_missing_files(conn: &Connection, root_id: &str) {
         .optional()
         .ok()
         .flatten();
-    if let Some(prefix) = root_path {
+    if let Some(root_path) = root_path {
+        // 用「目录前缀 + 下一字符必须是分隔符」精确判定归属，避免 LIKE 通配误伤：
+        // 旧写法 path LIKE '<root>%' 会把兄弟目录（Photos 误伤 Photos2）以及路径里
+        // 的 _ / %（My_Photos 通配 MyXPhotos）一并标缺失。改用字符串精确前缀比较：
+        // ① substr(path,1,length(root)) = root —— 前缀逐字符相等，_/% 不再当通配
+        // ② 紧跟 root 的下一个字符必须是 / 或 \ —— 排除 Photos2 这类前缀同名的兄弟
+        let prefix = root_path.trim_end_matches(['/', '\\']);
+        if prefix.is_empty() {
+            // 根就是文件系统根（trim 后为空）：无法用目录前缀判定，保守跳过，
+            // 避免把全部文件误标缺失。
+            return;
+        }
         let _ = conn.execute(
-            "UPDATE files SET is_missing=1 WHERE is_missing=0 AND path LIKE ?1",
-            params![format!("{}%", prefix.trim_end_matches(['/', '\\']))],
+            "UPDATE files SET is_missing=1 WHERE is_missing=0 \
+             AND substr(path, 1, length(?1)) = ?1 \
+             AND substr(path, length(?1) + 1, 1) IN ('/', '\\')",
+            params![prefix],
         );
     }
+}
+
+/// 单文件标缺失（DESIGN §4.2）。监听收到 `Delete` 事件时用——只置 `is_missing=1`，
+/// **不删记录**（可抛弃原则：盘可能是临时拔了，记录留着等它回来复用 photo_id）。
+///
+/// `pub(crate)`：供 P0-6 `watcher::flush` 调用。
+pub(crate) fn mark_one_missing(conn: &Connection, path: &Path) {
+    let path_str = path.to_string_lossy().to_string();
+    let _ = conn.execute(
+        "UPDATE files SET is_missing = 1 WHERE path = ?1 AND is_missing = 0",
+        params![path_str],
+    );
 }
 
 /// 列出照片（按拍摄时间倒序，分页），供 Vue 网格浏览
@@ -631,6 +658,75 @@ mod tests {
             params![id, format!("h-{}", id), taken_at],
         )
         .unwrap();
+    }
+
+    /// 造一条 scan_roots 记录（mark_missing_files 靠 root_id 反查 path）
+    fn insert_root(conn: &Connection, id: &str, path: &str) {
+        conn.execute(
+            "INSERT INTO scan_roots (id, path, created_at) VALUES (?1, ?2, '2024-01-01T00:00:00+00:00')",
+            params![id, path],
+        )
+        .unwrap();
+    }
+
+    /// 造一条 files 记录（挂到某 photo；最小必填列）
+    fn insert_file(conn: &Connection, photo_id: &str, path: &str) {
+        let fid = ulid::Ulid::new().to_string();
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type, is_missing)
+             VALUES (?1, ?2, ?3, 100, '2024-01-01T00:00:00+00:00', 'jpg', 0)",
+            params![fid, photo_id, path],
+        )
+        .unwrap();
+    }
+
+    /// 取某 path 的 is_missing 值
+    fn is_missing(conn: &Connection, path: &str) -> i64 {
+        conn.query_row(
+            "SELECT is_missing FROM files WHERE path=?1",
+            params![path],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// T0.2 / F5：兄弟目录不被误标缺失。
+    /// 根 `C:\pics\Photos`，文件分属 `...\Photos\` 与 `...\Photos2\`（前缀同名的兄弟）。
+    /// 旧 `LIKE '<root>%'` 会把 `Photos2` 也匹配上；修复后靠「下一字符必须是分隔符」排除。
+    #[test]
+    fn mark_missing_does_not_hit_sibling_dir() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+
+        insert_root(&conn, "root-ph", "C:\\pics\\Photos");
+        insert_photo(&conn, "pa", "2020-01-01T00:00:00+00:00");
+        insert_photo(&conn, "pb", "2020-01-01T00:00:00+00:00");
+        insert_file(&conn, "pa", "C:\\pics\\Photos\\a.jpg");
+        insert_file(&conn, "pb", "C:\\pics\\Photos2\\b.jpg");
+
+        mark_missing_files(&conn, "root-ph");
+
+        assert_eq!(is_missing(&conn, "C:\\pics\\Photos\\a.jpg"), 1, "根目录下的文件应标缺失");
+        assert_eq!(is_missing(&conn, "C:\\pics\\Photos2\\b.jpg"), 0, "前缀同名的兄弟目录 Photos2 不应被误伤");
+    }
+
+    /// T0.3 / F5：根路径含 LIKE 通配符 `_` 与 `%` 时不被当通配。
+    /// 根 `C:\My_Photos%9`，兄弟 `C:\MyXPhotos%9`；旧写法 `_`/`%` 会通配命中兄弟。
+    #[test]
+    fn mark_missing_does_not_treat_like_wildcards() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+
+        insert_root(&conn, "root-mp", "C:\\My_Photos%9");
+        insert_photo(&conn, "px", "2020-01-01T00:00:00+00:00");
+        insert_photo(&conn, "py", "2020-01-01T00:00:00+00:00");
+        insert_file(&conn, "px", "C:\\My_Photos%9\\x.jpg");
+        insert_file(&conn, "py", "C:\\MyXPhotos%9\\y.jpg");
+
+        mark_missing_files(&conn, "root-mp");
+
+        assert_eq!(is_missing(&conn, "C:\\My_Photos%9\\x.jpg"), 1, "根目录下的文件应标缺失");
+        assert_eq!(is_missing(&conn, "C:\\MyXPhotos%9\\y.jpg"), 0, "兄弟 MyXPhotos%9 不应被 _ / % 通配误伤");
     }
 
     /// 排序稳定性（TESTPLAN §2.1 pagination_is_stable）：

@@ -6,6 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import FaceAlbum from "./components/FaceAlbum.vue";
 import StartupError, { type StartupStatus } from "./components/StartupError.vue";
 import JobFailures from "./components/JobFailures.vue";
+import IndexHealth from "./components/IndexHealth.vue";
 import PhotoGrid from "./components/PhotoGrid.vue";
 import { LruCache } from "./lruCache";
 import { kneeCut } from "./searchRank";
@@ -94,8 +95,11 @@ interface JobProgress { kind: string; done: number; failed: number; pending: num
 interface QueueStats { kind: string; pending: number; running: number; done: number; failed: number; cancelled: number; total: number }
 interface EnqueueResult { inserted: number; backlog: number }
 interface RunResult { started: boolean }
+// P0-1 T5.4：runner 运行态（running=有 worker 线程；paused=暂停中）
+interface RunnerState { kind: string; running: boolean; paused: boolean }
 const jobProgress = ref<Record<string, JobProgress>>({});
 const jobStatsMap = ref<Record<string, QueueStats>>({});
+const runnerStates = ref<Record<string, RunnerState>>({});
 const queueKinds = ["embed", "ocr", "face"] as const;
 let queuePollTimer: number | null = null;
 const queueActive = computed(() => queueKinds.some((k) =>
@@ -108,6 +112,9 @@ const queueDone = computed(() => queueKinds.reduce((s, k) => s + (jobProgress.va
 const queuePending = computed(() => queueKinds.reduce((s, k) => s + (jobProgress.value[k]?.pending ?? 0), 0));
 const queueFailed = computed(() => queueKinds.reduce((s, k) => s + (jobProgress.value[k]?.failed ?? 0), 0));
 const queueFailedKinds = computed(() => queueKinds.filter((k) => (jobStatsMap.value[k]?.failed ?? 0) > 0));
+// T5.4：有 worker 线程在跑的 kind 才显示「暂停/继续」（未运行时不显示，避免误导）
+const queueRunningKinds = computed(() => queueKinds.filter((k) => runnerStates.value[k]?.running));
+const queuePausedAny = computed(() => queueKinds.some((k) => runnerStates.value[k]?.paused));
 const queueSummary = computed(() => {
   const parts: string[] = [];
   for (const k of queueKinds) {
@@ -125,6 +132,13 @@ async function refreshJobStats() {
       jobStatsMap.value[k] = await invoke("job_stats", { kind: k });
     } catch { /* 队列未启动时忽略 */ }
   }
+  // T5.4：一次拿三种 kind 的运行态（暂停/继续按钮的显隐依据）
+  try {
+    const list = await invoke<RunnerState[]>("job_runner_states");
+    const m: Record<string, RunnerState> = {};
+    for (const s of list) m[s.kind] = s;
+    runnerStates.value = m;
+  } catch { /* 同上，静默 */ }
 }
 
 async function startQueue(kind: string, silent = false) {
@@ -177,6 +191,24 @@ async function cancelQueue(kind: string) {
   } catch (e) { message.value = `取消队列失败: ${e}`; }
 }
 
+/** T5.4 暂停：不 claim 新任务，正在处理的那一张会跑完；线程保留，继续只需清标志。 */
+async function pauseQueue(kind: string) {
+  try {
+    const r = await invoke<{ paused: boolean; running: boolean }>("pause_jobs", { kind });
+    message.value = r.running ? `已暂停 ${kind} 队列（当前这张会跑完）` : "队列未在运行，无需暂停";
+    await refreshJobStats();
+  } catch (e) { message.value = `暂停队列失败: ${e}`; }
+}
+
+/** T5.4 继续：worker 下一轮（≤100ms）恢复取任务；若线程已退出则提示重新开始。 */
+async function resumeQueue(kind: string) {
+  try {
+    const r = await invoke<{ paused: boolean; running: boolean }>("resume_jobs", { kind });
+    message.value = r.running ? `已继续 ${kind} 队列` : "队列已结束，请重新开始";
+    await refreshJobStats();
+  } catch (e) { message.value = `继续队列失败: ${e}`; }
+}
+
 // P0-2 失败可见：状态栏徽标 + 失败面板 + 首屏提示条
 interface FailureCounts { embed: number; ocr: number; face: number; total: number }
 const failureCounts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, total: 0 });
@@ -189,6 +221,105 @@ async function refreshFailureCounts() {
     failureCounts.value = await invoke<FailureCounts>("failure_counts");
   } catch { /* 启动早期或状态异常时静默，不阻塞主流程 */ }
 }
+
+// P0-5 索引诊断：侧栏入口「索引状态 · 正常 / N 项异常」的异常计数
+// 异常数 = filesMissing + jobs.failed + (modelDirOk ? 0 : 1)（T5.2）
+interface IndexAnomaly { total: number }
+const indexAnomalyCount = ref(0);
+const showIndexHealth = ref(false);
+
+async function refreshIndexAnomaly() {
+  try {
+    const r = await invoke<{ filesMissing: number; jobs: { failed: number }; modelDirOk: boolean }>("index_report");
+    indexAnomalyCount.value = r.filesMissing + r.jobs.failed + (r.modelDirOk ? 0 : 1);
+  } catch { /* 索引报告暂不可用时不显示异常数，入口仍可打开面板 */ }
+}
+
+// ===== P0-6 文件监听（V9）=====
+interface WatchStatus {
+  active: boolean;
+  rootCount: number;
+  degraded: string[];
+  lastEventAt: string | null;
+  lastError: string | null;
+  autostart: boolean;
+}
+interface WatchActionResult { ok: boolean; roots: number; failed: { path: string; reason: string }[] }
+
+const watchStatus = ref<WatchStatus>({
+  active: false,
+  rootCount: 0,
+  degraded: [],
+  lastEventAt: null,
+  lastError: null,
+  autostart: true,
+});
+const watchToast = ref("");
+let watchToastTimer: number | null = null;
+
+async function refreshWatchStatus() {
+  try {
+    watchStatus.value = await invoke<WatchStatus>("watch_status");
+  } catch { /* 读取失败保持上次值；active=false 即「未知/已暂停」 */ }
+}
+
+// T5.2：开关「自动监听目录变化」——写 settings.watch.enabled；开启立即启动，关闭立即停止。
+async function toggleWatchAutostart(next: boolean) {
+  try {
+    await invoke("watch_set_autostart", { on: next });
+    if (next) {
+      const r = await invoke<WatchActionResult>("watch_start");
+      if (!r.ok && r.failed.length) message.value = `监听部分失败：${r.failed[0].reason}`;
+    }
+    await refreshWatchStatus();
+  } catch (e) {
+    message.value = `切换自动监听失败: ${e}`;
+    await refreshWatchStatus();
+  }
+}
+
+// T5.1：状态栏文案与降级提示
+const watchStatusText = computed(() => {
+  const s = watchStatus.value;
+  if (!s.active) return "监听已暂停";
+  const base = `监听中 · ${s.rootCount} 个目录`;
+  return s.degraded.length ? `${base} · ${s.degraded.length} 个降级` : base;
+});
+const watchDegradedTitle = computed(() => watchStatus.value.degraded.join("\n"));
+
+// 开关事件：读 checked 再切换（避免模板里做类型断言）
+function onWatchAutostartChange(e: Event) {
+  void toggleWatchAutostart((e.target as HTMLInputElement).checked);
+}
+
+// T5.3：watch-progress 轻提示 + 顶部时刷新第一页
+async function onWatchProgress(payload: { upserted: number; deleted: number; scans: number }) {
+  const { upserted, deleted } = payload;
+  if (upserted <= 0 && deleted <= 0) return;
+  watchToast.value =
+    deleted > 0 ? `刚刚更新 ${upserted} 张，${deleted} 张已移除` : `刚刚更新 ${upserted} 张`;
+  if (watchToastTimer !== null) window.clearTimeout(watchToastTimer);
+  watchToastTimer = window.setTimeout(() => {
+    watchToast.value = "";
+    watchToastTimer = null;
+  }, 3000);
+
+  void refreshWatchStatus();
+  void refreshIndexAnomaly();
+  // 仅在「全部」视图、非搜索、未扫描、停在顶部时刷新第一页；否则不打断用户浏览
+  const atTop = (gridRef.value?.scrollTop?.() ?? 0) < 300;
+  if (atTop && !searchQuery.value && !faceMode.value && activeYearNum.value === null && !scanning.value) {
+    thumbUrls.value = {};
+    thumbLru.clear();
+    await refresh();
+    await initVirtualGrid();
+  } else {
+    try {
+      stats.value = await invoke<Stats>("get_stats");
+    } catch { /* 统计刷新失败不影响主流程 */ }
+  }
+}
+
 
 // 按年份分组，作为年份尺导航。只接受形如 "YYYY-…" 且前 4 位为数字的合法时间戳，
 // 跳过 EXIF 脏数据（如 '"2026-03-0T 11:14:3'），避免年份 tab 出现 '"202' 这类残值。
@@ -849,6 +980,11 @@ onMounted(async () => {
   });
   await refreshJobStats();
   await refreshFailureCounts();
+  void refreshIndexAnomaly(); // P0-5：侧栏「索引状态」异常数（首次加载，后台不阻塞）
+  await refreshWatchStatus(); // P0-6 V9：监听状态（状态栏）
+  await listen<{ upserted: number; deleted: number; scans: number }>("watch-progress", (event) => {
+    void onWatchProgress(event.payload);
+  });
   queuePollTimer = window.setInterval(() => { void refreshJobStats(); }, 1000);
   await refresh();
   await initVirtualGrid(); // P0-4：首屏拉第 0 页 + 年份尺
@@ -868,6 +1004,10 @@ onBeforeUnmount(() => {
   if (queuePollTimer !== null) {
     window.clearInterval(queuePollTimer);
     queuePollTimer = null;
+  }
+  if (watchToastTimer !== null) {
+    window.clearTimeout(watchToastTimer);
+    watchToastTimer = null;
   }
 });
 </script>
@@ -932,6 +1072,33 @@ onBeforeUnmount(() => {
         <div class="stat-row"><span>文件</span><b>{{ stats.files }}</b></div>
         <div class="stat-row"><span>缩略图</span><b>{{ stats.thumbnails }}</b></div>
       </section>
+
+      <!-- P0-5 索引诊断入口：点击打开诊断面板；有异常时红色提示 N 项 -->
+      <button
+        class="index-health-entry"
+        :class="{ warn: indexAnomalyCount > 0 }"
+        @click="showIndexHealth = true"
+      >
+        <span>索引状态 · {{ indexAnomalyCount > 0 ? `${indexAnomalyCount} 项异常` : "正常" }}</span>
+        <span class="chev">›</span>
+      </button>
+
+      <!-- P0-6 V9：监听状态（T5.1）+ 自动监听开关（T5.2） -->
+      <div class="watch-row" :title="watchDegradedTitle">
+        <span
+          class="watch-dot"
+          :class="{ on: watchStatus.active, warn: watchStatus.degraded.length > 0 }"
+        ></span>
+        <span class="watch-text">{{ watchStatusText }}</span>
+      </div>
+      <label class="watch-toggle" title="目录内容变化时自动更新索引（隐私/性能考虑可关闭）">
+        <input
+          type="checkbox"
+          :checked="watchStatus.autostart"
+          @change="onWatchAutostartChange"
+        />
+        <span>自动监听目录变化</span>
+      </label>
 
       <div class="privacy-note">🔒 纯本地运行 · 原图永不移动</div>
     </aside>
@@ -1019,8 +1186,9 @@ onBeforeUnmount(() => {
       <div v-if="message && !faceMode" class="message">{{ message }}</div>
       <div v-if="scanning && progress.root" class="progress">当前目录：{{ progress.root }} · 已遍历 {{ progress.scanned }} · 新入库 {{ progress.indexed }}</div>
       <div v-if="queueActive && !faceMode" class="queue-bar">
-        <span class="queue-text">{{ queueSummary || `后台索引中… 已完成 ${queueDone}` }}</span>
+        <span class="queue-text">{{ queueSummary || `后台索引中… 已完成 ${queueDone}` }}<span v-if="queuePausedAny" class="queue-paused-tag">已暂停</span></span>
         <button v-for="k in queueFailedKinds" :key="`retry-${k}`" class="queue-cancel" :title="`重试失败的 ${k} 任务`" @click="retryQueueFailures(k)">重试失败 {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
+        <button v-for="k in queueRunningKinds" :key="`pause-${k}`" class="queue-pause" :class="{ paused: runnerStates[k]?.paused }" :title="runnerStates[k]?.paused ? `继续 ${k} 队列` : `暂停 ${k} 队列（当前这张会跑完）`" @click="runnerStates[k]?.paused ? resumeQueue(k) : pauseQueue(k)">{{ runnerStates[k]?.paused ? '继续' : '暂停' }} {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
         <button v-for="k in queueKinds" :key="k" class="queue-cancel" :title="`取消 ${k} 队列`" @click="cancelQueue(k)">取消 {{ k === 'embed' ? '语义' : k === 'ocr' ? '文字' : '人脸' }}</button>
       </div>
 
@@ -1080,6 +1248,18 @@ onBeforeUnmount(() => {
         @close="showFailurePanel = false"
         @changed="refreshFailureCounts"
       />
+
+      <!-- P0-5 索引诊断面板：点侧栏入口时挂载；面板内操作（补生成/重建）后刷新侧栏异常数 -->
+      <IndexHealth
+        v-if="showIndexHealth"
+        @close="showIndexHealth = false"
+        @changed="refreshIndexAnomaly"
+      />
+
+      <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 */
+      <transition name="watch-toast">
+        <div v-if="watchToast" class="watch-toast">{{ watchToast }}</div>
+      </transition>
 
       <!-- 原图查看器：点击卡片放大，左右方向键/按钮切换，ESC 或点遮罩关闭。
            原图只读展示（asset protocol 直接从磁盘流式读取，不经 IPC 复制）。 -->
@@ -1201,6 +1381,29 @@ body { margin: 0; }
   margin-top: auto; font-size: 11px; color: #8a90a0;
   padding: 10px; background: #f7f8fa; border-radius: 6px; text-align: center;
 }
+
+/* P0-6 V9：监听状态行（T5.1）+ 自动监听开关（T5.2）+ 更新提示（T5.3） */
+.watch-row {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: #5a6172; padding: 6px 10px;
+}
+.watch-dot { width: 8px; height: 8px; border-radius: 50%; background: #c4c9d4; flex-shrink: 0; }
+.watch-dot.on { background: #12b76a; }
+.watch-dot.warn { background: #f79009; }
+.watch-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-toggle {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: #5a6172; padding: 2px 10px 8px; cursor: pointer;
+}
+.watch-toggle input { cursor: pointer; }
+.watch-toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 60;
+  background: rgba(31, 36, 48, 0.92); color: #fff;
+  font-size: 12px; padding: 8px 14px; border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+}
+.watch-toast-enter-active, .watch-toast-leave-active { transition: opacity 0.25s, transform 0.25s; }
+.watch-toast-enter-from, .watch-toast-leave-to { opacity: 0; transform: translateY(6px); }
 
 .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
 .topbar {
@@ -1338,6 +1541,17 @@ body { margin: 0; }
   padding: 2px 8px; color: #1e40af; cursor: pointer; font-size: 11px;
 }
 .queue-cancel:hover { background: #dbeafe; }
+/* T5.4 暂停/继续：与「取消」区分开（暂停是可逆的，用实心浅蓝；暂停中高亮为琥珀） */
+.queue-pause {
+  background: #dbeafe; border: 1px solid #93c5fd; border-radius: 4px;
+  padding: 2px 8px; color: #1e40af; cursor: pointer; font-size: 11px;
+}
+.queue-pause:hover { background: #bfdbfe; }
+.queue-pause.paused { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+.queue-paused-tag {
+  margin-left: 8px; padding: 1px 6px; border-radius: 999px;
+  background: #fef3c7; color: #92400e; font-size: 11px;
+}
 /* 后台索引状态文字（自动化链，无手动按钮） */
 .pipe-status { font-size: 12px; color: #8a93a5; white-space: nowrap; }
 .pipe-status.ok { color: #27ae60; }
@@ -1365,6 +1579,18 @@ body { margin: 0; }
   border-radius: 5px; padding: 2px 10px; font-size: 12px; cursor: pointer;
 }
 .fail-hint-btn:hover { background: #fef3c7; }
+
+/* P0-5 索引诊断入口（侧栏）：常态灰，有异常时红色提示 */
+.index-health-entry {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 9px 12px; border-radius: 8px; cursor: pointer;
+  font-size: 13px; border: 1px solid #dfe2e8; background: #fff; color: #1f2430;
+  transition: background 0.12s, border-color 0.12s;
+}
+.index-health-entry:hover { background: #f5f6f8; }
+.index-health-entry .chev { color: #8a90a0; font-size: 16px; }
+.index-health-entry.warn { border-color: #fecdca; background: #fef2f2; color: #b42318; }
+.index-health-entry.warn .chev { color: #dc2626; }
 
 /* 原图查看器 */
 .viewer {

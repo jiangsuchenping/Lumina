@@ -12,7 +12,10 @@ pub const MIGRATION_0002: &str = include_str!("../../migrations/0002_scan_exclud
 pub const MIGRATION_0003: &str = include_str!("../../migrations/0003_face_quality_rejected.sql");
 /// 0004 增量迁移：任务队列活跃任务唯一索引（先清重复活跃行）
 pub const MIGRATION_0004: &str = include_str!("../../migrations/0004_jobs_active_index.sql");
-const SCHEMA_VERSION: u32 = 4;
+/// 0005 占位迁移：files (path,mtime) 索引经 EXPLAIN 判定当前不需要，故为空迁移
+/// （详见 0005 文件头注释；保留 user_version=5 供 P0-6 接 notify 的 V 单元做统一 schema 基线）
+pub const MIGRATION_0005: &str = include_str!("../../migrations/0005_files_path_mtime_index.sql");
+const SCHEMA_VERSION: u32 = 5;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -58,6 +61,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         // 0004 是「先 UPDATE 清理重复活跃行，再 CREATE UNIQUE INDEX」，
         // 两条语句都可重复执行：UPDATE 有 status IN (...) 条件，索引有 IF NOT EXISTS。
         conn.execute_batch(MIGRATION_0004)?;
+    }
+    if current < 5 {
+        // 0005 是占位迁移（EXPLAIN 判定 (path,mtime) 索引当前无需建立），
+        // 迁移体只有一条无害的 `SELECT 1`，天然幂等，可安全重跑。
+        // 保留它让 user_version=5 成为 P0-6 接 notify 各单元的统一 schema 基线。
+        conn.execute_batch(MIGRATION_0005)?;
     }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -294,6 +303,58 @@ mod tests {
         assert_eq!(revived, 1, "cancelled 行应可重新入队");
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    /// T0.4 / 迁移 0005：占位迁移（EXPLAIN 判定 (path,mtime) 索引当前无需建）。
+    /// 断言三件事：① v4→v5 升级跑通；② user_version 落到 5；
+    /// ③ 没有真正建出 idx_files_path_mtime（占位语义），且 files 数据不受影响。
+    #[test]
+    fn migration_0005_placeholder_keeps_schema_and_bumps_version() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_0001).unwrap();
+        conn.execute_batch(MIGRATION_0002).unwrap();
+        conn.execute_batch(MIGRATION_0003).unwrap();
+        conn.execute_batch(MIGRATION_0004).unwrap();
+        conn.pragma_update(None, "user_version", 4u32).unwrap();
+
+        // 既有 files 数据，升级不得破坏
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, created_at, updated_at) VALUES ('p1','h1','t','t')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type) \
+             VALUES ('f1','p1','C:\\pics\\a.jpg',100,'t','jpg')",
+            [],
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap(); // v4 → v5（跑 0005 占位迁移）
+
+        // 数据完好
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files WHERE path='C:\\pics\\a.jpg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1, "占位迁移不得改动既有 files 数据");
+
+        // 占位语义：没有真正建出 idx_files_path_mtime（避免白付写放大）
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_files_path_mtime'",
+                [], |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 0, "0005 是占位迁移，不应创建 idx_files_path_mtime");
+
+        // user_version 已升到 5
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+
+        // 幂等：重跑不报错、版本号不变
+        run_migrations(&conn).unwrap();
+        let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v2, SCHEMA_VERSION);
     }
 
     #[test]
