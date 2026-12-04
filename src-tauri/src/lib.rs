@@ -27,6 +27,7 @@ pub mod tags;
 pub mod thumbnail;
 pub mod vector_store;
 pub mod watcher;
+pub mod xmp;
 
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
@@ -175,6 +176,11 @@ pub fn run() {
             commands::run_face_backfill,
             commands::face_backfill_status,
             commands::cancel_face_backfill,
+            // XMP sidecar 写回（P1-8，CONTRACT §1）
+            commands::xmp_set_enabled,
+            commands::xmp_status,
+            commands::xmp_write,
+            commands::xmp_import,
             commands::job_stats,
             commands::enqueue_jobs,
             commands::run_jobs,

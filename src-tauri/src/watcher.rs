@@ -72,6 +72,15 @@ pub enum PendingOp {
 /// - `RenameMode::Both` 需要两个路径（old=`paths[0]`, new=`paths[1]`）；若 notify 只给到
 ///   一个（实现退化），退化成 `ScanDir`（保守全扫，宁可多扫不可漏扫）。
 /// - 空 `paths`（理论上不该发生）→ 返回 `[]`，不 panic。
+/// P1-8 T2.3：normalize **前**过滤 sidecar 与备份路径（DESIGN §3.5）。
+/// `.xmp` / 含 `.xmp.bak-`（大小写不敏感）一律忽略，防止写回自身触发索引回环。
+pub fn drop_sidecar_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|p| !crate::xmp::is_sidecar_path(p))
+        .collect()
+}
+
 pub fn normalize(kind: &EventKind, paths: &[PathBuf]) -> Vec<(PathBuf, PendingOp)> {
     match kind {
         EventKind::Access(_) => {
@@ -661,7 +670,12 @@ pub fn start_watch(cfg: WatchConfig, emit: EmitFn) -> Result<WatchHandle, String
                 }
                 match rx.recv_timeout(poll_tick) {
                     Ok(Ok(ev)) => {
-                        for (path, op) in normalize(&ev.kind, &ev.paths) {
+                        // P1-8 T2.3：sidecar/备份在 normalize 之前过滤（DESIGN §3.5）。
+                        let paths = drop_sidecar_paths(ev.paths);
+                        if paths.is_empty() {
+                            continue;
+                        }
+                        for (path, op) in normalize(&ev.kind, &paths) {
                             // 缩略图 / 用户排除目录的事件直接丢弃（防自触发）。
                             if crate::scanner::is_excluded(&path, &excludes_w) {
                                 continue;
@@ -1165,5 +1179,37 @@ mod tests {
         enqueue_after_flush(&conn3, 0, true);
         let total: i64 = conn3.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
         assert_eq!(total, 0, "无新增照片不入队");
+    }
+
+    /// P1-8 T2.3/N8：sidecar 与备份在 normalize 前被过滤；普通图片不受影响。
+    #[test]
+    fn sidecar_paths_filtered_before_normalize() {
+        let img = p("C:\\pics\\a.jpg");
+        let sc = p("C:\\pics\\a.jpg.xmp");
+        let sc_upper = p("C:\\pics\\a.jpg.XMP");
+        let bak = p("C:\\pics\\a.jpg.xmp.bak-20261204T000000.000000Z");
+        let not_sc = p("C:\\pics\\xmp.jpg");
+
+        // 混合批次：只保留非 sidecar 路径（worker 侧对过滤结果为空的事件直接 continue）
+        let kept = drop_sidecar_paths(vec![img.clone(), sc.clone(), sc_upper, bak.clone()]);
+        assert_eq!(kept, vec![img.clone()], "sidecar/备份必须被过滤，原图保留");
+
+        // 全部被过滤 → 空批次（worker 不再调 normalize，不产生任何 PendingOp）
+        assert!(drop_sidecar_paths(vec![sc, bak]).is_empty());
+        assert_eq!(
+            drop_sidecar_paths(vec![not_sc]),
+            vec![p("C:\\pics\\xmp.jpg")],
+            "文件名含 xmp 但不是 .xmp 后缀的图片不得被过滤"
+        );
+
+        // 过滤后 normalize 照常工作（防自触发的同时不破坏正常事件）
+        let ops = normalize(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &kept,
+        );
+        assert!(
+            ops.iter().any(|(p, op)| *p == img && matches!(op, PendingOp::ScanDir)),
+            "过滤后的正常路径仍应归一为事件"
+        );
     }
 }

@@ -2996,6 +2996,69 @@ pub fn backfill_image_hashes(state: State<'_, AppState>) -> Result<BackfillResul
 }
 
 // ---------------------------------------------------------------------------
+// XMP sidecar 写回（P1-8，CONTRACT §1，2026-12-04）
+// ---------------------------------------------------------------------------
+
+/// `xmp_set_enabled`（async）：confirm 硬门槛在 xmp::set_enabled_core（冻结文案 CONTRACT §3）。
+#[tauri::command(async)]
+pub fn xmp_set_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+    confirm: bool,
+) -> Result<serde_json::Value, String> {
+    {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::xmp::set_enabled_core(&conn, enabled, confirm)?;
+    }
+    Ok(serde_json::json!({ "enabled": enabled }))
+}
+
+/// `xmp_status`（sync，CONTRACT §1）：短锁读 settings + 统计，无文件 IO。
+#[tauri::command]
+pub fn xmp_status(state: State<'_, AppState>) -> Result<crate::xmp::XmpStatus, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::xmp::status_core(&conn)
+}
+
+/// `xmp_write`（async）：三段锁 —— DB 读（门槛+计划）→ 文件写（不持锁）→ DB 更新时间。
+/// 单文件失败计入 failed 不中断整批（CONTRACT §3）。
+#[tauri::command(async)]
+pub fn xmp_write(
+    state: State<'_, AppState>,
+    photo_ids: Option<Vec<String>>,
+    confirm: bool,
+) -> Result<crate::xmp::XmpWriteResult, String> {
+    let plan = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::xmp::prepare_write(&conn, photo_ids.as_deref(), confirm)?
+    };
+    let (result, written) = crate::xmp::execute_write(&plan);
+    if !written.is_empty() {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        if let Err(e) = crate::xmp::mark_synced(&conn, &written) {
+            crate::log_warn!("[xmp] 写回成功但更新 xmp_synced_at 失败: {}", e);
+        }
+    }
+    Ok(result)
+}
+
+/// `xmp_import`（async）：三段锁 —— DB 读（门槛+目标）→ 文件读（不持锁）→ DB 写（标签/星级）。
+#[tauri::command(async)]
+pub fn xmp_import(
+    state: State<'_, AppState>,
+    photo_ids: Option<Vec<String>>,
+    confirm: bool,
+) -> Result<crate::xmp::XmpImportResult, String> {
+    let plan = {
+        let conn = state.conn.lock().map_err(|e| e.to_string())?;
+        crate::xmp::prepare_import(&conn, photo_ids.as_deref(), confirm)?
+    };
+    let outcomes = crate::xmp::execute_import(&plan);
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::xmp::apply_import(&conn, outcomes)
+}
+
+// ---------------------------------------------------------------------------
 // 去重决策与撤销闭环（P1-6，2026-12-04）
 // ---------------------------------------------------------------------------
 

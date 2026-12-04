@@ -105,6 +105,19 @@ Lumina 遵循「宽松许可证代码可直接使用、Copyleft 只借鉴思路�
 - **FIQA 指标自行设计**：清晰度用拉普拉斯响应方差（经典对焦度），噪声用 3×3 中值滤波残差中位数（对纹理鲁棒）。digiKam 的 FIQA 实现只借鉴思路，未引入其 GPL-2.0 代码。
 - **测试素材不入 git**：`scripts/download-face-fixtures.sh` 从 `ageitgey/face_recognition`（MIT 许可）与 `opencv/opencv`（Apache-2.0）的 `samples/data` 下载真实人脸照片，含 SHA256 校验。真人肖像不进入仓库。
 
+## P1-8 XMP sidecar（2026-12-04 引入）
+
+| 组件 | 版本 | 许可证 | 用途 | 链接方式 |
+|------|------|--------|------|---------|
+| quick-xml | 0.39.4（锁定 `=`） | MIT | XMP 事件树解析/序列化（保留未知节点） | 源码依赖 |
+| atomicwrites | 0.4.4（锁定 `=`） | MIT | 同目录临时文件 + 原子替换发布 | 源码依赖 |
+
+**核查记录（按 `.ai/prompts/02-引入依赖核查.md`，2026-12-04 联网核对 crates.io API）**：
+
+- `quick-xml 0.39.4`：`license: "MIT"`、`rust_version: "1.56"`（低于本项目声明 MSRV 1.77.2，不抬高）、未 yank、checksum `cdcc8dd4…c858e5e`。来源 <https://crates.io/api/v1/crates/quick-xml/0.39.4>
+- `atomicwrites 0.4.4`：`license: "MIT"`、未 yank、checksum `3ef1bb8d…25ca33e3`、仓库 <https://github.com/untitaker/rust-atomicwrites>。来源 <https://crates.io/api/v1/crates/atomicwrites/0.4.4>
+- 两者均为 MIT（宽松许可证，SKILL.md 第 3 节「可直接用代码」级）；**无网络下载行为**、无 SHA256 校验需求（纯代码依赖，由 Cargo.lock checksum 固定）；结论：**允许引入**。
+
 ## 选型说明
 
 - **kamadak-exif 而非 exif**：用户全局 crates.io 镜像（rsproxy）同步的 `exif` 仅 0.0.1，`kamadak-exif`（API 兼容的活跃 fork）0.6.2 完整可用。两者许可证相同。

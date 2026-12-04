@@ -1,0 +1,12 @@
+-- 0009 XMP sidecar：photos.xmp_synced_at 一列。
+--
+-- 该列由 db.rs 用 PRAGMA table_info 守卫后 ALTER TABLE ADD COLUMN
+-- （SQLite 不支持 ADD COLUMN IF NOT EXISTS），本文件只放可重复执行的
+-- 无害语句，保证迁移体非空且可安全重跑。
+--
+-- 语义：该照片最近一次成功写回 sidecar 的 UTC 时间（ISO-8601）；
+-- NULL = 从未写回。索引是可抛弃衍生数据，删库后从原图与 sidecar 重建。
+-- 开关使用既有 settings(key,value_json)：xmp_enabled 缺省即 false（默认关闭）。
+--
+-- 来源：specs/xmp-sidecar/SPEC.md §5.1、DESIGN.md §4
+SELECT 1;

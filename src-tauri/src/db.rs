@@ -22,7 +22,9 @@ pub const MIGRATION_0007: &str = include_str!("../../migrations/0007_dominant_co
 /// 0008 去重操作：dedupe_actions / dedupe_action_targets 两表 + 索引。
 /// files / photos 的 dedupe_removed 两列由下方守卫 ALTER。
 pub const MIGRATION_0008: &str = include_str!("../../migrations/0008_dedupe_actions.sql");
-const SCHEMA_VERSION: u32 = 8;
+/// 0009 XMP sidecar：photos.xmp_synced_at 一列（守卫 ALTER）。
+pub const MIGRATION_0009: &str = include_str!("../../migrations/0009_xmp_synced_at.sql");
+const SCHEMA_VERSION: u32 = 9;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -111,6 +113,15 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         add_column_if_missing(&tx, "files", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0")?;
         add_column_if_missing(&tx, "photos", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0")?;
         tx.pragma_update(None, "user_version", 8)?;
+        tx.commit()?;
+    }
+    if current < 9 {
+        // 0009 自身原子：迁移体 + 单列守卫 + user_version 同一事务。
+        // 失败时 Transaction 丢弃即回滚（P1-8 用列名冲突注入验证）。
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_0009)?;
+        add_column_if_missing(&tx, "photos", "xmp_synced_at", "TEXT")?;
+        tx.pragma_update(None, "user_version", 9)?;
         tx.commit()?;
     }
     Ok(())
@@ -450,6 +461,16 @@ mod tests {
         conn
     }
 
+    /// 真实 v8 状态：批次 1–8 + 0006–0008 的守卫 ALTER（复刻 run_migrations 的 v8 分支）。
+    fn open_v8() -> Connection {
+        let conn = open_v7();
+        conn.execute_batch(MIGRATION_0008).unwrap();
+        add_column_if_missing(&conn, "files", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0").unwrap();
+        add_column_if_missing(&conn, "photos", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0").unwrap();
+        conn.pragma_update(None, "user_version", 8u32).unwrap();
+        conn
+    }
+
     fn column_def(conn: &Connection, table: &str, column: &str) -> (String, i64, Option<String>) {
         conn.query_row(
             &format!(
@@ -516,7 +537,6 @@ mod tests {
 
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 8);
     }
 
     /// G6：0006 事务中途失败 → 索引 / 三列 / user_version 全部回滚（故障注入）。
@@ -877,7 +897,7 @@ mod tests {
             assert_eq!(dflt.as_deref(), Some("0"), "{table}.{col} 默认 0（历史行全部可见）");
         }
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, SCHEMA_VERSION, "0007 后全链继续跑到当前版本");
 
         // 2. 幂等 + 数据不丢：跑两遍，行数与列数不变
         run_migrations(&conn).unwrap();
@@ -921,13 +941,61 @@ mod tests {
             .unwrap();
         assert_eq!(cols, 0, "回滚不得留下 0008 的半成品列");
 
-        // 4. 清除故障 → 正常升到 8，数据完好
+        // 4. 清除故障 → 正常升到最新版，数据完好
         f.execute_batch("DROP TABLE idx_dedupe_targets_active_target").unwrap();
         run_migrations(&f).unwrap();
         let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "清除故障后应升到 8");
+        assert_eq!(v, SCHEMA_VERSION, "清除故障后应升到当前版本");
         let photos: i64 = f.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
         assert_eq!(photos, 0, "恢复后 fresh 库可正常迁移");
+    }
+
+    /// N1：v8 → v9 加 photos.xmp_synced_at 单列，幂等且数据不丢、列已存在时守卫跳过。
+    #[test]
+    fn migration_0009_upgrade_from_v8_keeps_data() {
+        let conn = open_v8();
+        insert_photo(&conn, "p1", "h1");
+
+        // 1. 正常迁移：单列 + 版本 9
+        run_migrations(&conn).unwrap();
+        let (ty, notnull, dflt) = column_def(&conn, "photos", "xmp_synced_at");
+        assert_eq!(ty, "TEXT", "photos.xmp_synced_at 应为 TEXT");
+        assert_eq!(notnull, 0, "可空（NULL=从未写回）");
+        assert!(dflt.is_none(), "不得伪造默认时间");
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 9);
+
+        // 2. 幂等 + 数据不丢：跑两遍，行数与列数不变
+        run_migrations(&conn).unwrap();
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 1, "重复迁移不得丢数据");
+        let cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('photos') WHERE name='xmp_synced_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 1, "重复迁移不得重复加列");
+
+        // 3. 写回时间可正常 UPSERT（0009 的实际用途）
+        conn.execute("UPDATE photos SET xmp_synced_at='2026-12-04T00:00:00Z' WHERE id='p1'", [])
+            .unwrap();
+        let synced: Option<String> = conn
+            .query_row("SELECT xmp_synced_at FROM photos WHERE id='p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(synced.as_deref(), Some("2026-12-04T00:00:00Z"));
+
+        // 4. 列已存在的幂等路径（独立 fresh v8 连接）：守卫跳过 ALTER、版本照常推进。
+        //    0009 迁移体仅 SELECT 1，无可注入的失败点；事务回滚语义由 0006–0008
+        //    同构分支的故障注入统一覆盖。
+        let f = open_v8();
+        f.execute_batch("ALTER TABLE photos ADD COLUMN xmp_synced_at TEXT").unwrap();
+        run_migrations(&f).unwrap();
+        let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 9, "列已存在时守卫跳过并推进版本");
+        let photos: i64 = f.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 0, "fresh 库迁移后数据完好");
     }
 
     /// G4：加列之后，删标签清关联但留照片；删照片清关联但留标签。

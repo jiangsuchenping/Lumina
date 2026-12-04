@@ -9,6 +9,7 @@ import JobFailures from "./components/JobFailures.vue";
 import IndexHealth from "./components/IndexHealth.vue";
 import DuplicateFinder from "./components/DuplicateFinder.vue";
 import FilterPanel from "./components/FilterPanel.vue";
+import XmpPanel from "./components/XmpPanel.vue";
 import PhotoGrid from "./components/PhotoGrid.vue";
 import PhotoContextMenu from "./components/PhotoContextMenu.vue";
 import { openPhotoMenu } from "./photoContextMenu";
@@ -274,6 +275,8 @@ async function onDuplicatesChanged() {
 }
 // P1-4 多维筛选：草稿为 null 或无生效条件时走原 list_photos_page（J5）
 const showFilterPanel = ref(false);
+// P1-8 XMP sidecar 写回面板
+const showXmpPanel = ref(false);
 const filterDraft = ref<FilterDraft | null>(null);
 const filterOptions = ref<FilterOptions | null>(null);
 const filterActive = computed(() => isFilterActive(filterDraft.value));
@@ -1240,6 +1243,16 @@ onBeforeUnmount(() => {
         <span class="chev">›</span>
       </button>
 
+      <!-- P1-8 XMP sidecar 写回入口（默认关闭，面板内二次确认） -->
+      <button
+        class="index-health-entry"
+        title="把标签与星级写成原图旁的 .xmp sidecar（原图只读）"
+        @click="showXmpPanel = true"
+      >
+        <span>XMP sidecar 写回</span>
+        <span class="chev">›</span>
+      </button>
+
       <!-- P0-6 V9：监听状态（T5.1）+ 自动监听开关（T5.2） -->
       <div class="watch-row" :title="watchDegradedTitle">
         <span
@@ -1459,6 +1472,12 @@ onBeforeUnmount(() => {
         :initial="filterDraft"
         @change="onDraftChange"
         @close="showFilterPanel = false"
+      />
+      <!-- P1-8 XMP sidecar 面板：photo-count 仅用于确认文案展示（实际范围=全部可见照片） -->
+      <XmpPanel
+        v-if="showXmpPanel"
+        :photo-count="stats.photos"
+        @close="showXmpPanel = false"
       />
 
       <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 -->

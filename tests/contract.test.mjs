@@ -114,6 +114,10 @@ const PAIRS = [
   ['src/App.vue', 'FaceBackfillResult', 'FaceBackfillResult'],
   ['src/App.vue', 'FaceBackfillStatus', 'FaceBackfillStatus'],
   ['src/App.vue', 'CancelFaceBackfillResult', 'CancelFaceBackfillResult'],
+  // P1-8 XMP sidecar（CONTRACT §2）
+  ['src/components/XmpPanel.vue', 'XmpStatus', 'XmpStatus'],
+  ['src/components/XmpPanel.vue', 'XmpWriteResult', 'XmpWriteResult'],
+  ['src/components/XmpPanel.vue', 'XmpImportResult', 'XmpImportResult'],
   // PhotoPage 的 items 是 Photo[]，前端无顶层 interface，由 Rust 侧 list_photos 测试单独钉死
 ];
 

@@ -78,7 +78,7 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加 `color` / `created_at` 与索引 | 已登记（草案，未落地） |
 | `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
 | `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + files/photos 移除标记 | 已登记（草案，未落地） |
-| `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已登记（草案，未落地） |
+| `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已占用（2026-12-04 落地，`SCHEMA_VERSION=9`） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
 
 ---

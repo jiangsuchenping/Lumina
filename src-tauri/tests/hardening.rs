@@ -66,6 +66,10 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("FaceBackfillResult", &["candidateFaces", "enqueuedJobs"]),
     ("FaceBackfillStatus", &["candidateFaces", "lastRunAt", "pendingJobs", "runningJobs"]),
     ("CancelFaceBackfillResult", &["cancelled"]),
+    // P1-8 XMP sidecar（CONTRACT §2：三返回类型，键名字母序）
+    ("XmpStatus", &["enabled", "lastSyncedAt", "sidecarCount"]),
+    ("XmpWriteResult", &["failed", "skipped", "written"]),
+    ("XmpImportResult", &["failed", "ratingsImported", "skipped", "tagsImported"]),
     // 注：model_status / ocr_status / face_status 命令返回的是手工 json!，
     // 前端 interface 是其子集（且带 loaded/error/paths 等附加键），
     // 结构体本身带 snake_case 路径字段，不直接序列化给前端，故不进快照。
@@ -321,6 +325,29 @@ fn contract_snapshot_face_backfill_types() {
     assert_keys("CancelFaceBackfillResult", &CancelFaceBackfillResult { cancelled: true });
 }
 
+/// P1-8 XMP sidecar 三返回类型的键名快照（CONTRACT §2 / N9）。
+#[test]
+fn contract_snapshot_xmp_types() {
+    use lumina_lib::xmp::{XmpImportResult, XmpStatus, XmpWriteResult};
+
+    assert_keys("XmpStatus", &XmpStatus {
+        enabled: false,
+        sidecar_count: 3,
+        last_synced_at: Some("2026-12-04T00:00:00Z".into()),
+    });
+    assert_keys("XmpWriteResult", &XmpWriteResult {
+        written: 2,
+        skipped: 1,
+        failed: 0,
+    });
+    assert_keys("XmpImportResult", &XmpImportResult {
+        tags_imported: 2,
+        ratings_imported: 1,
+        skipped: 0,
+        failed: 0,
+    });
+}
+
 #[test]
 fn contract_snapshot_list_photos_item_keys() {
     // Photo 是命令内 serde_json::json! 手写的，前端 interface Photo 有 7 个键。
@@ -451,7 +478,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第一次：空库跑全链
     db::run_migrations(&conn).unwrap();
     let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v, 8, "空库迁移后 user_version 应为 8");
+    assert_eq!(v, 9, "空库迁移后 user_version 应为 9");
 
     // 造一行数据，验证重复迁移不破坏它
     conn.execute(
@@ -462,7 +489,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第二次：重复执行必须幂等（ALTER TABLE ADD COLUMN 曾在此踩坑）
     db::run_migrations(&conn).unwrap();
     let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v2, 8, "重复迁移后 user_version 不应变化");
+    assert_eq!(v2, 9, "重复迁移后 user_version 不应变化");
 
     // 完整性检查
     let integrity: String = conn

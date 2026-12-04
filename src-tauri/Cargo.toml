@@ -70,6 +70,14 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # （构建期不联网），改用 load-dynamic 复用应用已加载的 onnxruntime.dll。
 rapidocr-core = { version = "0.3.1", default-features = false, features = ["load-dynamic"] }
 
+# ===== P1-8 XMP sidecar（2026-12-04 核查引入，见 THIRD_PARTY_NOTICES.md）=====
+# XML 事件树解析/序列化：MIT（crates.io 核对），MSRV 1.56 < 本项目 1.77.2，
+# 事件级读写才能保留未知元素/属性/注释/PI，禁止字符串 replace 改 XML。
+quick-xml = "=0.39.4"
+# 原子文件写入（同目录临时文件 + 发布）：MIT（crates.io 核对），
+# 替代直接 fs::write 目标文件，任何失败不得先截断原 sidecar。
+atomicwrites = "=0.4.4"
+
 # ===== dev profile 覆盖：图片解码链开优化 =====
 # cargo test 跑在 debug profile，image/zune-jpeg 无优化时解码慢 5-10 倍，
 # 会让 color_one P95（SPEC 验收线 30ms）虚高失真。只优化这几个解码 crate，
