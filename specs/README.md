@@ -76,7 +76,7 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 |---|---|---|---|---|
 | [`archive-rules/`](./archive-rules/SPEC.md) | 规则归档与可撤销移动 | O1–O11 | P1-1、P1-2、P1-6、P0-6 | 规则归档 |
 
-⚠️ 状态**草案**（2026-12-04 按 brainstorming 定稿，待评审；未写实现代码）。凡涉及移动文件的操作（执行/撤销/删规则）一律二次确认，见其 SPEC 红线段；迁移 `0010` 已登记（草案，未落地）。
+✅ 状态**已验收**（2026-12-04 P2-1 实现收口，TASKS 18/18、test-all 15 组 0 失败）。凡涉及移动文件的操作（执行/撤销/删规则）一律二次确认，见其 SPEC 红线段；迁移 `0010` 已落地（`SCHEMA_VERSION=10`）。
 
 ---
 
@@ -91,7 +91,7 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
 | `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + files/photos 移除标记 | 已登记（草案，未落地） |
 | `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已占用（2026-12-04 落地，`SCHEMA_VERSION=9`） |
-| `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已登记（草案，未落地） |
+| `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=10`） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
 
 ---

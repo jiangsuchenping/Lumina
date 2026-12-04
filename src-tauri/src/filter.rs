@@ -88,7 +88,8 @@ fn clean(v: Option<String>) -> Option<String> {
 }
 
 /// 严格 `YYYY-MM-DD`：先卡长度与连字符位置（挡 `2025-1-1`），再校验真实日历日期。
-fn validate_date(s: &str) -> bool {
+/// P2-1 归档规则校验复用（文案由调用方按各自 CONTRACT 给出）。
+pub(crate) fn validate_date(s: &str) -> bool {
     if s.len() != 10 || s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' {
         return false;
     }

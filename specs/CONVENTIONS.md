@@ -150,7 +150,7 @@ P0-2 起，原始错误串保留原文，另算一个 `errorKind` 供 UI 分组�
 | `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
 | `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + 移除标记 | 已登记（草案，未落地） |
 | `0009` | P1-8 | `photos.xmp_synced_at` | 已占用（2026-12-04 落地，`SCHEMA_VERSION=9`） |
-| `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已登记（草案，未落地） |
+| `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=10`） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 里登记 | — |
 
 P1 扩展规范与 P0 共用本契约层：命名、错误、事件、连接并发、前端约定、验证命令、勾选规则一律引用本文，不在 P1 各目录重复定义。

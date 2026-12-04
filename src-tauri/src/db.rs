@@ -24,7 +24,9 @@ pub const MIGRATION_0007: &str = include_str!("../../migrations/0007_dominant_co
 pub const MIGRATION_0008: &str = include_str!("../../migrations/0008_dedupe_actions.sql");
 /// 0009 XMP sidecar：photos.xmp_synced_at 一列（守卫 ALTER）。
 pub const MIGRATION_0009: &str = include_str!("../../migrations/0009_xmp_synced_at.sql");
-const SCHEMA_VERSION: u32 = 9;
+/// 0010 规则归档：archive_rules / archive_actions / archive_action_targets 三表 + 两索引。
+pub const MIGRATION_0010: &str = include_str!("../../migrations/0010_archive_rules.sql");
+const SCHEMA_VERSION: u32 = 10;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -122,6 +124,14 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         tx.execute_batch(MIGRATION_0009)?;
         add_column_if_missing(&tx, "photos", "xmp_synced_at", "TEXT")?;
         tx.pragma_update(None, "user_version", 9)?;
+        tx.commit()?;
+    }
+    if current < 10 {
+        // 0010 自身原子：三表 + 两索引 + user_version 同一事务（全部 IF NOT EXISTS，
+        // 重复执行安全）。无既有表加列，不涉及守卫 ALTER。
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_0010)?;
+        tx.pragma_update(None, "user_version", 10)?;
         tx.commit()?;
     }
     Ok(())
@@ -468,6 +478,15 @@ mod tests {
         add_column_if_missing(&conn, "files", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0").unwrap();
         add_column_if_missing(&conn, "photos", "dedupe_removed", "INTEGER NOT NULL DEFAULT 0").unwrap();
         conn.pragma_update(None, "user_version", 8u32).unwrap();
+        conn
+    }
+
+    /// 真实 v9 状态：批次 1–9 + 0009 的守卫 ALTER（复刻 run_migrations 的 v9 分支）。
+    fn open_v9() -> Connection {
+        let conn = open_v8();
+        conn.execute_batch(MIGRATION_0009).unwrap();
+        add_column_if_missing(&conn, "photos", "xmp_synced_at", "TEXT").unwrap();
+        conn.pragma_update(None, "user_version", 9u32).unwrap();
         conn
     }
 
@@ -963,7 +982,7 @@ mod tests {
         assert_eq!(notnull, 0, "可空（NULL=从未写回）");
         assert!(dflt.is_none(), "不得伪造默认时间");
         let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 9);
+        assert_eq!(v, SCHEMA_VERSION, "0009 列建成后继续升到当前版本");
 
         // 2. 幂等 + 数据不丢：跑两遍，行数与列数不变
         run_migrations(&conn).unwrap();
@@ -993,9 +1012,84 @@ mod tests {
         f.execute_batch("ALTER TABLE photos ADD COLUMN xmp_synced_at TEXT").unwrap();
         run_migrations(&f).unwrap();
         let v: u32 = f.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v, 9, "列已存在时守卫跳过并推进版本");
+        assert_eq!(v, SCHEMA_VERSION, "列已存在时守卫跳过并继续升到当前版本");
         let photos: i64 = f.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
         assert_eq!(photos, 0, "fresh 库迁移后数据完好");
+    }
+
+    /// O10：v9 → v10 建归档三表，幂等且数据不丢。
+    #[test]
+    fn migration_0010_upgrade_from_v9_keeps_data() {
+        let conn = open_v9();
+        insert_photo(&conn, "p1", "h1");
+
+        // 1. 正常迁移：三表建成 + 版本 10
+        run_migrations(&conn).unwrap();
+        let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION, "0010 三表建成后为当前版本");
+        for t in ["archive_rules", "archive_actions", "archive_action_targets"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "表 {} 应已建成", t);
+        }
+        // 关键列结构（archive.rs INSERT 依赖）
+        for (t, col) in [
+            ("archive_actions", "rule_name"),
+            ("archive_actions", "undone_at"),
+            ("archive_action_targets", "dst_path"),
+            ("archive_rules", "target_root"),
+        ] {
+            let mut info = conn
+                .prepare(&format!("PRAGMA table_info({})", t))
+                .unwrap();
+            let names: Vec<String> = info
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            assert!(names.contains(&col.to_string()), "{} 应含列 {}，实际 {:?}", t, col, names);
+        }
+
+        // 2. 幂等 + 数据不丢：跑两遍，照片行数不变、表数不增
+        run_migrations(&conn).unwrap();
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 1, "重复迁移不得丢数据");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'archive%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3, "重复迁移不得重复建表");
+
+        // 3. 规则可正常写读（0010 的实际用途）
+        conn.execute(
+            "INSERT INTO archive_rules (id,name,target_root,created_at,updated_at)
+             VALUES ('r1','旧照','C:/out','t','t')",
+            [],
+        )
+        .unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM archive_rules WHERE id='r1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "旧照");
+
+        // 4. 索引已建成
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+                 AND name IN ('idx_archive_rules_target','idx_archive_action_targets_action')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 2, "两个索引应已建成");
     }
 
     /// G4：加列之后，删标签清关联但留照片；删照片清关联但留标签。

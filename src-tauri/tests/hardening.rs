@@ -70,6 +70,13 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("XmpStatus", &["enabled", "lastSyncedAt", "sidecarCount"]),
     ("XmpWriteResult", &["failed", "skipped", "written"]),
     ("XmpImportResult", &["failed", "ratingsImported", "skipped", "tagsImported"]),
+    // P2-1 规则归档（CONTRACT §2：六类型，键名字母序）
+    ("ArchiveAction", &["createdAt", "failed", "id", "moved", "ruleId", "ruleName", "skipped", "undoneAt"]),
+    ("ArchiveExecResult", &["failed", "moved", "skipped"]),
+    ("ArchivePreview", &["items", "targetRoot", "total"]),
+    ("ArchivePreviewItem", &["dstPath", "fileId", "fileName", "photoId", "srcPath", "takenAt"]),
+    ("ArchiveRule", &["byMonth", "createdAt", "id", "minRating", "name", "tagIds", "takenFrom", "takenTo", "targetRoot", "updatedAt"]),
+    ("ArchiveUndoResult", &["failed", "restored", "skipped"]),
     // 注：model_status / ocr_status / face_status 命令返回的是手工 json!，
     // 前端 interface 是其子集（且带 loaded/error/paths 等附加键），
     // 结构体本身带 snake_case 路径字段，不直接序列化给前端，故不进快照。
@@ -348,6 +355,61 @@ fn contract_snapshot_xmp_types() {
     });
 }
 
+/// P2-1 规则归档六类型的键名快照（CONTRACT §2 / O10）。
+#[test]
+fn contract_snapshot_archive_types() {
+    use lumina_lib::archive::{
+        ArchiveAction, ArchiveExecResult, ArchivePreview, ArchivePreviewItem, ArchiveRule,
+        ArchiveUndoResult,
+    };
+
+    assert_keys("ArchiveRule", &ArchiveRule {
+        id: "r1".into(),
+        name: "旧照".into(),
+        taken_from: Some("2023-01-01".into()),
+        taken_to: None,
+        min_rating: 3,
+        tag_ids: vec![],
+        target_root: "C:/out".into(),
+        by_month: true,
+        created_at: "t".into(),
+        updated_at: "t".into(),
+    });
+    assert_keys("ArchivePreviewItem", &ArchivePreviewItem {
+        file_id: "f1".into(),
+        photo_id: "p1".into(),
+        file_name: "a.png".into(),
+        src_path: "C:/src/a.png".into(),
+        dst_path: "C:/out/2024-05/a.png".into(),
+        taken_at: Some("2024-05-17T00:00:00Z".into()),
+    });
+    assert_keys("ArchivePreview", &ArchivePreview {
+        items: vec![],
+        total: 3,
+        target_root: "C:/out".into(),
+    });
+    assert_keys("ArchiveExecResult", &ArchiveExecResult {
+        moved: 3,
+        skipped: 1,
+        failed: 0,
+    });
+    assert_keys("ArchiveUndoResult", &ArchiveUndoResult {
+        restored: 3,
+        skipped: 0,
+        failed: 0,
+    });
+    assert_keys("ArchiveAction", &ArchiveAction {
+        id: "a1".into(),
+        rule_id: Some("r1".into()),
+        rule_name: "旧照".into(),
+        created_at: "t".into(),
+        undone_at: None,
+        moved: 3,
+        skipped: 1,
+        failed: 0,
+    });
+}
+
 #[test]
 fn contract_snapshot_list_photos_item_keys() {
     // Photo 是命令内 serde_json::json! 手写的，前端 interface Photo 有 7 个键。
@@ -478,7 +540,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第一次：空库跑全链
     db::run_migrations(&conn).unwrap();
     let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v, 9, "空库迁移后 user_version 应为 9");
+    assert_eq!(v, 10, "空库迁移后 user_version 应为 10");
 
     // 造一行数据，验证重复迁移不破坏它
     conn.execute(
@@ -489,7 +551,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第二次：重复执行必须幂等（ALTER TABLE ADD COLUMN 曾在此踩坑）
     db::run_migrations(&conn).unwrap();
     let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v2, 9, "重复迁移后 user_version 不应变化");
+    assert_eq!(v2, 10, "重复迁移后 user_version 不应变化");
 
     // 完整性检查
     let integrity: String = conn

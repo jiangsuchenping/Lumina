@@ -3059,6 +3059,94 @@ pub fn xmp_import(
 }
 
 // ---------------------------------------------------------------------------
+// 规则归档与可撤销移动（P2-1，CONTRACT §1，2026-12-04）
+// ---------------------------------------------------------------------------
+
+/// 规则列表（sync）：短锁只读。
+#[tauri::command]
+pub fn archive_rule_list(state: State<'_, AppState>) -> Result<Vec<crate::archive::ArchiveRule>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::archive::list_rules(&conn)
+}
+
+/// 保存规则（sync）：校验在 core 内（失败零写入）；id 空=新建。不动文件，无 confirm。
+#[tauri::command]
+pub fn archive_rule_save(
+    state: State<'_, AppState>,
+    rule: crate::archive::ArchiveRule,
+) -> Result<crate::archive::ArchiveRule, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::archive::save_rule(&conn, rule)
+}
+
+/// 删除规则（sync）：confirm 硬门槛在 core（冻结文案）；历史 action 保留。
+#[tauri::command]
+pub fn archive_rule_delete(
+    state: State<'_, AppState>,
+    id: String,
+    confirm: bool,
+) -> Result<serde_json::Value, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::archive::delete_rule_checked(&conn, &id, confirm)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// 预览（async）：与 execute 共用同一 resolve；纯 DB 查询无文件 IO。
+#[tauri::command(async)]
+pub fn archive_preview(
+    state: State<'_, AppState>,
+    rule_id: String,
+) -> Result<crate::archive::ArchivePreview, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::archive::prepare_preview(&conn, &rule_id)
+}
+
+/// 执行归档（async）：独立连接跑「逐文件移动 + 短事务落库」（分钟级操作，
+/// 不整段占用主连接 Mutex，CONVENTIONS §6）；进度经 `archive-progress` 事件推送。
+#[tauri::command(async)]
+pub fn archive_execute(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    rule_id: String,
+    confirm: bool,
+) -> Result<crate::archive::ArchiveExecResult, String> {
+    let conn = open_scan_conn(&state)?;
+    let plan = crate::archive::prepare_execute(&conn, &rule_id, confirm)?;
+    let progress = |done: usize, total: usize| {
+        let _ = app.emit(
+            "archive-progress",
+            serde_json::json!({ "done": done, "total": total }),
+        );
+    };
+    Ok(crate::archive::execute_plan(
+        &conn,
+        &plan,
+        Some(&progress),
+        Default::default(),
+    ))
+}
+
+/// 历史列表（sync）：聚合 targets 计数，短锁只读。
+#[tauri::command]
+pub fn archive_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::archive::ArchiveAction>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::archive::history(&conn)
+}
+
+/// 撤销归档（async）：confirm 硬门槛在 core；独立连接逐文件反向移回。
+#[tauri::command(async)]
+pub fn archive_undo(
+    state: State<'_, AppState>,
+    action_id: String,
+    confirm: bool,
+) -> Result<crate::archive::ArchiveUndoResult, String> {
+    let conn = open_scan_conn(&state)?;
+    crate::archive::undo_checked(&conn, &action_id, confirm)
+}
+
+// ---------------------------------------------------------------------------
 // 去重决策与撤销闭环（P1-6，2026-12-04）
 // ---------------------------------------------------------------------------
 

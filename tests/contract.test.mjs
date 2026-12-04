@@ -118,6 +118,13 @@ const PAIRS = [
   ['src/components/XmpPanel.vue', 'XmpStatus', 'XmpStatus'],
   ['src/components/XmpPanel.vue', 'XmpWriteResult', 'XmpWriteResult'],
   ['src/components/XmpPanel.vue', 'XmpImportResult', 'XmpImportResult'],
+  // P2-1 规则归档（CONTRACT §2）
+  ['src/components/ArchivePanel.vue', 'ArchiveRule', 'ArchiveRule'],
+  ['src/components/ArchivePanel.vue', 'ArchivePreviewItem', 'ArchivePreviewItem'],
+  ['src/components/ArchivePanel.vue', 'ArchivePreview', 'ArchivePreview'],
+  ['src/components/ArchivePanel.vue', 'ArchiveExecResult', 'ArchiveExecResult'],
+  ['src/components/ArchivePanel.vue', 'ArchiveUndoResult', 'ArchiveUndoResult'],
+  ['src/components/ArchivePanel.vue', 'ArchiveAction', 'ArchiveAction'],
   // PhotoPage 的 items 是 Photo[]，前端无顶层 interface，由 Rust 侧 list_photos 测试单独钉死
 ];
 

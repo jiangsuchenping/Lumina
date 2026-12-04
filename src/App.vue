@@ -10,6 +10,7 @@ import IndexHealth from "./components/IndexHealth.vue";
 import DuplicateFinder from "./components/DuplicateFinder.vue";
 import FilterPanel from "./components/FilterPanel.vue";
 import XmpPanel from "./components/XmpPanel.vue";
+import ArchivePanel from "./components/ArchivePanel.vue";
 import PhotoGrid from "./components/PhotoGrid.vue";
 import PhotoContextMenu from "./components/PhotoContextMenu.vue";
 import { openPhotoMenu } from "./photoContextMenu";
@@ -277,6 +278,8 @@ async function onDuplicatesChanged() {
 const showFilterPanel = ref(false);
 // P1-8 XMP sidecar 写回面板
 const showXmpPanel = ref(false);
+// P2-1 规则归档面板
+const showArchivePanel = ref(false);
 const filterDraft = ref<FilterDraft | null>(null);
 const filterOptions = ref<FilterOptions | null>(null);
 const filterActive = computed(() => isFilterActive(filterDraft.value));
@@ -1253,6 +1256,16 @@ onBeforeUnmount(() => {
         <span class="chev">›</span>
       </button>
 
+      <!-- P2-1 规则归档入口（默认关闭，面板内二次确认 + 可撤销） -->
+      <button
+        class="index-health-entry"
+        title="按时间/星级/标签规则把照片归档到根目录下的年月分层目录（可撤销，绝不覆盖）"
+        @click="showArchivePanel = true"
+      >
+        <span>规则归档</span>
+        <span class="chev">›</span>
+      </button>
+
       <!-- P0-6 V9：监听状态（T5.1）+ 自动监听开关（T5.2） -->
       <div class="watch-row" :title="watchDegradedTitle">
         <span
@@ -1478,6 +1491,11 @@ onBeforeUnmount(() => {
         v-if="showXmpPanel"
         :photo-count="stats.photos"
         @close="showXmpPanel = false"
+      />
+      <!-- P2-1 规则归档面板：预览/执行/撤销均在面板内二次确认 -->
+      <ArchivePanel
+        v-if="showArchivePanel"
+        @close="showArchivePanel = false"
       />
 
       <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 -->

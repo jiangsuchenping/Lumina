@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P2-1 |
-| 状态 | 草案（2026-12-04 按 brainstorming 定稿，待评审） |
+| 状态 | 已验收（2026-12-04：TASKS 18/18，test-all 15 组 0 失败） |
 | 优先级 | P1（阶段 6 收尾能力） |
 | 依赖 | P1-1（标签）、P1-2（tag core）、P1-6（可见性 SQL）、P0-6（watcher 时序） |
 | 参考 | digiKam / Immich（归档思路，不拷贝代码） |
@@ -73,7 +73,8 @@
 - 条件之间为「且」；`tag_ids` 内部为「或」（与 P1-4 筛选一致）；空条件=不限。
 - 日期按 `substr(taken_at,1,10)` 与 `YYYY-MM-DD` 含两端比较（CONVENTIONS §5.4-4）。
 - 星级 `min_rating`：`photos.rating >= min_rating`；0 或缺省=不限。
-- 只匹配**可见**照片的主文件（复用 P1-6 `photo_visible_where` + `visible_file_path_select`，排除 `dedupe_removed`、`is_missing`、隐藏行）。
+- 只匹配**可见**照片的主文件（复用 P1-6 `photo_visible_where`，排除 `dedupe_removed`、隐藏行）。
+- **不以 `is_missing` 过滤**（2026-12-04 实现期决策）：既有扫描语义下 `mark_missing_files` 在扫描末尾会把根下文件整体标 `is_missing=1`（P0 已知行为，靠启动对账恢复），归档若按它过滤会在「扫描后」出现 0 命中。改为候选集含这些行、由 `move_item` 按磁盘实况处理：src 不存在 → skipped。
 
 ### 5.4 目标路径与执行
 

@@ -1,6 +1,7 @@
 //! Lumina 应用入口：注册 Tauri 命令与共享状态。
 //! 默认不联网、不移动原图；索引库在 app_data_dir，纯衍生可重建。
 
+pub mod archive;
 pub mod clip;
 pub mod commands;
 pub mod db;
@@ -181,6 +182,14 @@ pub fn run() {
             commands::xmp_status,
             commands::xmp_write,
             commands::xmp_import,
+            // 规则归档（P2-1，CONTRACT §1）
+            commands::archive_rule_list,
+            commands::archive_rule_save,
+            commands::archive_rule_delete,
+            commands::archive_preview,
+            commands::archive_execute,
+            commands::archive_history,
+            commands::archive_undo,
             commands::job_stats,
             commands::enqueue_jobs,
             commands::run_jobs,
