@@ -28,12 +28,13 @@ export const photoMenuState = reactive<MenuState>({
   target: null,
 });
 
-/** 打开菜单：按钮固定宽度约 150px，按视口边界收拢，避免右下角溢出。 */
+/** 打开菜单：按钮固定宽度约 150px，按视口边界收拢，避免右下角溢出。
+ *  高度按两行菜单（定位 + 标签）留 96px，否则贴底时第二项被切掉。 */
 export function openPhotoMenu(e: MouseEvent, target: PhotoMenuTarget): void {
   e.preventDefault();
   e.stopPropagation();
   photoMenuState.x = Math.max(4, Math.min(e.clientX, window.innerWidth - 166));
-  photoMenuState.y = Math.max(4, Math.min(e.clientY, window.innerHeight - 52));
+  photoMenuState.y = Math.max(4, Math.min(e.clientY, window.innerHeight - 96));
   photoMenuState.target = target;
   photoMenuState.open = true;
 }

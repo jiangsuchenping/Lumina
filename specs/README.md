@@ -49,6 +49,14 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 
 来源：参考项目差距评估的第一梯队 4 项能力，按「一个可独立验收的能力 = 一个目录」拆成 8 个细小模块。**八个模块已于 2026-12-04 全部实现并验收**（进度与证据见各 `TASKS.md` 完成记录）；编号前缀 G–N 与 P0 的 A–F 隔离，便于 TESTPLAN 对照。
 
+**P1-9 `tag-ui`（2026-12-06 补立）**：P1-2 的 7 个标签命令已实现并验收，但前端始终没有入口（只有 `ArchivePanel.vue` 读了一次 `list_tags` 做下拉），用户无法创建标签、无法给照片打标。本模块补「标签管理面板 + 单张照片打标入口」，验收编号 P1–P7，编号前缀接在 P1-8 之后。
+
+**P1-10 `rating-ui`（2026-12-06 补立）**：`photos.rating` 自 0001 就存在，归档规则的星级下限、XMP 写回、XMP 导入三处都在读它，却**没有任何命令或界面能设置**——评分只能靠 XMP 导入。本模块补「读/写两个命令 + 查看器内点星设置」，验收编号 Q1–Q5；不改 `Photo` / `FilterInput` 契约（网格角标与按星级筛选另立规范）。
+
+**P1-11 `rating-filter`（2026-12-06 补立）**：P1-10 能设星级之后，筛选面板仍不能按星级筛，评分链在「筛选」这一环断开。本模块给 `filter_photos` 加**可选** `minRating`（1–5，`p.rating >= N`，缺省/0 = 不限），并给面板加「星级下限」控件，验收编号 R1–R5。属向后兼容扩展：不传该字段时结果与 P1-4 定稿时逐行一致（有测试钉死）。**2026-12-06 实现收口**：TASKS 12/12，R1–R5 自动化全过（`cargo test --lib` 268 passed、`test:filter` 9 passed、`test:contract` 2 passed、`hardening` 16 passed、`check-specs` 18 目录 0 警告）；真机 TC-R6a～e 留用户。
+
+**P1-12 `rating-badge`（2026-12-06 补立）**：P1-10 能设星、P1-11 能按星筛，但网格卡片上看不出哪张打了几星——三处列表查询（`list_photos` / `list_photos_page` / `filter_photos`）的 item 都只有 7 个键，没有 rating，用户必须逐张点开查看器才知道，筛完也无法核对结果。本模块给 item 加 `rating`（`COALESCE(p.rating,0)`，永不为 null）并在网格缩略图右下角渲染 `★N` 角标，验收编号 S1–S5。属**纯增量契约扩展**：只加键不改既有键名，旧前端忽略多余键不受影响。**2026-12-06 实现收口**：TASKS 12/12，S1–S3 自动化全过（`cargo test --lib` 269 passed、`hardening` 16 passed、`test:rating` 10 passed、`check-specs` 19 目录 0 警告）；真机 TC-S4/S5 留用户。
+
 | 目录 | 功能 | 验收编号 | 依赖 | 对应梯队项 |
 |---|---|---|---|---|
 | [`tag-schema/`](./tag-schema/SPEC.md) | 既有标签表增量迁移 | G1–G6 | 无 | 标签体系 |
@@ -59,6 +67,10 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | [`dedupe-operations/`](./dedupe-operations/SPEC.md) | 文件级/照片级去重与撤销 | L1–L8 | 无 | 去重闭环 |
 | [`dedupe-ui/`](./dedupe-ui/SPEC.md) | 去重前端流程与二次确认 | M1–M6 | P1-6 | 去重闭环 |
 | [`xmp-sidecar/`](./xmp-sidecar/SPEC.md) | XMP sidecar 写回（默认关） | N1–N9 | P1-1、P1-2 | XMP sidecar |
+| [`tag-ui/`](./tag-ui/SPEC.md) | 标签管理面板 + 打标入口 | P1–P7 | P1-2、P1-4 | 标签体系（补前端） |
+| [`rating-ui/`](./rating-ui/SPEC.md) | 照片星级设置（查看器内） | Q1–Q5 | 无 | 评分元数据（补写入） |
+| [`rating-filter/`](./rating-filter/SPEC.md) | 按星级筛选（扩展 filter_photos） | R1–R5 | P1-4、P1-10 | 评分链闭环 |
+| [`rating-badge/`](./rating-badge/SPEC.md) | 网格卡片星级角标（扩展 items） | S1–S5 | P0-4、P1-4、P1-10 | 评分链可见性 |
 
 **2026-12-03 深度评审修订顺序（仅文档）**：P1-6 产品语义 → P1-5 数据/队列模型 → P1-1 既有表迁移 → P1-4 查询契约 → P1-3 算法/状态机 → P1-8 XML/文件安全 → P1-2/P1-7 确认与测试闭环。
 

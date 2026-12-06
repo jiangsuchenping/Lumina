@@ -125,3 +125,13 @@ totalRows = ceil(totalPhotos / columns)
 | 列数在缩放时抖动 | `ResizeObserver` 去抖 100ms |
 | 分页与扫描并发导致 offset 漂移（新增照片插到前面） | 分页以 `taken_at DESC, id DESC` 稳定排序；扫描期间提示"列表将在扫描结束后刷新" |
 | 回滚 | 保留 `list_photos` 旧命令；前端可切回全量渲染（一个开关） |
+
+## 11. 后续扩展记录
+
+**P1-12 `rating-badge`（2026-12-07）**：`list_photos` 与 `list_photos_page` 的 item 新增一个键
+`rating`（整数 0–5，`COALESCE(p.rating, 0)` 归一，未评分 = 0，**不会是 null**），供网格卡片
+在缩略图右下角渲染 `★N` 角标。属**纯增量扩展**：既有 7 个键的名字、类型与语义均不变，
+`PhotoPage` 的 `items` / `total` / `exhausted` 结构不变，排序与分页偏移逻辑不变，
+旧前端忽略多余键即可正常工作。前端 `interface Photo` 把 `rating` 声明为必填 `number`，
+由 `vue-tsc` 保证两处（浏览网格 / 搜索网格）同步。契约细节见
+[`../rating-badge/CONTRACT.md`](../rating-badge/CONTRACT.md)，本规范 A1–A6 的验收结论不受影响。

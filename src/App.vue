@@ -11,6 +11,10 @@ import DuplicateFinder from "./components/DuplicateFinder.vue";
 import FilterPanel from "./components/FilterPanel.vue";
 import XmpPanel from "./components/XmpPanel.vue";
 import ArchivePanel from "./components/ArchivePanel.vue";
+import TagPanel from "./components/TagPanel.vue";
+import TagPicker from "./components/TagPicker.vue";
+import { type TagInfo } from "./tagLogic";
+import { nextRating, ratingBadge, ratingLabel, starStates } from "./ratingLogic";
 import PhotoGrid from "./components/PhotoGrid.vue";
 import PhotoContextMenu from "./components/PhotoContextMenu.vue";
 import { openPhotoMenu } from "./photoContextMenu";
@@ -43,6 +47,8 @@ interface Photo {
   height: number;
   thumbPath: string;
   filePath: string;
+  /** P1-12：0–5，0 = 未评分（后端 COALESCE 归一，永不为 null） */
+  rating: number;
   /** 统一搜索命中的归一化匹配度百分比（榜首 100）；仅搜索结果里存在 */
   score?: number;
 }
@@ -280,6 +286,14 @@ const showFilterPanel = ref(false);
 const showXmpPanel = ref(false);
 // P2-1 规则归档面板
 const showArchivePanel = ref(false);
+// P1-9 标签管理面板 + 打标弹层（photoId + 文件名用于标题）
+const showTagPanel = ref(false);
+const tagPickerPhoto = ref<{ id: string; name: string } | null>(null);
+/** 查看器标签 chips 缓存：photoId → 标签（切换照片按需拉，打标后失效重拉） */
+const viewerTags = ref<Record<string, TagInfo[]>>({});
+// P1-10 星级：当前照片的星级 + 按 photoId 的缓存（切图不重复请求）
+const viewerRating = ref(0);
+const viewerRatingCache = ref<Record<string, number>>({});
 const filterDraft = ref<FilterDraft | null>(null);
 const filterOptions = ref<FilterOptions | null>(null);
 const filterActive = computed(() => isFilterActive(filterDraft.value));
@@ -467,16 +481,7 @@ const USE_VIRTUAL_GRID = true;
 interface YearBucket { year: number; count: number; offset: number; }
 interface YearOffset { offset: number; exists: boolean; }
 
-// P1-2 标签 CRUD（specs/tag-crud/CONTRACT.md §2，键名由 contract.test.mjs 钉死）
-interface TagInfo {
-  id: string;
-  name: string;
-  kind: "manual" | "auto";
-  color: string | null;
-  photoCount: number;
-}
-interface TagChange { changed: number }
-interface DeleteTagResult { removedRelations: number }
+// P1-2 标签类型已迁到 src/tagLogic.ts（P1-9 起唯一来源，contract.test.mjs 从那里读）
 
 // P1-3 主色回填（specs/dominant-color/CONTRACT.md §2，键名由 contract.test.mjs 钉死）
 interface ColorBackfillResult {
@@ -645,6 +650,76 @@ async function onDraftChange(draft: FilterDraft) {
     `[filter] 条件变化 active=${filterActive.value} total=${pageTotal.value}`,
     "filter"
   );
+}
+
+// ===== P1-9 标签管理面板与打标 =====
+/** 打开某张照片的打标弹层（右键菜单 / 查看器「＋ 标签」共用）。 */
+function openTagPicker(photoId: string, name?: string) {
+  const hit = visiblePhotos.value.find((p) => p.id === photoId);
+  tagPickerPhoto.value = { id: photoId, name: name || hit?.name || "照片" };
+}
+
+/** 拉某张照片的标签（查看器 chips 用），有缓存不重复请求。 */
+async function loadViewerTags(photoId: string, force = false) {
+  if (!force && viewerTags.value[photoId]) return;
+  try {
+    const list = await invoke<TagInfo[]>("tags_for_photo", { photoId });
+    viewerTags.value = { ...viewerTags.value, [photoId]: list };
+  } catch {
+    /* 标签拉取失败不影响看图，保持空 chips */
+  }
+}
+
+/** 拉某张照片的星级（缓存优先）。读失败按 0 显示，不打扰浏览。 */
+async function loadViewerRating(photoId: string) {
+  const cached = viewerRatingCache.value[photoId];
+  if (cached !== undefined) {
+    viewerRating.value = cached;
+    return;
+  }
+  try {
+    const r = await invoke<number>("photo_rating", { photoId });
+    viewerRatingCache.value = { ...viewerRatingCache.value, [photoId]: r };
+    // 期间切过照片则不覆盖当前显示
+    if (viewerPhoto.value?.id === photoId) viewerRating.value = r;
+  } catch {
+    if (viewerPhoto.value?.id === photoId) viewerRating.value = 0;
+  }
+}
+
+/**
+ * 点第 star 颗星：乐观更新 + 失败回滚（P1-10 Q4）。
+ * 点当前星级会清零（nextRating 的 toggle 语义）。
+ */
+async function ratePhoto(star: number) {
+  const photo = viewerPhoto.value;
+  if (!photo) return;
+  const before = viewerRating.value;
+  const next = nextRating(before, star);
+  if (next === before) return; // 非法点击，不写库
+  viewerRating.value = next; // 先给反馈
+  try {
+    const r = await invoke<{ photoId: string; rating: number }>("set_photo_rating", {
+      photoId: photo.id,
+      rating: next,
+    });
+    viewerRatingCache.value = { ...viewerRatingCache.value, [photo.id]: r.rating };
+    if (viewerPhoto.value?.id === photo.id) viewerRating.value = r.rating;
+  } catch (e) {
+    viewerRating.value = before; // 回滚，避免「显示成功、库里没写」
+    message.value = `设置星级失败: ${e}`;
+  }
+}
+
+/** 标签数据变化（新建/改名/删除/打标后）：失效缓存 + 重拉筛选选项，让新标签立刻可筛。 */
+async function onTagsChanged() {
+  viewerTags.value = {};
+  try {
+    filterOptions.value = await invoke<FilterOptions>("filter_options");
+  } catch {
+    /* 选项刷新失败不阻塞，下次打开筛选面板会重拉 */
+  }
+  if (viewerPhoto.value) await loadViewerTags(viewerPhoto.value.id, true);
 }
 
 /** 移除单个 chip 条件（App 侧直接改草稿，与面板状态同步靠 initial 重挂载）。 */
@@ -895,6 +970,20 @@ watch(
   },
   { immediate: true },
 );
+/** 查看器标签 chips 与星级：切图时按需拉取（缓存见 viewerTags / viewerRatingCache）。 */
+watch(
+  () => viewerPhoto.value?.id,
+  (id) => {
+    if (id) {
+      void loadViewerTags(id);
+      void loadViewerRating(id);
+    }
+  },
+);
+const viewerTagList = computed(() =>
+  viewerPhoto.value ? viewerTags.value[viewerPhoto.value.id] ?? [] : [],
+);
+
 const viewerIndex = computed(() =>
   viewerPhoto.value ? visiblePhotos.value.findIndex((p) => p.id === viewerPhoto.value!.id) : -1
 );
@@ -1266,6 +1355,16 @@ onBeforeUnmount(() => {
         <span class="chev">›</span>
       </button>
 
+      <!-- P1-9 标签管理入口：新建/改名/删标签；给照片打标走右键菜单或查看器 -->
+      <button
+        class="index-health-entry"
+        title="管理标签（新建/重命名/删除）；给照片打标请右击缩略图"
+        @click="showTagPanel = true"
+      >
+        <span>标签</span>
+        <span class="chev">›</span>
+      </button>
+
       <!-- P0-6 V9：监听状态（T5.1）+ 自动监听开关（T5.2） -->
       <div class="watch-row" :title="watchDegradedTitle">
         <span
@@ -1446,6 +1545,8 @@ onBeforeUnmount(() => {
               <span v-if="photo.score !== undefined" class="score-badge" :class="{ weak: resultOf(photo.id)?.weak }">
                 {{ resultOf(photo.id)?.weak ? "弱相关" : `${photo.score}%` }}<em v-if="resultOf(photo.id)" class="source-tag">{{ resultOf(photo.id)?.sources.join("+") }}</em>
               </span>
+              <!-- P1-12：星级角标（右下角，与右上角的 score-badge 不重叠） -->
+              <span v-if="ratingBadge(photo.rating)" class="rating-badge" aria-hidden="true">{{ ratingBadge(photo.rating) }}</span>
             </div>
             <div class="card-meta">
               <span class="card-name">{{ photo.name || '未命名' }}</span>
@@ -1497,6 +1598,20 @@ onBeforeUnmount(() => {
         v-if="showArchivePanel"
         @close="showArchivePanel = false"
       />
+      <!-- P1-9 标签管理面板：增删改后通知刷新筛选选项与查看器 chips -->
+      <TagPanel
+        v-if="showTagPanel"
+        @close="showTagPanel = false"
+        @changed="onTagsChanged"
+      />
+      <!-- P1-9 打标弹层：右键菜单或查看器「＋ 标签」打开 -->
+      <TagPicker
+        v-if="tagPickerPhoto"
+        :photo-id="tagPickerPhoto.id"
+        :photo-name="tagPickerPhoto.name"
+        @close="tagPickerPhoto = null"
+        @saved="onTagsChanged"
+      />
 
       <!-- P0-6 V9：监听更新轻提示（T5.3），不驱动进度条，只做「刚刚更新 N 张」 -->
       <transition name="watch-toast">
@@ -1535,14 +1650,34 @@ onBeforeUnmount(() => {
         <div class="viewer-caption">
           <span class="viewer-name">{{ viewerPhoto.name }}</span>
           <span class="viewer-meta">{{ formatDate(viewerPhoto.takenAt) }} · {{ viewerPhoto.width }}×{{ viewerPhoto.height }}</span>
-          <span class="viewer-hint">右击图片可打开文件位置</span>
+          <!-- P1-9：当前照片的标签 chips + 打标入口（只改索引，不动原图） -->
+          <span class="viewer-tags">
+            <span v-for="t in viewerTagList" :key="t.id" class="viewer-tag">{{ t.name }}</span>
+            <button
+              class="viewer-tag-add"
+              title="给这张照片打标签"
+              @click.stop="openTagPicker(viewerPhoto!.id, viewerPhoto!.name)"
+            >＋ 标签</button>
+          </span>
+          <!-- P1-10：星级（点当前星清零；只改 photos.rating，不碰原图） -->
+          <span class="viewer-rating" :title="ratingLabel(viewerRating)">
+            <button
+              v-for="(s, i) in starStates(viewerRating)"
+              :key="i"
+              class="star"
+              :class="s"
+              :title="`${i + 1} 星`"
+              @click.stop="ratePhoto(i + 1)"
+            >★</button>
+          </span>
+          <span class="viewer-hint">右击图片可打开文件位置或打标签</span>
         </div>
       </div>
     </main>
     </template>
 
     <!-- 全局照片右键菜单：网格 / 搜索 / 人物相册 / 重复面板 / 查看器共用 -->
-    <PhotoContextMenu @notice="message = $event" />
+    <PhotoContextMenu @notice="message = $event" @tag="openTagPicker" />
   </div>
 </template>
 
@@ -1748,6 +1883,17 @@ body { margin: 0; }
   border-left: 1px solid rgba(255, 255, 255, 0.35);
   font-size: 10px; opacity: 0.85;
 }
+/* P1-12：网格星级角标。纯展示 —— pointer-events:none 保证不拦卡片点击与右键；
+   右下角定位，与右上角的 .score-badge 不重叠。PhotoGrid 复用这份全局样式。 */
+.rating-badge {
+  position: absolute; right: 6px; bottom: 6px;
+  padding: 1px 6px; border-radius: 9px;
+  background: rgba(20, 22, 26, 0.72);
+  color: #f5b301;
+  font-size: 11px; line-height: 1.5;
+  letter-spacing: 0.5px;
+  pointer-events: none; user-select: none;
+}
 .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
 /* 卡片定位改由统一右键菜单提供：无需Hover按钮，也避免遮挡缩略图 */
 .thumb-placeholder { font-size: 12px; color: #aab0bd; }
@@ -1933,4 +2079,35 @@ body { margin: 0; }
 .viewer-name { font-size: 13px; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .viewer-meta { font-size: 11px; color: #9aa0ad; }
 .viewer-hint { font-size: 11px; color: #9aa0ad; }
+/* P1-9 标签 chips：caption 整体 pointer-events:none，按钮单独放开 */
+.viewer-tags {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  justify-content: center; max-width: 80vw; margin-top: 2px;
+}
+.viewer-tag {
+  font-size: 11px; padding: 1px 8px; border-radius: 9px;
+  background: rgba(79, 124, 255, .22); color: #dfe7ff;
+  border: 1px solid rgba(79, 124, 255, .45);
+}
+.viewer-tag-add {
+  pointer-events: auto;
+  font-size: 11px; padding: 1px 9px; border-radius: 9px; cursor: pointer;
+  background: rgba(20, 22, 30, .72); color: #e8eaef;
+  border: 1px solid rgba(255, 255, 255, .28);
+}
+.viewer-tag-add:hover { background: rgba(255, 255, 255, .18); }
+/* P1-10 星级：caption 整体 pointer-events:none，星星单独放开 */
+.viewer-rating {
+  display: flex; align-items: center; gap: 2px; margin-top: 3px;
+  pointer-events: auto;
+}
+.viewer-rating .star {
+  border: 0; background: transparent; padding: 0 1px;
+  font-size: 17px; line-height: 1; cursor: pointer;
+  color: rgba(255, 255, 255, .35);
+  transition: transform .1s, color .1s;
+}
+.viewer-rating .star.on { color: #f5b301; }
+.viewer-rating .star:hover { transform: scale(1.15); }
+.viewer-rating .star.off:hover { color: rgba(255, 255, 255, .7); }
 </style>

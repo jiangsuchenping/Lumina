@@ -52,7 +52,7 @@ pub const CONTRACT_SNAPSHOTS: &[(&str, &[&str])] = &[
     ("DedupeApplyResult", &["actionId", "removed"]),
     ("DedupeUndoResult", &["restored"]),
     ("FilterInput", &[
-        "cameraMake", "cameraModel", "colorBucket", "lensModel", "limit", "offset",
+        "cameraMake", "cameraModel", "colorBucket", "lensModel", "limit", "minRating", "offset",
         "tagIds", "takenFrom", "takenTo", "year",
     ]),
     ("FilterOptions", &["cameras", "colorBuckets", "lenses", "tags", "years"]),
@@ -206,6 +206,7 @@ fn contract_snapshot_filter_types() {
         tag_ids: vec!["t1".into()],
         taken_from: Some("2025-01-01".into()),
         taken_to: None,
+        min_rating: Some(3),
         limit: 200,
         offset: 0,
     });
@@ -412,8 +413,9 @@ fn contract_snapshot_archive_types() {
 
 #[test]
 fn contract_snapshot_list_photos_item_keys() {
-    // Photo 是命令内 serde_json::json! 手写的，前端 interface Photo 有 7 个键。
+    // Photo 是命令内 serde_json::json! 手写的，前端 interface Photo 有 8 个键。
     // 用内存库 + 一条 photos 行驱动真实 list_photos，断言实际返回的键名。
+    // P1-12 起多一个 rating（COALESCE 归一，未评分也是 0 而非 null）。
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     db::run_migrations(&conn).unwrap();
     conn.execute(
@@ -425,9 +427,10 @@ fn contract_snapshot_list_photos_item_keys() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         keys_of(&rows[0]),
-        vec!["filePath", "height", "id", "name", "takenAt", "thumbPath", "width"],
+        vec!["filePath", "height", "id", "name", "rating", "takenAt", "thumbPath", "width"],
         "Photo 键名必须与前端 interface Photo 逐字一致"
     );
+    assert_eq!(rows[0]["rating"].as_i64(), Some(0), "未评分照片的 rating 必须是 0，不能是 null");
 }
 
 // ============ 2. 属性测试：固定种子 PRNG + 边界值 ============

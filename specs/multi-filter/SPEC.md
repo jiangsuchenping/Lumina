@@ -115,3 +115,18 @@
 | 回滚 | 删组件/命令，App.vue 保留无筛选分支 |
 
 **已知限制**：条件间固定 AND；筛选态年份尺禁用；相机/镜头选项来自已索引 metadata，缺失 EXIF 的照片不出现。
+
+---
+
+## 11. 后续扩展记录
+
+**P1-11 `rating-filter`（2026-12-06）**：本模块的 `filter_photos` 入参 `FilterInput` 新增**可选**字段
+`minRating`（1–5，语义 `p.rating >= N`；缺省或 0 = 不限）。属向后兼容扩展：不传该字段时 SQL 与结果
+与本规范定稿时逐行一致（由 `filter_min_rating_absent_matches_baseline` 钉死）。
+契约细节见 [`../rating-filter/CONTRACT.md`](../rating-filter/CONTRACT.md)，本模块的 J1–J7 验收结论不受影响。
+
+**P1-12 `rating-badge`（2026-12-07）**：`filter_photos` 返回的 item 与 `list_photos_page`
+同步新增 `rating` 键（`COALESCE(p.rating,0)`，0–5，未评分为 0），以维持 J5「筛选结果与分页
+结果同构」的约束。属纯增量扩展：既有键、查询条件、`total` / `items` 语义均不变，
+S1 单测直接断言 `filter_photos` 与分页同构。契约细节见
+[`../rating-badge/CONTRACT.md`](../rating-badge/CONTRACT.md)，J1–J7 结论不受影响。

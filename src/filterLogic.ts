@@ -1,4 +1,5 @@
 // P1-4 多维筛选纯逻辑（App.vue / FilterPanel.vue 共用）。
+// P1-11 扩展：新增可选 `minRating`（星级下限 1–5，语义 `p.rating >= N`）。
 // 测试：node --experimental-strip-types tests/filterLogic.test.mjs
 //
 // 这里同时是契约类型 FilterInput / FilterOptions 的 TS 真值来源，
@@ -14,6 +15,8 @@ export interface FilterInput {
   tagIds?: string[];
   takenFrom?: string;
   takenTo?: string;
+  /** P1-11：星级下限 1–5；缺省 = 不限（0 也视为不限，由后端归一）。 */
+  minRating?: number;
   limit: number;
   offset: number;
 }
@@ -37,15 +40,18 @@ export interface FilterDraft {
   tagIds: string[];
   takenFrom?: string;
   takenTo?: string;
+  /** P1-11：星级下限 1–5（面板只产生 1–5，不产生 0）。 */
+  minRating?: number;
 }
 
-/** chips 的 key：固定 7 个条件键 + `tag:<id>`（单标签可单独移除）。 */
+/** chips 的 key：固定 8 个条件键 + `tag:<id>`（单标签可单独移除）。 */
 export type ChipKey =
   | "year"
   | "cameraMake"
   | "cameraModel"
   | "lensModel"
   | "colorBucket"
+  | "minRating"
   | "takenFrom"
   | "takenTo"
   | `tag:${string}`;
@@ -67,10 +73,23 @@ export const BUCKET_ZH: Record<string, string> = {
   monochrome: "黑白",
 };
 
+/** 星级下限上限（与 P1-10 的 MAX_RATING 一致；这里不复用是为了让 filterLogic 零依赖）。 */
+export const MAX_MIN_RATING = 5;
+
 function clean(v: string | undefined): string | undefined {
   if (v === undefined) return undefined;
   const s = v.trim();
   return s === "" ? undefined : s;
+}
+
+/**
+ * 星级下限是否有效：只接受 1..=5 的整数。
+ * 0 / 越界 / 小数 / NaN 一律视为「没设条件」，避免把 0 传给后端后语义歧义
+ * （后端虽然会把 0 归一为不限，但前端不该依赖那层宽容）。
+ */
+function validMinRating(v: number | undefined): number | undefined {
+  if (typeof v !== "number" || !Number.isInteger(v)) return undefined;
+  return v >= 1 && v <= MAX_MIN_RATING ? v : undefined;
 }
 
 /** 空草稿（清空筛选）。 */
@@ -94,6 +113,8 @@ export function buildFilterInput(
   if (lens) out.lensModel = lens;
   const bucket = clean(draft.colorBucket);
   if (bucket) out.colorBucket = bucket;
+  const minRating = validMinRating(draft.minRating);
+  if (minRating !== undefined) out.minRating = minRating;
   const from = clean(draft.takenFrom);
   if (from) out.takenFrom = from;
   const to = clean(draft.takenTo);
@@ -112,6 +133,7 @@ export function isFilterActive(draft: FilterDraft | null | undefined): boolean {
     !!clean(draft.cameraModel) ||
     !!clean(draft.lensModel) ||
     !!clean(draft.colorBucket) ||
+    validMinRating(draft.minRating) !== undefined ||
     !!clean(draft.takenFrom) ||
     !!clean(draft.takenTo) ||
     (draft.tagIds ?? []).length > 0
@@ -133,6 +155,10 @@ export function filterChips(
   if (lens) chips.push({ key: "lensModel", label: `镜头 ${lens}` });
   const bucket = clean(draft.colorBucket);
   if (bucket) chips.push({ key: "colorBucket", label: `色 ${BUCKET_ZH[bucket] ?? bucket}` });
+  const minRating = validMinRating(draft.minRating);
+  if (minRating !== undefined) {
+    chips.push({ key: "minRating", label: `≥${minRating} 星` });
+  }
   for (const id of [...new Set(draft.tagIds ?? [])].sort()) {
     chips.push({ key: `tag:${id}`, label: `标签 ${tagNames[id] ?? id}` });
   }
@@ -166,6 +192,9 @@ export function stripChip(draft: FilterDraft, key: string): FilterDraft {
       break;
     case "colorBucket":
       delete next.colorBucket;
+      break;
+    case "minRating":
+      delete next.minRating;
       break;
     case "takenFrom":
       delete next.takenFrom;

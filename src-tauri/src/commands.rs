@@ -717,6 +717,28 @@ pub fn tags_for_photo(
     crate::tags::tags_for_photo(&c, &photo_id)
 }
 
+// ===== P1-10 照片星级（验收 Q1–Q5）=====
+
+/// 读星级（sync，短锁只读）。无行返回「照片不存在」。
+#[tauri::command]
+pub fn photo_rating(state: State<'_, AppState>, photo_id: String) -> Result<i64, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    crate::rating::get_rating(&c, &photo_id)
+}
+
+/// 写星级（0–5）。只改 `photos.rating` 一列，不碰原图与其他列。
+#[tauri::command(async)]
+pub fn set_photo_rating(
+    state: State<'_, AppState>,
+    photo_id: String,
+    rating: i64,
+) -> Result<crate::rating::RatingResult, String> {
+    let c = state.conn.lock().map_err(|e| e.to_string())?;
+    let rating = crate::rating::set_rating(&c, &photo_id, rating)?;
+    crate::log_debug!("set_rating photo_id={} rating={}", photo_id, rating);
+    Ok(crate::rating::RatingResult { photo_id, rating })
+}
+
 // ===== P1-3 主色提取与回填（验收 I1–I6）=====
 //
 // 回填用独立连接（DESIGN §3.3：不整段持有主连接锁）；取消标志放 AppState，

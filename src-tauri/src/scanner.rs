@@ -418,7 +418,8 @@ pub fn list_photos(conn: &Connection, limit: i64, offset: i64) -> Vec<serde_json
     let mut stmt = match conn.prepare(&format!(
         "SELECT p.id, p.display_name, p.taken_at, p.width, p.height, \
                 (SELECT path FROM thumbnails WHERE photo_id=p.id AND size='medium') AS thumb_path, \
-                {file_path} AS file_path \
+                {file_path} AS file_path, \
+                COALESCE(p.rating, 0) AS rating \
          FROM photos p WHERE {visible} ORDER BY p.taken_at DESC LIMIT ?1 OFFSET ?2",
     )) {
         Ok(s) => s,
@@ -433,6 +434,8 @@ pub fn list_photos(conn: &Connection, limit: i64, offset: i64) -> Vec<serde_json
             "height": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
             "thumbPath": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
             "filePath": r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            // P1-12：SQL 已 COALESCE，这里必为 0..=5（未评分 = 0，不会是 null）
+            "rating": r.get::<_, i64>(7)?,
         }))
     });
     match rows {
@@ -495,7 +498,8 @@ pub fn list_photos_page(
             .prepare(&format!(
                 "SELECT p.id, p.display_name, p.taken_at, p.width, p.height, \
                  (SELECT path FROM thumbnails WHERE photo_id=p.id AND size='medium') AS thumb_path, \
-                 {file_path} AS file_path \
+                 {file_path} AS file_path, \
+                 COALESCE(p.rating, 0) AS rating \
                  FROM photos p WHERE {visible} \
                  ORDER BY p.taken_at DESC, p.id DESC LIMIT ?1 OFFSET ?2",
             ))
@@ -509,6 +513,8 @@ pub fn list_photos_page(
                 "height": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 "thumbPath": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                 "filePath": r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                // P1-12：SQL 已 COALESCE，这里必为 0..=5（未评分 = 0，不会是 null）
+                "rating": r.get::<_, i64>(7)?,
             }))
         });
         match rows {
@@ -1046,5 +1052,66 @@ mod tests {
         db::run_migrations(&conn).unwrap();
         assert!(photo_offset_for_year(&conn, 1000).is_err());
         assert!(photo_offset_for_year(&conn, 3000).is_err());
+    }
+
+    /// P1-12 S1：三处列表查询的 item 都带 `rating`，未评分为 **0 而不是 null**。
+    ///
+    /// 三处查询是手写 JSON、共用同一种 item 形状（P1-4 的 J5 要求 `filter_photos`
+    /// 与 `list_photos_page` 同构），所以必须一条测试把三处都跑一遍——
+    /// 只测一处，漏改的那处会在切视图时静默变成 `★undefined`。
+    #[test]
+    fn rating_present_in_all_list_queries() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        insert_photo(&conn, "p0", "2026-01-01T00:00:00+00:00");
+        insert_photo(&conn, "p3", "2026-01-02T00:00:00+00:00");
+        insert_photo(&conn, "p5", "2026-01-03T00:00:00+00:00");
+        for (id, rating) in [("p0", 0i64), ("p3", 3), ("p5", 5)] {
+            conn.execute("UPDATE photos SET rating=?1 WHERE id=?2", params![rating, id])
+                .unwrap();
+        }
+
+        fn collect(rows: &[serde_json::Value]) -> Vec<(String, i64)> {
+            let mut v: Vec<(String, i64)> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        r["id"].as_str().unwrap().to_string(),
+                        r["rating"].as_i64().unwrap_or_else(|| {
+                            panic!("rating 必须是整数（COALESCE 后不会是 null），实际整行 = {r}")
+                        }),
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        }
+        let expect = vec![
+            ("p0".to_string(), 0i64),
+            ("p3".to_string(), 3),
+            ("p5".to_string(), 5),
+        ];
+
+        let a = list_photos(&conn, 10, 0);
+        assert_eq!(a.len(), 3);
+        assert_eq!(collect(&a), expect, "list_photos 必须带 rating");
+
+        let b = list_photos_page(&conn, 10, 0).unwrap();
+        assert_eq!(collect(&b.items), expect, "list_photos_page 必须带 rating");
+
+        let c = crate::filter::filter_photos_core(
+            &conn,
+            crate::filter::FilterInput {
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            collect(&c.items),
+            expect,
+            "filter_photos 必须与 list_photos_page 同构（J5）"
+        );
     }
 }

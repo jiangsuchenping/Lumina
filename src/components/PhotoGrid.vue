@@ -12,11 +12,14 @@
 import { computed, onMounted, onBeforeUnmount, ref, watch, nextTick } from "vue";
 import { openPhotoMenu } from "../photoContextMenu";
 import { logFrontend } from "../frontendLog";
+import { ratingBadge } from "../ratingLogic";
 
 export interface Photo {
   id: string; name: string; takenAt: string;
   width: number; height: number;
   thumbPath: string; filePath: string;
+  /** P1-12：0–5，0 = 未评分（后端 COALESCE 归一） */
+  rating: number;
   score?: number;
 }
 
@@ -206,6 +209,8 @@ defineExpose({
               <div v-else class="thumb-placeholder">
                 {{ p.width ? `${p.width}×${p.height}` : "暂无缩略图" }}
               </div>
+              <!-- P1-12：星级角标（0 星不渲染；pointer-events:none，不拦卡片点击） -->
+              <span v-if="ratingBadge(p.rating)" class="rating-badge" aria-hidden="true">{{ ratingBadge(p.rating) }}</span>
             </div>
             <div class="card-meta">
               <span class="card-name">{{ p.name || '未命名' }}</span>

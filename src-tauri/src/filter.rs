@@ -34,6 +34,8 @@ pub struct FilterInput {
     pub tag_ids: Vec<String>,
     pub taken_from: Option<String>, // YYYY-MM-DD
     pub taken_to: Option<String>,   // YYYY-MM-DD
+    /// P1-11：星级下限（1..=5，语义 `p.rating >= N`）；缺省或 0 = 不限。
+    pub min_rating: Option<i64>,
     pub limit: i64,
     pub offset: i64,
 }
@@ -132,6 +134,12 @@ fn normalize(mut input: FilterInput) -> Result<FilterInput, String> {
         }
     }
     validate_date_pair(&input.taken_from, &input.taken_to)?;
+    // P1-11：0 与缺省同义（都不限），归一掉让 SQL 分支与结果都更简单
+    input.min_rating = match input.min_rating {
+        Some(0) | None => None,
+        Some(r) if (1..=5).contains(&r) => Some(r),
+        Some(_) => return Err("星级下限只能是 1 到 5".into()),
+    };
     input.limit = input.limit.clamp(1, 500);
     input.offset = input.offset.max(0);
     Ok(input)
@@ -188,6 +196,11 @@ pub fn filter_photos_core(conn: &Connection, input: FilterInput) -> Result<Photo
             vals.push(Value::Text(t.clone()));
         }
     }
+    // P1-11：星级下限（normalize 已把 0 归一为 None，这里只可能是 1..=5）
+    if let Some(r) = input.min_rating {
+        wheres.push("p.rating >= ?".into());
+        vals.push(Value::Integer(r));
+    }
 
     let where_sql = wheres.join(" AND ");
     // LEFT JOIN metadata：1:1（photo_id 是主键），相机条件出现时等价 INNER JOIN。
@@ -209,7 +222,8 @@ pub fn filter_photos_core(conn: &Connection, input: FilterInput) -> Result<Photo
         let sql = format!(
             "SELECT p.id, p.display_name, p.taken_at, p.width, p.height, \
              (SELECT path FROM thumbnails WHERE photo_id=p.id AND size='medium') AS thumb_path, \
-             {file_path} AS file_path \
+             {file_path} AS file_path, \
+             COALESCE(p.rating, 0) AS rating \
              {from_sql} WHERE {where_sql} \
              ORDER BY p.taken_at DESC, p.id DESC LIMIT ? OFFSET ?"
         );
@@ -229,6 +243,8 @@ pub fn filter_photos_core(conn: &Connection, input: FilterInput) -> Result<Photo
                     "height": r.get::<_, Option<i64>>(4)?.unwrap_or(0),
                     "thumbPath": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     "filePath": r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    // P1-12：与 list_photos_page 同构（J5），SQL 已 COALESCE
+                    "rating": r.get::<_, i64>(7)?,
                 }))
             })
             .map_err(|e| format!("筛选失败: {e}"))?;
@@ -470,6 +486,119 @@ mod tests {
             .iter()
             .map(|v| v["id"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// P1-11 造数：p00..p05 依次 0..=5 星；其余照片保持 0（未评分）。
+    /// p29 在 `seed` 里已 `dedupe_removed=1`，不可见。
+    fn seed_ratings(conn: &Connection) {
+        for (i, r) in [0i64, 1, 2, 3, 4, 5].iter().enumerate() {
+            conn.execute(
+                "UPDATE photos SET rating=?1 WHERE id=?2",
+                params![r, format!("p{i:02}")],
+            )
+            .unwrap();
+        }
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// R1：星级下限只保留 >= N 的照片。
+    #[test]
+    fn filter_min_rating_threshold() {
+        let conn = setup();
+        seed_ratings(&conn);
+
+        let p = filter_photos_core(&conn, input(|i| i.min_rating = Some(3))).unwrap();
+        assert_eq!(p.total, 3, "3/4/5 星各 1 张");
+        assert_eq!(sorted(ids(&p)), vec!["p03", "p04", "p05"]);
+
+        let p = filter_photos_core(&conn, input(|i| i.min_rating = Some(5))).unwrap();
+        assert_eq!(sorted(ids(&p)), vec!["p05"]);
+
+        let p = filter_photos_core(&conn, input(|i| i.min_rating = Some(1))).unwrap();
+        assert_eq!(p.total, 5, "1..=5 星共 5 张，0 星（p00 及其余）被排除");
+        assert!(!ids(&p).contains(&"p00".to_string()));
+    }
+
+    /// R2：缺省与 0 都不限，结果与改动前基线逐行一致。
+    #[test]
+    fn filter_min_rating_absent_matches_baseline() {
+        let conn = setup();
+        seed_ratings(&conn);
+
+        let base = filter_photos_core(&conn, input(|_| {})).unwrap();
+        let none = filter_photos_core(&conn, input(|i| i.min_rating = None)).unwrap();
+        let zero = filter_photos_core(&conn, input(|i| i.min_rating = Some(0))).unwrap();
+
+        assert_eq!(base.total, 29, "30 张里 p29 被去重隐藏");
+        assert_eq!(none.total, base.total);
+        assert_eq!(zero.total, base.total, "0 归一为不限");
+        assert_eq!(ids(&none), ids(&base));
+        assert_eq!(ids(&zero), ids(&base));
+    }
+
+    /// R3：越界拒绝且无副作用；无匹配时返回空页而非错误。
+    #[test]
+    fn filter_min_rating_rejects_out_of_range() {
+        let conn = setup();
+        seed_ratings(&conn);
+
+        for bad in [-1i64, 6, 99] {
+            // PhotoPage 未实现 Debug，用 .err() 取错误而不是 unwrap_err()
+            let err = filter_photos_core(&conn, input(|i| i.min_rating = Some(bad)))
+                .err()
+                .expect("越界应报错");
+            assert_eq!(err, "星级下限只能是 1 到 5", "bad={bad}");
+        }
+
+        // 拒绝路径没有留下副作用：合法查询照常
+        let p = filter_photos_core(&conn, input(|i| i.min_rating = Some(4))).unwrap();
+        assert_eq!(p.total, 2);
+
+        // 无匹配 → 空页（不是错误）
+        let p = filter_photos_core(
+            &conn,
+            input(|i| {
+                i.year = Some(2025);
+                i.min_rating = Some(1);
+            }),
+        )
+        .unwrap();
+        assert_eq!(p.total, 0);
+        assert!(p.items.is_empty());
+        assert!(p.exhausted);
+    }
+
+    /// R4：与年份条件 AND 组合（不是 OR）。
+    #[test]
+    fn filter_min_rating_combines_with_other_conditions() {
+        let conn = setup();
+        seed_ratings(&conn);
+
+        // 2024（p00..p14）+ >=4 星 → p04、p05
+        let p = filter_photos_core(
+            &conn,
+            input(|i| {
+                i.year = Some(2024);
+                i.min_rating = Some(4);
+            }),
+        )
+        .unwrap();
+        assert_eq!(sorted(ids(&p)), vec!["p04", "p05"]);
+
+        // 2025 + >=1 星 → 空（2025 的照片都是 0 星）
+        let p = filter_photos_core(
+            &conn,
+            input(|i| {
+                i.year = Some(2025);
+                i.min_rating = Some(2);
+            }),
+        )
+        .unwrap();
+        assert_eq!(p.total, 0);
     }
 
     /// J1：单维 year 正确（2024→15、2025→14，p29 隐藏）。

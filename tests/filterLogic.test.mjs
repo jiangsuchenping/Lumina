@@ -130,3 +130,46 @@ check("stripChip：逐条件移除 + 单标签移除 + 移除后可回到非筛�
   assert.equal(isFilterActive(cur), false);
   assert.deepEqual(filterChips(cur), []);
 });
+
+// ===== P1-11 星级下限（验收 R5）=====
+
+check("TC-R5a buildFilterInput：minRating 只在 1..=5 时写入", () => {
+  assert.equal(buildFilterInput({ ...emptyDraft(), minRating: 3 }, 200, 0).minRating, 3);
+  for (const bad of [0, 6, -1, 2.5, Number.NaN]) {
+    const out = buildFilterInput({ ...emptyDraft(), minRating: bad }, 200, 0);
+    assert.equal(out.minRating, undefined, `minRating=${bad} 不应写入`);
+  }
+});
+
+check("TC-R5b isFilterActive：minRating 计入激活，0/undefined 不计", () => {
+  assert.equal(isFilterActive({ ...emptyDraft(), minRating: 4 }), true);
+  assert.equal(isFilterActive({ ...emptyDraft(), minRating: 0 }), false);
+  assert.equal(isFilterActive({ ...emptyDraft(), minRating: undefined }), false);
+  assert.equal(isFilterActive(emptyDraft()), false);
+});
+
+check("TC-R5c filterChips：星级 chip 文案与位置（颜色之后、标签之前）", () => {
+  const chips = filterChips({ ...emptyDraft(), year: 2024, minRating: 4 });
+  assert.deepEqual(chips.map((c) => c.key), ["year", "minRating"]);
+  assert.equal(chips[1].label, "≥4 星");
+
+  const withColorAndTag = filterChips({
+    ...emptyDraft(),
+    colorBucket: "red",
+    minRating: 2,
+    tagIds: ["tA"],
+  });
+  assert.deepEqual(withColorAndTag.map((c) => c.key), ["colorBucket", "minRating", "tag:tA"]);
+});
+
+check("TC-R5d stripChip：只删星级，其他条件保留，剥光后回到非筛选态", () => {
+  const d = { ...emptyDraft(), year: 2024, minRating: 3, tagIds: ["tA"] };
+  const next = stripChip(d, "minRating");
+  assert.equal(next.minRating, undefined);
+  assert.equal(next.year, 2024);
+  assert.deepEqual(next.tagIds, ["tA"]);
+  assert.equal(d.minRating, 3, "不改原对象");
+
+  const cleared = stripChip(stripChip(stripChip(d, "minRating"), "year"), "tag:tA");
+  assert.equal(isFilterActive(cleared), false);
+});

@@ -22,6 +22,7 @@ pub mod model_registry;
 pub mod ocr;
 pub mod ocr_store;
 pub mod perceptual_hash;
+pub mod rating;
 pub mod scanner;
 pub mod startup;
 pub mod tags;
@@ -129,6 +130,8 @@ pub fn run() {
             commands::tag_photos,
             commands::untag_photos,
             commands::tags_for_photo,
+            commands::photo_rating,
+            commands::set_photo_rating,
             commands::backfill_colors,
             commands::cancel_color_backfill,
             commands::color_report,

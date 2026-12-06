@@ -43,6 +43,14 @@ function onYearChange(e: Event) {
   else delete draft.year;
 }
 
+// P1-11：星级下限控件。点同一颗再点一次 = 取消（回到「不限」）；
+// 点第 N 颗 = 「≥N 星」。draft 是 reactive 对象，赋值/delete 都会触发上面的
+// watch → change → App 侧改即发，不需要额外 emit（DESIGN §3.2）。
+function toggleRating(n: number) {
+  if (draft.minRating === n) delete draft.minRating;
+  else draft.minRating = n;
+}
+
 function clearAll() {
   for (const k of Object.keys(draft)) {
     delete (draft as Record<string, unknown>)[k];
@@ -163,6 +171,22 @@ const bucketZh = BUCKET_ZH;
         </div>
       </div>
 
+      <div class="fp-rating">
+        <div class="fp-tags-title">星级下限</div>
+        <div class="fp-stars">
+          <button
+            v-for="n in 5"
+            :key="n"
+            class="fp-star"
+            :class="{ on: (draft.minRating ?? 0) >= n }"
+            :title="draft.minRating === n ? `${n} 星以上（再点取消）` : `${n} 星以上`"
+            :aria-pressed="draft.minRating === n"
+            @click="toggleRating(n)"
+          >★</button>
+          <span class="fp-star-hint">{{ draft.minRating ? `≥${draft.minRating} 星` : "不限" }}</span>
+        </div>
+      </div>
+
       <div class="fp-tags">
         <div class="fp-tags-title">标签（多选）</div>
         <label
@@ -258,6 +282,38 @@ const bucketZh = BUCKET_ZH;
 .fp-date-row em {
   font-style: normal;
   opacity: 0.6;
+}
+/* P1-11：星级下限控件，视觉与 P1-10 查看器星级一致（金色实心 = 生效） */
+.fp-rating {
+  margin-top: 14px;
+  border-top: 1px solid var(--line, #33363d);
+  padding-top: 10px;
+}
+.fp-stars {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.fp-star {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.28);
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 1px;
+  cursor: pointer;
+  transition: color 0.12s, transform 0.12s;
+}
+.fp-star.on {
+  color: #f5b301;
+}
+.fp-star:hover {
+  transform: scale(1.15);
+}
+.fp-star-hint {
+  margin-left: 8px;
+  font-size: 12px;
+  opacity: 0.7;
 }
 .fp-tags {
   margin-top: 14px;
