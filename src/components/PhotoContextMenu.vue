@@ -97,10 +97,10 @@ onBeforeUnmount(() => {
   z-index: 300;
   min-width: 150px;
   padding: 4px;
-  background: #fff;
-  border: 1px solid #dbe3ef;
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  box-shadow: var(--shadow-pop);
 }
 .photo-ctx-menu button {
   display: block;
@@ -109,13 +109,13 @@ onBeforeUnmount(() => {
   border: 0;
   border-radius: 4px;
   background: transparent;
-  color: #1f2937;
+  color: var(--text);
   font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
 .photo-ctx-menu button:hover {
-  background: #eff6ff;
-  color: #1e40af;
+  background: var(--info-bg);
+  color: var(--info-text);
 }
 </style>

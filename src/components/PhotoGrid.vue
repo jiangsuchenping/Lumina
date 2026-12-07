@@ -276,13 +276,13 @@ defineExpose({
   cursor: default;
 }
 .pg-skel-thumb {
-  background: linear-gradient(90deg, #eceef2 25%, #f4f5f8 37%, #eceef2 63%);
+  background: linear-gradient(90deg, var(--line-soft) 25%, var(--subtle) 37%, var(--line-soft) 63%);
   background-size: 400% 100%;
   animation: pg-shimmer 1.2s ease infinite;
 }
 .skel-line {
   display: block; height: 8px; border-radius: 4px;
-  background: #e6e8ed; margin-top: 6px;
+  background: var(--line); margin-top: 6px;
 }
 .skel-line-sm { width: 60%; height: 7px; }
 @keyframes pg-shimmer {

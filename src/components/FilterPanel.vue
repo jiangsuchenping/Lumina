@@ -215,7 +215,7 @@ const bucketZh = BUCKET_ZH;
 .fp-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -225,11 +225,11 @@ const bucketZh = BUCKET_ZH;
   width: min(680px, 92vw);
   max-height: 86vh;
   overflow: auto;
-  background: var(--panel, #1d1f24);
-  border: 1px solid var(--line, #33363d);
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: 12px;
   padding: 18px 20px;
-  color: var(--text, #e8eaed);
+  color: var(--text);
 }
 .fp-head {
   display: flex;
@@ -267,9 +267,9 @@ const bucketZh = BUCKET_ZH;
 }
 .fp-field select,
 .fp-field input[type="date"] {
-  background: var(--bg, #14161a);
+  background: var(--bg);
   color: inherit;
-  border: 1px solid var(--line, #33363d);
+  border: 1px solid var(--line);
   border-radius: 6px;
   padding: 6px 8px;
   font-size: 13px;
@@ -286,7 +286,7 @@ const bucketZh = BUCKET_ZH;
 /* P1-11：星级下限控件，视觉与 P1-10 查看器星级一致（金色实心 = 生效） */
 .fp-rating {
   margin-top: 14px;
-  border-top: 1px solid var(--line, #33363d);
+  border-top: 1px solid var(--line);
   padding-top: 10px;
 }
 .fp-stars {
@@ -297,7 +297,7 @@ const bucketZh = BUCKET_ZH;
 .fp-star {
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.28);
+  color: var(--faint);
   font-size: 20px;
   line-height: 1;
   padding: 0 1px;
@@ -305,7 +305,7 @@ const bucketZh = BUCKET_ZH;
   transition: color 0.12s, transform 0.12s;
 }
 .fp-star.on {
-  color: #f5b301;
+  color: var(--pill-rating-text);
 }
 .fp-star:hover {
   transform: scale(1.15);
@@ -317,7 +317,7 @@ const bucketZh = BUCKET_ZH;
 }
 .fp-tags {
   margin-top: 14px;
-  border-top: 1px solid var(--line, #33363d);
+  border-top: 1px solid var(--line);
   padding-top: 10px;
 }
 .fp-tags-title {
@@ -350,8 +350,8 @@ const bucketZh = BUCKET_ZH;
 }
 .fp-clear,
 .fp-done {
-  border: 1px solid var(--line, #33363d);
-  background: var(--bg, #14161a);
+  border: 1px solid var(--line);
+  background: var(--bg);
   color: inherit;
   border-radius: 6px;
   padding: 7px 16px;
@@ -359,12 +359,12 @@ const bucketZh = BUCKET_ZH;
   cursor: pointer;
 }
 .fp-clear:hover {
-  border-color: #b45353;
-  color: #ff9c9c;
+  border-color: var(--danger);
+  color: var(--danger-text);
 }
 .fp-done {
-  background: #2f6feb;
-  border-color: #2f6feb;
-  color: #fff;
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--on-solid);
 }
 </style>

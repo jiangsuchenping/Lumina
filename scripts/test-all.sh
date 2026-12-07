@@ -99,7 +99,7 @@ if [ "$ONLY_E2E" -eq 0 ]; then
   fi
 
   head1 "L2-前端纯逻辑 + 契约交叉校验"
-  for task in test:rank test:lru test:logic test:filter test:dedupe test:tag test:rating test:startup-model test:virtual-grid test:failure test:color-backfill test:watch-rescan test:archive test:contract; do
+  for task in test:rank test:lru test:logic test:filter test:dedupe test:tag test:rating test:startup-model test:virtual-grid test:failure test:color-backfill test:watch-rescan test:archive test:contract test:theme; do
     npm run "$task" >/dev/null 2>&1 && ok "$task" || bad "$task 失败"
   done
 fi
@@ -129,6 +129,7 @@ fi
 if [ "$ONLY_E2E" -eq 0 ]; then
   head1 "静态：规范与环境"
   node scripts/check-specs.mjs >/dev/null 2>&1 && ok "check-specs.mjs" || bad "check-specs.mjs 失败"
+  node scripts/check-theme-tokens.mjs >/dev/null 2>&1 && ok "check-theme-tokens.mjs（无裸色值）" || bad "check-theme-tokens.mjs 失败（有组件写回了硬编码色值，npm run test:theme-tokens 看明细）"
   bash scripts/doctor.sh >/dev/null 2>&1 && ok "doctor.sh" || bad "doctor.sh 存在阻塞项（bash scripts/doctor.sh 查看）"
 fi
 

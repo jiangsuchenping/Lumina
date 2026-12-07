@@ -229,7 +229,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
 .tp-mask {
   position: fixed;
   inset: 0;
-  background: rgba(20, 24, 33, 0.45);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -240,11 +240,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   max-height: 84vh;
   display: flex;
   flex-direction: column;
-  background: #fff;
+  background: var(--panel);
   border-radius: 12px;
   padding: 18px 20px 14px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22);
-  color: #1f2430;
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
 }
 .tp-head {
   display: flex;
@@ -260,21 +260,21 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tp-file { font-weight: 400; color: #6b7280; }
+.tp-file { font-weight: 400; color: var(--muted); }
 .tp-close {
-  border: 0; background: transparent; color: #6b7280;
+  border: 0; background: transparent; color: var(--muted);
   font-size: 16px; cursor: pointer; padding: 4px 8px; flex: none;
 }
-.tp-hint { margin: 6px 0 10px; font-size: 12px; color: #8a90a0; line-height: 1.6; }
+.tp-hint { margin: 6px 0 10px; font-size: 12px; color: var(--dim); line-height: 1.6; }
 
 .tp-search {
-  border: 1px solid #d8dce5;
+  border: 1px solid var(--line-strong);
   border-radius: 6px;
   padding: 7px 10px;
   font-size: 13px;
   margin-bottom: 8px;
 }
-.tp-search:focus { outline: none; border-color: #4f7cff; box-shadow: 0 0 0 3px rgba(79, 124, 255, 0.12); }
+.tp-search:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint); }
 
 .tp-list {
   list-style: none;
@@ -292,9 +292,9 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   border-radius: 6px;
   cursor: pointer;
 }
-.tp-item:hover { background: #f6f8fc; }
-.tp-item.on { background: #eef2ff; }
-.tp-item input { accent-color: #4f7cff; cursor: pointer; }
+.tp-item:hover { background: var(--subtle); }
+.tp-item.on { background: var(--accent-soft); }
+.tp-item input { accent-color: var(--accent); cursor: pointer; }
 .tp-name {
   flex: 1;
   min-width: 0;
@@ -308,16 +308,16 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   font-size: 10px;
   border-radius: 8px;
   padding: 1px 7px;
-  background: #eef2ff;
-  color: #3b5bdb;
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
-.tp-kind.auto { background: #eef0f4; color: #7a8192; }
-.tp-count { flex: none; font-size: 11px; color: #8a90a0; min-width: 46px; text-align: right; }
+.tp-kind.auto { background: var(--sunken); color: var(--dim); }
+.tp-count { flex: none; font-size: 11px; color: var(--dim); min-width: 46px; text-align: right; }
 
-.tp-empty { padding: 16px 4px; font-size: 12px; color: #aab0bd; }
-.tp-error { margin: 6px 0 0; font-size: 12px; color: #d9534f; }
+.tp-empty { padding: 16px 4px; font-size: 12px; color: var(--faint); }
+.tp-error { margin: 6px 0 0; font-size: 12px; color: var(--danger); }
 .tp-link {
-  border: 0; background: transparent; color: #4f7cff;
+  border: 0; background: transparent; color: var(--accent);
   font-size: 12px; cursor: pointer; text-decoration: underline; padding: 0 2px;
 }
 
@@ -327,20 +327,20 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown, true));
   gap: 8px;
   margin-top: 12px;
   padding-top: 10px;
-  border-top: 1px solid #f0f1f4;
+  border-top: 1px solid var(--line-soft);
 }
-.tp-diff { flex: 1; font-size: 12px; color: #8a90a0; }
+.tp-diff { flex: 1; font-size: 12px; color: var(--dim); }
 .tp-btn {
-  border: 1px solid #d8dce5;
-  background: #fff;
-  color: #4b5568;
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  color: var(--muted);
   border-radius: 6px;
   padding: 7px 14px;
   font-size: 13px;
   cursor: pointer;
 }
-.tp-btn:hover { background: #f4f5f8; }
+.tp-btn:hover { background: var(--subtle); }
 .tp-btn:disabled { opacity: 0.5; cursor: default; }
-.tp-btn.primary { background: #4f7cff; border-color: #4f7cff; color: #fff; font-weight: 600; }
-.tp-btn.primary:hover { background: #3f6edb; }
+.tp-btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-solid); font-weight: 600; }
+.tp-btn.primary:hover { background: var(--accent-pressed); }
 </style>

@@ -138,55 +138,55 @@ onMounted(loadReport);
 <style scoped>
 .cb-mask {
   position: fixed; inset: 0; z-index: 900;
-  background: rgba(15, 23, 42, 0.35);
+  background: var(--scrim);
   display: flex; justify-content: flex-end;
 }
 .cb-panel {
   width: min(460px, 92vw); height: 100vh;
-  background: #fff; box-shadow: -12px 0 32px rgba(15, 23, 42, 0.18);
+  background: var(--panel); box-shadow: var(--shadow-drawer);
   display: flex; flex-direction: column; overflow-y: auto;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-  color: #1f2328;
+  color: var(--text);
 }
 .cb-head {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 16px 18px 10px; border-bottom: 1px solid #eef0f3;
+  padding: 16px 18px 10px; border-bottom: 1px solid var(--sunken);
 }
 .cb-head h2 { margin: 0; font-size: 16px; }
 .cb-close {
-  border: none; background: transparent; font-size: 16px; color: #6b7280;
+  border: none; background: transparent; font-size: 16px; color: var(--muted);
   cursor: pointer; padding: 4px 8px; border-radius: 6px;
 }
-.cb-close:hover { background: #f3f4f6; color: #1f2328; }
+.cb-close:hover { background: var(--subtle); color: var(--text); }
 .cb-report { padding: 14px 18px; }
 .cb-line { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
-.cb-progress { height: 6px; background: #eef0f3; border-radius: 3px; overflow: hidden; }
-.cb-progress-fill { height: 100%; background: #4f7cff; }
+.cb-progress { height: 6px; background: var(--sunken); border-radius: 3px; overflow: hidden; }
+.cb-progress-fill { height: 100%; background: var(--accent); }
 .cb-buckets {
   margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px;
 }
 .cb-bucket { display: flex; align-items: center; font-size: 12px; }
-.cb-swatch { width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; background: #ccc; }
-.cb-red { background: #e5484d; } .cb-orange { background: #f76b15; }
-.cb-yellow { background: #f5d90a; } .cb-green { background: #30a46c; }
-.cb-cyan { background: #00b8c4; } .cb-blue { background: #3e63dd; }
-.cb-purple { background: #8e4ec6; } .cb-monochrome { background: #8b8d98; }
-.cb-bucket-name { flex: 1; color: #6b7280; }
+.cb-swatch { width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; background: var(--sunken); }
+.cb-red { background: var(--sw-red); } .cb-orange { background: var(--sw-orange); }
+.cb-yellow { background: var(--sw-yellow); } .cb-green { background: var(--sw-green); }
+.cb-cyan { background: var(--sw-cyan); } .cb-blue { background: var(--sw-blue); }
+.cb-purple { background: var(--sw-purple); } .cb-monochrome { background: var(--sw-gray); }
+.cb-bucket-name { flex: 1; color: var(--muted); }
 .cb-bucket-n { font-variant-numeric: tabular-nums; font-weight: 600; }
 .cb-actions {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-  padding: 14px 18px; border-top: 1px solid #eef0f3;
+  padding: 14px 18px; border-top: 1px solid var(--sunken);
 }
 .cb-field { display: flex; align-items: center; gap: 6px; font-size: 13px; }
-.cb-field input { width: 76px; padding: 5px 7px; border: 1px solid #d0d5dd; border-radius: 6px; }
+.cb-field input { width: 76px; padding: 5px 7px; border: 1px solid var(--line-strong); border-radius: 6px; }
 .cb-check { display: flex; align-items: center; gap: 5px; font-size: 13px; }
 .cb-actions button {
-  padding: 6px 12px; border: 1px solid #d0d5dd; background: #fff;
+  padding: 6px 12px; border: 1px solid var(--line-strong); background: var(--panel);
   border-radius: 6px; cursor: pointer; font-size: 13px;
 }
-.cb-actions button:first-of-type { background: #4f7cff; border-color: #4f7cff; color: #fff; }
+.cb-actions button:first-of-type { background: var(--accent); border-color: var(--accent); color: var(--on-solid); }
 .cb-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
 .cb-ok, .cb-error, .cb-muted, .cb-hint { margin: 6px 18px; font-size: 12px; }
-.cb-ok { color: #30a46c; } .cb-error { color: #d92d20; } .cb-muted, .cb-hint { color: #6b7280; }
-.cb-hint { margin-top: auto; padding-top: 10px; border-top: 1px solid #eef0f3; }
+.cb-ok { color: var(--sw-green); } .cb-error { color: var(--danger-text-strong); } .cb-muted, .cb-hint { color: var(--muted); }
+.cb-hint { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--sunken); }
 </style>

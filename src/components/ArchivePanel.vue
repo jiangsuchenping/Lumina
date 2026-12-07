@@ -489,7 +489,7 @@ function tagName(id: string): string {
 .fp-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -499,11 +499,11 @@ function tagName(id: string): string {
   width: min(720px, 94vw);
   max-height: 88vh;
   overflow: auto;
-  background: var(--panel, #1d1f24);
-  border: 1px solid var(--line, #33363d);
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: 12px;
   padding: 18px 20px;
-  color: var(--text, #e8eaed);
+  color: var(--text);
 }
 .fp-head {
   display: flex;
@@ -528,11 +528,11 @@ function tagName(id: string): string {
   opacity: 0.7;
 }
 .ar-section {
-  border: 1px solid var(--line, #33363d);
+  border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px 12px;
   margin-bottom: 10px;
-  background: var(--bg, #14161a);
+  background: var(--bg);
 }
 .ar-row {
   display: flex;
@@ -547,15 +547,15 @@ function tagName(id: string): string {
 .ar-select {
   flex: 1;
   min-width: 160px;
-  background: var(--panel, #1d1f24);
+  background: var(--panel);
   color: inherit;
-  border: 1px solid var(--line, #33363d);
+  border: 1px solid var(--line);
   border-radius: 6px;
   padding: 7px 10px;
 }
 .ar-btn {
-  border: 1px solid var(--line, #33363d);
-  background: var(--panel, #1d1f24);
+  border: 1px solid var(--line);
+  background: var(--panel);
   color: inherit;
   border-radius: 6px;
   padding: 7px 14px;
@@ -567,12 +567,12 @@ function tagName(id: string): string {
   cursor: default;
 }
 .ar-btn.primary {
-  background: #2f6feb;
-  border-color: #2f6feb;
-  color: #fff;
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--on-solid);
 }
 .ar-btn.danger {
-  color: #ff9c9c;
+  color: var(--danger-text);
 }
 .ar-field {
   display: flex;
@@ -587,9 +587,9 @@ function tagName(id: string): string {
 }
 .ar-field input,
 .ar-field select {
-  background: var(--panel, #1d1f24);
+  background: var(--panel);
   color: inherit;
-  border: 1px solid var(--line, #33363d);
+  border: 1px solid var(--line);
   border-radius: 6px;
   padding: 7px 10px;
   font-size: 13px;
@@ -607,8 +607,8 @@ function tagName(id: string): string {
   margin-top: 4px;
 }
 .ar-tag {
-  border: 1px solid var(--line, #33363d);
-  background: var(--panel, #1d1f24);
+  border: 1px solid var(--line);
+  background: var(--panel);
   color: inherit;
   border-radius: 999px;
   padding: 4px 12px;
@@ -616,9 +616,9 @@ function tagName(id: string): string {
   cursor: pointer;
 }
 .ar-tag.on {
-  background: #2f6feb;
-  border-color: #2f6feb;
-  color: #fff;
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--on-solid);
 }
 .ar-muted {
   font-size: 12px;
@@ -627,7 +627,7 @@ function tagName(id: string): string {
 .ar-progress {
   margin: 8px 0 0;
   font-size: 13px;
-  color: #7ec8ff;
+  color: var(--info-text);
 }
 .ar-table-wrap {
   margin-top: 8px;
@@ -641,7 +641,7 @@ function tagName(id: string): string {
 }
 .ar-table th,
 .ar-table td {
-  border-bottom: 1px solid var(--line, #33363d);
+  border-bottom: 1px solid var(--line);
   text-align: left;
   padding: 5px 6px;
 }
@@ -657,7 +657,7 @@ function tagName(id: string): string {
   align-items: center;
   gap: 10px;
   padding: 6px 0;
-  border-bottom: 1px solid var(--line, #33363d);
+  border-bottom: 1px solid var(--line);
   font-size: 13px;
 }
 .ar-action-main {
@@ -669,28 +669,28 @@ function tagName(id: string): string {
 }
 .ar-done {
   font-size: 12px;
-  color: #7ee2a8;
+  color: var(--ok);
 }
 .ar-result {
   margin: 6px 0 0;
   font-size: 13px;
-  color: #7ee2a8;
+  color: var(--ok);
 }
 .ar-error {
   margin: 6px 0 0;
   font-size: 13px;
-  color: #ff9c9c;
+  color: var(--danger-text);
 }
 .fp-foot {
   display: flex;
   justify-content: flex-end;
   margin-top: 14px;
-  border-top: 1px solid var(--line, #33363d);
+  border-top: 1px solid var(--line);
   padding-top: 12px;
 }
 .fp-done {
-  border: 1px solid var(--line, #33363d);
-  background: var(--bg, #14161a);
+  border: 1px solid var(--line);
+  background: var(--bg);
   color: inherit;
   border-radius: 6px;
   padding: 7px 16px;

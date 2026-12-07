@@ -226,7 +226,7 @@ async function onConfirm() {
 .fp-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.45);
+  background: var(--scrim);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -236,11 +236,11 @@ async function onConfirm() {
   width: min(560px, 92vw);
   max-height: 86vh;
   overflow: auto;
-  background: var(--panel, #1d1f24);
-  border: 1px solid var(--line, #33363d);
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: 12px;
   padding: 18px 20px;
-  color: var(--text, #e8eaed);
+  color: var(--text);
 }
 .fp-head {
   display: flex;
@@ -270,9 +270,9 @@ async function onConfirm() {
   flex-direction: column;
   gap: 6px;
   padding: 10px 12px;
-  border: 1px solid var(--line, #33363d);
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--bg, #14161a);
+  background: var(--bg);
 }
 .xmp-toggle {
   display: inline-flex;
@@ -292,12 +292,12 @@ async function onConfirm() {
   opacity: 0.75;
 }
 .xmp-meta b {
-  color: var(--text, #e8eaed);
+  color: var(--text);
 }
 .xmp-off {
   margin: 6px 0 0;
   font-size: 12px;
-  color: #d9a441;
+  color: var(--warn);
 }
 .xmp-actions {
   display: flex;
@@ -305,8 +305,8 @@ async function onConfirm() {
   margin-top: 14px;
 }
 .xmp-btn {
-  border: 1px solid var(--line, #33363d);
-  background: var(--bg, #14161a);
+  border: 1px solid var(--line);
+  background: var(--bg);
   color: inherit;
   border-radius: 6px;
   padding: 8px 16px;
@@ -318,12 +318,12 @@ async function onConfirm() {
   cursor: default;
 }
 .xmp-btn.primary {
-  background: #2f6feb;
-  border-color: #2f6feb;
-  color: #fff;
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--on-solid);
 }
 .xmp-btn.primary:disabled {
-  background: #2f6feb;
+  background: var(--accent-strong);
 }
 .xmp-scope {
   margin: 8px 0 0;
@@ -333,24 +333,24 @@ async function onConfirm() {
 .xmp-result {
   margin: 10px 0 0;
   font-size: 13px;
-  color: #7ee2a8;
+  color: var(--ok);
 }
 .xmp-error {
   margin: 10px 0 0;
   font-size: 13px;
-  color: #ff9c9c;
+  color: var(--danger-text);
 }
 .fp-foot {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
   margin-top: 16px;
-  border-top: 1px solid var(--line, #33363d);
+  border-top: 1px solid var(--line);
   padding-top: 12px;
 }
 .fp-done {
-  border: 1px solid var(--line, #33363d);
-  background: var(--bg, #14161a);
+  border: 1px solid var(--line);
+  background: var(--bg);
   color: inherit;
   border-radius: 6px;
   padding: 7px 16px;

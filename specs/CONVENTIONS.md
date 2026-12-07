@@ -212,7 +212,8 @@ P1 扩展规范与 P0 共用本契约层：命名、错误、事件、连接并�
 | 主界面逻辑 | 暂留 `src/App.vue`（已较大，新增逻辑优先拆组件） |
 | 纯函数 | 抽到 `src/*.ts` 并可单测（先例：`src/searchRank.ts`） |
 | 样式 | 组件内 `<style scoped>`；全局变量在 `App.vue` 的 `:root` |
-| 主题 | 亮色主题，正文 `#1f2328`，次要 `#6b7280`，边框 `#e5e7eb`，强调 `#2563eb` |
+| 主题 | 亮/深双主题，**全部色值走 token**：亮色定义在 `App.vue` 的 `:root`，深色在 `:root[data-theme="dark"]`，组件里禁止出现 `#hex` / `rgb()` 字面量（`npm run test:theme-tokens` 拦截）。token 分四类：随主题变的表面/描边/文字（`--bg --panel --panel-raised --sunken --subtle --line --line-soft --line-strong --text --muted --dim --faint`）、语义色（`--accent* --info* --ok* --warn* --danger* --violet-text`）、固定深色层（照片角标 `--pill-*`、查看器舞台 `--stage-*`、`--toast-bg`、`--wash-*` 白色叠加）、数据语义色卡（`--sw-*`，照片色彩标签）。新色值先加 token 再使用；亮色基线仍为正文 `#1f2328`、次要 `#6b7280`、边框 `#e5e7eb`、强调 `#2563eb` |
+| 主题切换 | 用户显式选择，存 `localStorage` 的 `lumina.theme`，**不跟随系统**；纯逻辑在 `src/themeLogic.ts`（`npm run test:theme`），`main.ts` 挂载前贴 `data-theme`（深色偏好下首个内容帧即深色，实测约 79ms），`getCurrentWindow().setTheme()` 同步原生标题栏（需 `capabilities/default.json` 里的 `core:window:allow-set-theme`，缺权限会静默失败） |
 | 大列表 | DOM 节点 ≤ 300（P0-4 红线），禁止 `v-for` 渲染全量 |
 | 调用后端 | 统一 `invoke`，错误必须 `try/catch` 并转成用户可读文案，不得只 `console.error` |
 

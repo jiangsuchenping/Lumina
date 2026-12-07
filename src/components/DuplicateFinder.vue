@@ -592,130 +592,130 @@ onBeforeUnmount(() => {
 <style scoped>
 .df-mask {
   position: fixed; inset: 0; z-index: 90;
-  background: rgba(15, 23, 42, 0.45);
+  background: var(--scrim);
   display: flex; align-items: center; justify-content: center;
 }
 .df-panel {
   width: min(820px, 92vw); max-height: 88vh; overflow: hidden;
   display: flex; flex-direction: column;
-  background: #fff; border-radius: 10px; box-shadow: 0 18px 50px rgba(0,0,0,.25);
+  background: var(--panel); border-radius: 10px; box-shadow: var(--shadow-xl);
 }
 .df-head {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 14px 20px; border-bottom: 1px solid #e8ecf3;
+  padding: 14px 20px; border-bottom: 1px solid var(--line);
 }
-.df-head h2 { margin: 0; font-size: 16px; color: #1f2937; }
+.df-head h2 { margin: 0; font-size: 16px; color: var(--text); }
 .df-close {
   border: none; background: transparent; cursor: pointer;
-  font-size: 16px; color: #64748b; padding: 4px 8px;
+  font-size: 16px; color: var(--muted); padding: 4px 8px;
 }
-.df-close:hover { color: #0f172a; }
+.df-close:hover { color: var(--text); }
 .df-tabs { display: flex; gap: 8px; padding: 10px 20px 0; }
 .df-tabs button {
-  border: 1px solid #dbe3ef; background: #f8fafc; color: #475569;
+  border: 1px solid var(--line); background: var(--subtle); color: var(--muted);
   border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px;
 }
-.df-tabs button.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+.df-tabs button.active { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--on-solid); }
 .df-toolbar {
   display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-  padding: 12px 20px; font-size: 12px; color: #475569;
+  padding: 12px 20px; font-size: 12px; color: var(--muted);
 }
 .df-toolbar label { display: flex; align-items: center; gap: 8px; }
 .df-toolbar input[type=range] { width: 160px; }
 .df-toolbar button {
-  border: 1px solid #bfdbfe; background: #eff6ff; color: #1e40af;
+  border: 1px solid var(--info-line-strong); background: var(--info-bg); color: var(--info-text);
   border-radius: 4px; padding: 4px 10px; cursor: pointer; font-size: 12px;
 }
 .df-toolbar button:disabled { opacity: .5; cursor: default; }
 .df-body { flex: 1; overflow: auto; padding: 4px 20px 16px; }
-.df-hint, .df-error, .df-empty { font-size: 13px; color: #64748b; }
-.df-error { color: #dc2626; }
-.df-ok { font-size: 13px; color: #15803d; }
+.df-hint, .df-error, .df-empty { font-size: 13px; color: var(--muted); }
+.df-error { color: var(--danger-text-strong); }
+.df-ok { font-size: 13px; color: var(--ok-text); }
 .df-groups { display: flex; flex-direction: column; gap: 10px; }
 .df-group {
-  border: 1px solid #e8ecf3; border-radius: 8px; padding: 10px 12px;
-  background: #fbfcfe;
+  border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+  background: var(--panel-raised);
 }
-.df-group-head { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #1f2937; flex-wrap: wrap; }
-.df-hint-inline { font-size: 11px; color: #94a3b8; }
+.df-group-head { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--text); flex-wrap: wrap; }
+.df-hint-inline { font-size: 11px; color: var(--dim); }
 .df-hist-key { margin: 6px 0 0; word-break: break-all; }
-.df-done { font-size: 11px; color: #15803d; margin-left: auto; }
+.df-done { font-size: 11px; color: var(--ok-text); margin-left: auto; }
 /* P1-7：隐藏/撤销按钮（未选保留项时 disabled） */
 .df-apply {
-  margin-left: auto; border: 1px solid #fecaca; background: #fef2f2;
-  color: #b91c1c; border-radius: 4px; padding: 4px 12px;
+  margin-left: auto; border: 1px solid var(--danger-line); background: var(--danger-bg);
+  color: var(--danger-text-strong); border-radius: 4px; padding: 4px 12px;
   cursor: pointer; font-size: 12px;
 }
-.df-apply:hover:not(:disabled) { background: #fee2e2; }
+.df-apply:hover:not(:disabled) { background: var(--danger-bg-strong); }
 .df-apply:disabled { opacity: .45; cursor: default; }
 /* 并排缩略图：组内每个副本/匹配图一张，点开看原图、右击定位文件 */
 .df-thumbs { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .df-tile {
-  width: 118px; border: 1px solid #e2e8f0; border-radius: 6px;
-  overflow: hidden; background: #fff; text-align: center;
+  width: 118px; border: 1px solid var(--line); border-radius: 6px;
+  overflow: hidden; background: var(--panel); text-align: center;
 }
 /* P1-7：保留单选（M2——exact 绑 fileId、similar 绑 photoId） */
 .df-pick {
   display: flex; align-items: center; justify-content: center; gap: 4px;
-  font-size: 11px; color: #475569; padding: 3px 0 2px; cursor: pointer;
-  border-bottom: 1px solid #eef2f7; background: #f8fafc;
+  font-size: 11px; color: var(--muted); padding: 3px 0 2px; cursor: pointer;
+  border-bottom: 1px solid var(--sunken); background: var(--subtle);
 }
 .df-pick input { margin: 0; cursor: pointer; }
 .df-tile-img {
   width: 100%; height: 88px; object-fit: cover; display: block;
-  cursor: zoom-in; background: #eef2f7;
+  cursor: zoom-in; background: var(--sunken);
 }
-.df-tile-img:hover { outline: 2px solid #2563eb; outline-offset: -2px; }
-.df-tile-empty { height: 88px; line-height: 88px; font-size: 11px; color: #94a3b8; background: #eef2f7; }
+.df-tile-img:hover { outline: 2px solid var(--accent-strong); outline-offset: -2px; }
+.df-tile-empty { height: 88px; line-height: 88px; font-size: 11px; color: var(--dim); background: var(--sunken); }
 .df-tile-label {
-  display: block; padding: 3px 0; font-size: 11px; color: #475569;
-  border-top: 1px solid #eef2f7; white-space: nowrap;
+  display: block; padding: 3px 0; font-size: 11px; color: var(--muted);
+  border-top: 1px solid var(--sunken); white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
 /* 双层分页（SPEC §5.4：每页 20 组、组内 50 文件，DOM ≤300） */
 .df-pager, .df-subpager {
   display: flex; align-items: center; justify-content: center; gap: 12px;
-  margin-top: 10px; font-size: 12px; color: #64748b;
+  margin-top: 10px; font-size: 12px; color: var(--muted);
 }
 .df-subpager { margin-top: 6px; justify-content: flex-end; }
 .df-pager button, .df-subpager button {
-  border: 1px solid #dbe3ef; background: #f8fafc; color: #475569;
+  border: 1px solid var(--line); background: var(--subtle); color: var(--muted);
   border-radius: 4px; padding: 3px 10px; cursor: pointer; font-size: 12px;
 }
 .df-pager button:disabled, .df-subpager button:disabled { opacity: .45; cursor: default; }
-.df-hist { background: #fff; }
+.df-hist { background: var(--panel); }
 /* 原图对比灯箱 */
 .df-lightbox {
   position: fixed; inset: 0; z-index: 120;
-  background: rgba(10, 12, 18, 0.94);
+  background: var(--stage-bg);
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 12px;
 }
 .df-lb-close {
   position: absolute; top: 16px; right: 20px;
-  border: none; background: transparent; color: #e8eaef;
+  border: none; background: transparent; color: var(--stage-text);
   font-size: 20px; cursor: pointer;
 }
-.df-lb-title { color: #e8eaef; font-size: 13px; }
+.df-lb-title { color: var(--stage-text); font-size: 13px; }
 .df-lb-img {
   max-width: 88vw; max-height: 78vh; object-fit: contain;
   border-radius: 4px; cursor: zoom-out;
 }
 .df-lb-bar { display: flex; gap: 10px; align-items: center; }
-.df-lb-hint { color: #9aa0ad; font-size: 11px; }
+.df-lb-hint { color: var(--stage-dim); font-size: 11px; }
 .df-lb-bar button {
-  border: 1px solid rgba(255,255,255,.28); border-radius: 5px;
-  background: rgba(255,255,255,.10); color: #fff;
+  border: 1px solid var(--wash-28); border-radius: 5px;
+  background: var(--wash-10); color: var(--on-solid);
   padding: 5px 14px; font-size: 12px; cursor: pointer;
 }
-.df-lb-bar button:hover { background: rgba(255,255,255,.2); }
+.df-lb-bar button:hover { background: var(--wash-20); }
 .df-badge {
   display: inline-block; padding: 1px 8px; border-radius: 999px;
-  background: #fef3c7; color: #92400e; font-size: 11px;
+  background: var(--warn-bg-strong); color: var(--warn-text-strong); font-size: 11px;
 }
-.df-dist { color: #2563eb; margin-right: 6px; }
+.df-dist { color: var(--accent-strong); margin-right: 6px; }
 .df-foot {
-  margin: 0; padding: 10px 20px; border-top: 1px solid #e8ecf3;
-  font-size: 11px; color: #94a3b8;
+  margin: 0; padding: 10px 20px; border-top: 1px solid var(--line);
+  font-size: 11px; color: var(--dim);
 }
 </style>

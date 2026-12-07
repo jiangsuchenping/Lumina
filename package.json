@@ -21,6 +21,8 @@
     "test:watch-rescan": "node --experimental-strip-types --test tests/watchRescanLogic.test.mjs",
     "test:archive": "node --experimental-strip-types tests/archiveLogic.test.mjs",
     "test:contract": "node --experimental-strip-types tests/contract.test.mjs",
+    "test:theme": "node --experimental-strip-types --test tests/themeLogic.test.mjs",
+    "test:theme-tokens": "node scripts/check-theme-tokens.mjs",
     "test:all": "bash scripts/test-all.sh",
     "perf:report": "python scripts/perf-report.py",
     "tauri": "tauri"
