@@ -146,9 +146,9 @@ P0-2 起，原始错误串保留原文，另算一个 `errorKind` 供 UI 分组�
 |---|---|---|---|
 | `0004` | P0-1 | `idx_jobs_active`（部分唯一索引） | 已占用（2026-12-02 落地，`SCHEMA_VERSION=4`） |
 | `0005` | P0-6 | `idx_files_path_mtime` | 已占用（2026-12-03 占位空迁移，`SCHEMA_VERSION=5`） |
-| `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加列与索引 | 已登记（草案，未落地） |
-| `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
-| `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + 移除标记 | 已登记（草案，未落地） |
+| `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加列与索引 | 已占用（2026-12-03 落地，`SCHEMA_VERSION=6`） |
+| `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=7`） |
+| `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + 移除标记 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=8`） |
 | `0009` | P1-8 | `photos.xmp_synced_at` | 已占用（2026-12-04 落地，`SCHEMA_VERSION=9`） |
 | `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=10`） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 里登记 | — |

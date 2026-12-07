@@ -38,7 +38,7 @@
 | [`index-diagnostics-and-rebuild/`](./index-diagnostics-and-rebuild/SPEC.md) | 索引诊断 + 手动重建 | E1–E6 | 无（可选展示 P0-2 的失败） | 阶段 5 |
 | [`file-watcher-incremental-index/`](./file-watcher-incremental-index/SPEC.md) | 文件监听 + 自动增量索引 | F1–F9 | P0-1 | 阶段 1 延伸 |
 
-**实现状态（2026-12-03）**：P0-1 = **实现中**（代码与自动化验收完成；T5.4 暂停/继续已于 2026-12-03 补齐，契约 v1.1，TASKS 25/27；真机 A2/A3/A4/A5 + T2.3 待执行）；P0-2 = **实现中**（代码与自动化验收完成，真机 B2/B6 待执行，执行前不改「已验收」）；P0-3 = **实现中**（代码与自动化验收完成，真机 C1–C6 待执行，执行前不改「已验收」）；P0-4 = **实现中**（代码与自动化验收完成：后端分页/年份 3 命令 + 单测、`lruCache.ts` + 单测、`PhotoGrid.vue` 行级虚拟化、App.vue 分页/LRU/模式切换/年份尺；真机 D1–D6 待执行，执行前不改「已验收」）；P0-5 = **已开工**（U1–U7 自动化收口：SPEC 修订 + `index_report.rs` 只读聚合 + `storage_usage` + 只读聚合单测 + `delete_ocr_docs_by_engine` 按引擎删除往返 + 缩略图检查补生成 + `rebuild_index`/`export_index_report` 重建导出 + 前端诊断面板 `IndexHealth.vue`/侧栏入口 + 10 自动化用例 + 四条 DoD，TASKS 19/21；剩真机 TC-E1/E2/E3/E5/E6（留用户）与 T6.3 SPEC 翻「已验收」）；P0-6 = **已开工**（V1–V8 收口：V1 `mark_missing_files` 前缀误伤修复（目录前缀逐字符精确比较 + 下一字符须为分隔符）+ 兄弟/通配两单测；V2 迁移 0005 占位（EXPLAIN 判定 `idx_files_path_mtime` 当前无需建，仅注册 `SCHEMA_VERSION=5`）；V3 `watcher.rs` 事件归一化纯函数 `normalize`（DESIGN §3.1 逐行映射，不接 notify）+ 16 单测；V4 防抖合并器 `Debouncer`（`push`/`tick`、`ScanDir` 清空整批、deadline 不延长，不依赖线程）+ 4 单测；V5 接 `notify` 的 `WatchHandle`/worker/`flush`/`watch-progress`（`mark_one_missing` 新增、`index_one` 改 `pub(crate)`、`thumb_dir` 防自触发、`catch_unwind` 恢复）+ 3 单测；V6 降级与风暴保护（UNC→`PollWatcher`、30s 离线恢复、`StormGuard` 风暴暂停）+ 3 单测；V7 5 命令/`AppState.watch`/启动自启 + 幂等单测；V8 与 P0-1 打通入队（Embed/Ocr + Face 门控 `face_enabled`）+ 门控单测；V9 前端监听 UI（侧栏 `.watch-row` 状态栏「监听中 · N 个目录」/「监听已暂停」+ 降级黄标 hover 看路径、`.watch-toggle`「自动监听目录变化」接 `watch_set_autostart`、`listen("watch-progress")` 3s 轻提示且仅停在顶部时才刷新第一页；`npm run build` 过）；V10 验收（TESTPLAN §2.1 的 12 条自动化用例全过 + 四条 DoD 全绿：`cargo test --lib` 172 passed、`cargo check --lib` 0 源码 warning、`npm run build` ✓、`test:rank` 12 + `test:lru` 4；SPEC 补「已知限制」4 条），TASKS 24/26；剩真机 TC-F1/F2/F3/F4/F6/F7/F9（留用户）与 T6.3 翻「已验收」，见 `.workbuddy-ai/RESUME.md` 续跑手册）。
+**实现状态（2026-12-03 立，2026-12-07 更新真机口径）**：P0 六模块代码与自动化验收**全部完成**，真机用例经 P1-13～P1-16「真机减负」后缩为轻量复核（C 组→窗口/进程/画面、D 组→DOM/内存/耗时/画面、B 组→B6+DOM、A 组→5 项），**执行入口统一为 [`../docs/真机验收操作手册.md`](../docs/真机验收操作手册.md) 4 批次**，不再逐份翻 TESTPLAN；P0-1 = **实现中**（TASKS 25/27，剩 T2.3 + T6.4 真机）；P0-2 = **实现中**（15/17，剩 T5.1/T5.2 真机）；P0-3 = **实现中**（17/18，剩 T7.1 真机复核）；P0-4 = **实现中**（17/19，剩 T3.4 + T6.3）；P0-5 = **实现中**（19/21，剩 T6.1 真机 + T6.3）；P0-6 = **实现中**（24/26，TC-F1/F2/F4 已由 `watch_e2e` 自动化实测，剩 F3/F6/F7/F9 真机 + T6.3）。各模块详细进度与证据见 STATUS.md 已完成表及对应 `TASKS.md` 完成记录。
 
 **建议实现顺序**：P0-1 → P0-3 → P0-2 → P0-4 → P0-5 → P0-6。
 P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 stale running 与并发 BUSY）；P0-4 无依赖，可并行插队。
@@ -117,9 +117,9 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | `0001`–`0003` | — | 已存在（init / scan_excludes / face_quality_rejected） | 已上线 |
 | `0004` | P0-1 | `idx_jobs_active`（部分唯一索引） | 已占用（2026-12-02 落地） |
 | `0005` | P0-6 | `idx_files_path_mtime`（**占位空迁移**：EXPLAIN 判定当前无需建索引，仅注册 `SCHEMA_VERSION=5`；建表语句注释保留） | 已占用（2026-12-03 V2 落地占位） |
-| `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加 `color` / `created_at` 与索引 | 已登记（草案，未落地） |
-| `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已登记（草案，未落地） |
-| `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + files/photos 移除标记 | 已登记（草案，未落地） |
+| `0006` | P1-1 | 既有 `tags` / `photo_tags` 增量加 `color` / `created_at` 与索引 | 已占用（2026-12-03 落地，`SCHEMA_VERSION=6`） |
+| `0007` | P1-3 | `photos.dominant_color/color_bucket/color_version` + 回填状态表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=7`） |
+| `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + files/photos 移除标记 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=8`） |
 | `0009` | P1-8 | `photos.xmp_synced_at`（sidecar 同步状态） | 已占用（2026-12-04 落地，`SCHEMA_VERSION=9`） |
 | `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=10`） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 登记 | — |
