@@ -186,8 +186,9 @@ fn b5_dismiss_is_reversible() {
     eprintln!("[P1-15-B5] failed=0 cancelled=2 requeued embed=2 ocr=2 face=0");
 }
 
-/// P1-16 / TC-A3：runner 三次耗尽后 failed 不会被自动认领；只有**显式** enqueue_missing
-/// 才会为没有产物的照片新建 pending（与 P1-15「忽略可逆」是同一口径）。
+/// P1-16 / TC-A3：runner 三次耗尽后 failed 不会被自动认领；只有**显式**补队
+/// （`enqueue_missing_reviving`，对应前端「补充入队」/重建）才会为没有产物的照片新建
+/// pending（与 P1-15「忽略可逆」是同一口径）。
 #[test]
 fn a3_failed_stays_failed_until_explicit_retry() {
     let conn = fresh_conn();
@@ -209,9 +210,15 @@ fn a3_failed_stays_failed_until_explicit_retry() {
         jobs::claim_next(&conn, jobs::JobKind::Embed).unwrap().is_none(),
         "runner 不得自动复活 failed 任务"
     );
+    // 2026-12-07 死循环修复：自动补队同样不得复活耗尽的照片（否则 runner 低水位补水永动）。
+    assert_eq!(
+        jobs::enqueue_missing(&conn, jobs::JobKind::Embed).unwrap(),
+        0,
+        "自动补队必须把耗尽的照片挡在门外"
+    );
 
     // 显式补队：原 failed 行保持不变，另建一条 pending。
-    assert_eq!(jobs::enqueue_missing(&conn, jobs::JobKind::Embed).unwrap(), 1);
+    assert_eq!(jobs::enqueue_missing_reviving(&conn, jobs::JobKind::Embed).unwrap(), 1);
     let original_after: (String, i64) = conn
         .query_row(
             "SELECT status, attempts FROM jobs WHERE id='ja3'",

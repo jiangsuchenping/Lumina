@@ -4,7 +4,9 @@
 //! 出问题后也没有任何现场可查。本模块提供开发阶段默认开启的 DEBUG 级文件日志：
 //!
 //! - 位置：`<app_data_dir>/logs/lumina-YYYY-MM-DD.log`（与数据库同目录，按天分文件）；
+//!   单文件写满后滚动到 `lumina-YYYY-MM-DD.N.log`；
 //! - 级别：`LUMINA_LOG_LEVEL=debug|info|warn|error`，**缺省 debug**（开发阶段优先留证据）；
+//! - 单文件上限：`LUMINA_LOG_MAX_BYTES`，缺省 32MB；
 //! - 同时打 stderr：`LUMINA_LOG_STDERR=1`（从终端启动时方便实时看）；
 //! - 每条写完立刻 flush —— 进程被强杀 / 崩溃时现场不丢（P0-3 真机用例就靠这个）。
 //!
@@ -52,9 +54,17 @@ struct LogState {
     dir: PathBuf,
     file: std::fs::File,
     date: String,
+    /// 当前分片序号：0 = `lumina-DATE.log`，>0 = `lumina-DATE.N.log`。
+    seq: u32,
+    max_bytes: u64,
     level: Level,
     stderr: bool,
 }
+
+/// 单个日志文件字节上限，写满即滚动到下一个分片。
+/// 真机曾因入队死循环一天写出 80MB / 35 万行 ERROR——不设上限等于把系统盘交给一个 bug。
+/// 用 `LUMINA_LOG_MAX_BYTES` 可覆盖（排障需要更多现场时调大）。
+const DEFAULT_MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 
 static STATE: Mutex<Option<LogState>> = Mutex::new(None);
 
@@ -63,8 +73,13 @@ fn state_lock() -> std::sync::MutexGuard<'static, Option<LogState>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn open_file(dir: &Path, date: &str) -> Result<std::fs::File, String> {
-    let path = dir.join(format!("lumina-{}.log", date));
+fn open_file(dir: &Path, date: &str, seq: u32) -> Result<std::fs::File, String> {
+    let name = if seq == 0 {
+        format!("lumina-{}.log", date)
+    } else {
+        format!("lumina-{}.{}.log", date, seq)
+    };
+    let path = dir.join(name);
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -81,17 +96,24 @@ pub fn init(data_dir: &Path) {
     let stderr = std::env::var("LUMINA_LOG_STDERR")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let max_bytes = std::env::var("LUMINA_LOG_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_LOG_BYTES);
 
     let dir = data_dir.join("logs");
     let built = std::fs::create_dir_all(&dir)
         .map_err(|e| format!("创建日志目录 {} 失败: {}", dir.display(), e))
         .and_then(|_| {
             let date = Local::now().format("%Y-%m-%d").to_string();
-            let file = open_file(&dir, &date)?;
+            let file = open_file(&dir, &date, 0)?;
             Ok(LogState {
                 dir,
                 file,
                 date,
+                seq: 0,
+                max_bytes,
                 level,
                 stderr,
             })
@@ -126,9 +148,10 @@ pub fn log(level: Level, target: &str, line: u32, msg: &str) {
     let now = Local::now();
     let date = now.format("%Y-%m-%d").to_string();
     if date != state.date {
-        if let Ok(file) = open_file(&state.dir, &date) {
+        if let Ok(file) = open_file(&state.dir, &date, 0) {
             state.file = file;
             state.date = date.clone();
+            state.seq = 0;
         }
     }
 
@@ -144,6 +167,15 @@ pub fn log(level: Level, target: &str, line: u32, msg: &str) {
     let _ = state.file.flush(); // 强杀/崩溃前落盘
     if state.stderr {
         eprint!("{}", rendered);
+    }
+
+    // 写满即换分片，避免单个文件无上限膨胀；换不上就继续写原文件（日志不能拖垮业务）。
+    if state.file.metadata().map(|m| m.len() > state.max_bytes).unwrap_or(false) {
+        let next = state.seq.saturating_add(1);
+        if let Ok(file) = open_file(&state.dir, &state.date, next) {
+            state.file = file;
+            state.seq = next;
+        }
     }
 }
 
@@ -272,9 +304,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 写满即滚动：`LUMINA_LOG_MAX_BYTES` 生效，分片按 `.N` 递增且互不覆盖。
+    /// 这条上限是给「死循环刷 ERROR」兜底的——真机一天写过 80MB。
     #[test]
-    fn duration_macro_writes_parseable_perf_line() {
+    fn rotation_splits_oversized_log_into_segments() {
         let _guard = GLOBAL_STATE_TEST.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("lumina-rot-test-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("LUMINA_LOG_MAX_BYTES", "200");
+        init(&dir);
+        for i in 0..12 {
+            log_info!("滚动分片验证 {}", i);
+        }
+        *state_lock() = None;
+        std::env::remove_var("LUMINA_LOG_MAX_BYTES");
+
+        let logs = dir.join("logs");
+        let date = Local::now().format("%Y-%m-%d").to_string();
+        let prefix = format!("lumina-{}", date);
+        let segs: Vec<String> = std::fs::read_dir(&logs)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .filter(|n| n.starts_with(&prefix))
+            .collect();
+        assert!(segs.len() >= 2, "应至少滚出 2 个分片，实际 {:?}", segs);
+        assert!(
+            segs.contains(&format!("{}.log", prefix)),
+            "首片文件名必须不变（现有脚本按它找日志）: {:?}",
+            segs
+        );
+        assert!(
+            segs.iter().any(|n| n.ends_with(".1.log")),
+            "应出现 .1 分片: {:?}",
+            segs
+        );
+        for n in &segs {
+            let size = std::fs::metadata(logs.join(n)).unwrap().len();
+            assert!(size <= 400, "{} 远超阈值，说明没在写前检查: {}B", n, size);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_macro_writes_parseable_perf_line() {        let _guard = GLOBAL_STATE_TEST.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("lumina-perf-test-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
         init(&dir);

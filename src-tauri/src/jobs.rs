@@ -194,14 +194,37 @@ fn truncate_error(s: &str, max_bytes: usize) -> &str {
 // 入队
 // ---------------------------------------------------------------------------
 
-/// 按"缺什么补什么"入队；已存在活跃任务的照片跳过。返回新增条数。
+/// 按"缺什么补什么"入队（**自动路径专用**）；已存在活跃任务的照片跳过。返回新增条数。
 /// 分批 INSERT...SELECT，不把结果集读进内存。
+///
+/// `status='failed' AND attempts >= MAX_ATTEMPTS` 是**终止条件**，缺了它这套谓词会死循环：
+/// 文件永久缺失/图片损坏 → 任务永远失败 → 上一批转 failed 后不再算活跃 → 下一轮又插一条。
+/// 真机实测：3 个已删除的 `.crdownload` 刷出 12 万行垃圾任务（见 STATUS.md 2026-12-07）。
+/// runner 队列排空时会回调本函数补一批（commands.rs 的低水位补水），补不到才退出线程。
+/// 范式对齐 `enqueue_face_batch`（注释里记的是同一个坑）与 `dominant_color::next_item`。
+///
+/// 用户显式触发的补队走 [`enqueue_missing_reviving`]，别在这里放开闸门。
 pub fn enqueue_missing(conn: &Connection, kind: JobKind) -> Result<usize, String> {
+    enqueue_impl(conn, kind, false)
+}
+
+/// 显式补队（面板/命令由人触发）：允许为已放弃的照片另起一条 pending，原 `failed`
+/// 行与 `error_msg` 保持不变（P1-16 TC-A3、P1-15 SPEC §10 的定稿口径）。
+///
+/// ⚠️ 自动路径（runner 低水位补水、watcher 对账、旧命令的补队循环）必须用
+/// [`enqueue_missing`]。这两条路径的区别就是本次死循环的成因：`enqueue_missing`
+/// 被 runner 当成"补水"反复调用，却带着"显式补队"的语义。
+pub fn enqueue_missing_reviving(conn: &Connection, kind: JobKind) -> Result<usize, String> {
+    enqueue_impl(conn, kind, true)
+}
+
+fn enqueue_impl(conn: &Connection, kind: JobKind, revive_failed: bool) -> Result<usize, String> {
     let mut total = 0usize;
     loop {
         let n = match kind {
-            JobKind::Embed => enqueue_embed_batch(conn)?,
-            JobKind::Ocr => enqueue_ocr_batch(conn)?,
+            JobKind::Embed => enqueue_embed_batch(conn, revive_failed)?,
+            JobKind::Ocr => enqueue_ocr_batch(conn, revive_failed)?,
+            // 人脸的"存在过任务即不再自动入队"是 P0-1 红线，显式补队也不放开。
             JobKind::Face => enqueue_face_batch(conn)?,
             // P1-5（K1b）：补漏任务绝不自动补齐——只允许手动 run_face_backfill 入队，
             // 否则启动/增量对账会静默触发补漏（设计红线）。
@@ -215,7 +238,9 @@ pub fn enqueue_missing(conn: &Connection, kind: JobKind) -> Result<usize, String
     Ok(total)
 }
 
-fn enqueue_embed_batch(conn: &Connection) -> Result<usize, String> {
+/// `?4=1` 时为显式补队，闸门短路放行；`?4=0` 时跳过已放弃（failed 且 attempts 达上限）的照片。
+/// 用同一条静态 SQL 而不是拼字符串，是为了让两条路径的参数序号保持一致。
+fn enqueue_embed_batch(conn: &Connection, revive_failed: bool) -> Result<usize, String> {
     let now = now_iso();
     retry(|| {
         conn.execute(
@@ -227,13 +252,16 @@ fn enqueue_embed_batch(conn: &Connection) -> Result<usize, String> {
                AND NOT EXISTS (SELECT 1 FROM jobs j
                                WHERE j.kind='embed' AND j.photo_id=p.id
                                  AND j.status IN ('pending','running'))
+               AND (?4 = 1 OR NOT EXISTS (SELECT 1 FROM jobs j2
+                                          WHERE j2.kind='embed' AND j2.photo_id=p.id
+                                            AND j2.status='failed' AND j2.attempts >= ?5))
              LIMIT ?3",
-            params![now, CLIP_MODEL_VERSION, BATCH_SIZE as i64],
+            params![now, CLIP_MODEL_VERSION, BATCH_SIZE as i64, revive_failed as i64, MAX_ATTEMPTS],
         )
     })
 }
 
-fn enqueue_ocr_batch(conn: &Connection) -> Result<usize, String> {
+fn enqueue_ocr_batch(conn: &Connection, revive_failed: bool) -> Result<usize, String> {
     let now = now_iso();
     retry(|| {
         conn.execute(
@@ -245,8 +273,11 @@ fn enqueue_ocr_batch(conn: &Connection) -> Result<usize, String> {
                AND NOT EXISTS (SELECT 1 FROM jobs j
                                WHERE j.kind='ocr' AND j.photo_id=p.id
                                  AND j.status IN ('pending','running'))
+               AND (?4 = 1 OR NOT EXISTS (SELECT 1 FROM jobs j2
+                                          WHERE j2.kind='ocr' AND j2.photo_id=p.id
+                                            AND j2.status='failed' AND j2.attempts >= ?5))
              LIMIT ?3",
-            params![now, OCR_ENGINE_VERSION, BATCH_SIZE as i64],
+            params![now, OCR_ENGINE_VERSION, BATCH_SIZE as i64, revive_failed as i64, MAX_ATTEMPTS],
         )
     })
 }
@@ -507,6 +538,20 @@ pub fn cancel_pending(conn: &Connection, kind: JobKind) -> Result<usize, String>
     })
 }
 
+/// 文件重新出现时解除入队闸门（由 scanner::index_one 调用）。
+/// 只把 `attempts` 清零、保留 failed 行与 `error_msg` 作为历史——
+/// 活跃唯一索引允许 failed 与 pending 并存，下一轮 `enqueue_missing` 会另插一条新任务。
+/// 不做这件事的话，损坏一次就永久不再索引，违反红线 2（索引必须能从原图重建）。
+pub fn reset_abandoned_jobs(conn: &Connection, photo_id: &str) -> Result<usize, String> {
+    retry(|| {
+        conn.execute(
+            "UPDATE jobs SET attempts = 0
+             WHERE photo_id = ?1 AND status='failed' AND attempts >= ?2",
+            params![photo_id, MAX_ATTEMPTS],
+        )
+    })
+}
+
 /// 批量重试失败项：重置 attempts / priority，回到 pending。
 /// `kind=None` = 全部类型（P0-2 契约 `retry_failed_jobs(kind?)`）。
 pub fn retry_failed(conn: &Connection, kind: Option<JobKind>) -> Result<usize, String> {
@@ -643,6 +688,149 @@ mod tests {
         // 先结束任务，再重新入队（done 行不占唯一约束）
         conn.execute("UPDATE jobs SET status='done'", []).unwrap();
         assert_eq!(enqueue_missing(&conn, JobKind::Embed).unwrap(), 1, "done 行应允许重新入队");
+    }
+
+    /// 回归：真机曾因此死循环刷出 11.8 万行垃圾任务（3 个已删除的 .crdownload）。
+    /// 任务重试到上限转 failed 后，照片仍然"缺向量"，若入队谓词只看活跃任务就会无限重插，
+    /// runner 的低水位补水也就永远补得到 → 线程不退出。
+    #[test]
+    fn enqueue_does_not_resurrect_giveup_photo() {
+        for kind in ["embed", "ocr"] {
+            let conn = setup_db();
+            add_photos(&conn, 1);
+            assert_eq!(enqueue_missing(&conn, JobKind::parse(kind).unwrap()).unwrap(), 1);
+            conn.execute(
+                "UPDATE jobs SET status='failed', attempts=?1",
+                params![MAX_ATTEMPTS],
+            )
+            .unwrap();
+            for _ in 0..3 {
+                assert_eq!(
+                    enqueue_missing(&conn, JobKind::parse(kind).unwrap()).unwrap(),
+                    0,
+                    "{kind} 已达重试上限的照片不得再自动入队"
+                );
+            }
+        }
+    }
+
+    /// 显式补队（P1-16 TC-A3 口径）：同一个照片，自动路径给 0、显式路径给 1，
+    /// 且原 failed 行保持不变（只新增一条 pending），再点一次显式补队 inserted=0。
+    #[test]
+    fn explicit_enqueue_revives_but_keeps_history() {
+        let conn = setup_db();
+        add_photos(&conn, 1);
+        enqueue_missing(&conn, JobKind::Embed).unwrap();
+        conn.execute(
+            "UPDATE jobs SET status='failed', attempts=?1, error_msg='boom'",
+            params![MAX_ATTEMPTS],
+        )
+        .unwrap();
+        assert_eq!(enqueue_missing(&conn, JobKind::Embed).unwrap(), 0);
+
+        assert_eq!(enqueue_missing_reviving(&conn, JobKind::Embed).unwrap(), 1);
+        let rows: Vec<(String, i64)> = conn
+            .prepare("SELECT status, attempts FROM jobs WHERE kind='embed' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("failed".into(), MAX_ATTEMPTS), ("pending".into(), 0)]);
+        // 已存在活跃任务 → 幂等，不会重复插
+        assert_eq!(enqueue_missing_reviving(&conn, JobKind::Embed).unwrap(), 0);
+    }
+
+    #[test]
+    fn enqueue_skips_photo_still_retryable() {
+        // 未达上限的 failed（历史脏数据 / 旧版本遗留）仍应被补上，闸门不能一刀切
+        let conn = setup_db();
+        add_photos(&conn, 1);
+        enqueue_missing(&conn, JobKind::Embed).unwrap();
+        conn.execute("UPDATE jobs SET status='failed', attempts=1", [])
+            .unwrap();
+        assert_eq!(enqueue_missing(&conn, JobKind::Embed).unwrap(), 1);
+    }
+
+    /// SPEC §10「忽略可逆」不能被终止性修复顺手改掉，但忽略也不该把死循环放回来：
+    /// 复活只换来再跑 3 次，然后又停回 failed 被闸门兜住。
+    #[test]
+    fn dismiss_is_reversible_but_still_terminates() {
+        let conn = setup_db();
+        add_photos(&conn, 1);
+        enqueue_missing(&conn, JobKind::Embed).unwrap();
+        conn.execute(
+            "UPDATE jobs SET status='failed', attempts=?1",
+            params![MAX_ATTEMPTS],
+        )
+        .unwrap();
+        assert_eq!(dismiss_failed(&conn, Some(JobKind::Embed)).unwrap(), 1);
+        assert_eq!(
+            enqueue_missing(&conn, JobKind::Embed).unwrap(),
+            1,
+            "SPEC §10：忽略是可逆的，下一轮对账要能把它补回来"
+        );
+
+        let id: String = conn
+            .query_row("SELECT id FROM jobs WHERE status='pending'", [], |r| r.get(0))
+            .unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            conn.execute("UPDATE jobs SET status='running' WHERE id=?1", params![&id])
+                .unwrap();
+            settle(&conn, &id, Err("打开失败".to_string())).unwrap();
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                enqueue_missing(&conn, JobKind::Embed).unwrap(),
+                0,
+                "复活一轮之后必须重新收敛，不能回到无限增长"
+            );
+        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind='embed'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2,
+            "一次忽略只多出一条任务行"
+        );
+    }
+
+    /// 「取消队列」（attempts=0 的 pending→cancelled）只是暂停，后续仍要能自动补。
+    #[test]
+    fn cancel_pending_still_allows_requeue() {
+        let conn = setup_db();
+        add_photos(&conn, 1);
+        enqueue_missing(&conn, JobKind::Embed).unwrap();
+        assert_eq!(cancel_pending(&conn, JobKind::Embed).unwrap(), 1);
+        assert_eq!(enqueue_missing(&conn, JobKind::Embed).unwrap(), 1);
+    }
+
+    /// 文件重新出现 → 闸门解除，照片回到可索引状态。
+    #[test]
+    fn reset_abandoned_jobs_reenables_enqueue() {
+        let conn = setup_db();
+        add_photos(&conn, 1);
+        enqueue_missing(&conn, JobKind::Embed).unwrap();
+        conn.execute(
+            "UPDATE jobs SET status='failed', attempts=?1, error_msg='boom'",
+            params![MAX_ATTEMPTS],
+        )
+        .unwrap();
+        assert_eq!(enqueue_missing(&conn, JobKind::Embed).unwrap(), 0);
+
+        assert_eq!(reset_abandoned_jobs(&conn, "p0").unwrap(), 1);
+        assert_eq!(
+            conn.query_row("SELECT status, error_msg FROM jobs WHERE photo_id='p0'", [], |r| {
+                Ok((r.get::<_, String>(0).unwrap(), r.get::<_, String>(1).unwrap()))
+            })
+            .unwrap(),
+            ("failed".to_string(), "boom".to_string()),
+            "只清 attempts，failed 行与错误原文要留作历史"
+        );
+        assert_eq!(enqueue_missing(&conn, JobKind::Embed).unwrap(), 1);
     }
 
     #[test]

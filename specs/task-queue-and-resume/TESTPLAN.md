@@ -53,7 +53,9 @@
 | TC-A3-real | A3 | 手工 | 真实库那 2 张「假扩展名」文件（`金价下跌原因及市场分析.jpeg` 实为 PNG、`4.png` 实为 JPEG）**若已修复则用新造的坏图** | 1) 放一张内容为随机字节的 `.jpg` 2) 入队并跑 3) 观察 `attempts` 与 `status` | 第 3 次后 `status='failed'`、`attempts=3`；日志中该文件只出现 3 次失败，**不再自动重试** | ✅ 三次耗尽 / failed 不被 runner 复活 / 显式 enqueue 可补队 / 随机字节 `.jpg` 归类：`failure_e2e`（A3 两条 + B1）；真实日志 3 次计数留真机 |
 | TC-A1-ui | A1 | 手工（入口已变更） | 索引已完成的库 | 1) 通过 `runQueueKind('embed')` 入口连续触发两次（**当前 UI 无「开始索引」按钮，索引全自动**） 2) 看 `job_stats.total` | 第二次 `inserted=0`，`total` 不变；命令层幂等已由 [`P1-16`](../queue-automation/TESTPLAN.md) 单测覆盖 | ✅ 命令层幂等返回形状：`commands::tests::enqueue_jobs_command_is_idempotent`；实际入口 UI 反馈留真机 |
 
-> **A3 口径澄清（P1-16）**：「不再自动重试」指 **runner 的 attempts 上限**——三次失败后任务停在 `failed`，`claim_next` 不再认领；它**不是**「用户显式补队也不生效」。后者与 P1-15 的「忽略可逆」一致：`enqueue_missing` 会为没有产物的照片新建 `pending`，原 `failed` 行保持不变。详见 [`../queue-automation/DESIGN.md`](../queue-automation/DESIGN.md) §3.4。
+> **A3 口径澄清（P1-16）**：「不再自动重试」指 **runner 的 attempts 上限**——三次失败后任务停在 `failed`，`claim_next` 不再认领；它**不是**「用户显式补队也不生效」。后者与 P1-15 的「忽略可逆」一致：`enqueue_missing_reviving` 会为没有产物的照片新建 `pending`，原 `failed` 行保持不变。详见 [`../queue-automation/DESIGN.md`](../queue-automation/DESIGN.md) §3.4。
+>
+> **2026-12-07 补充（入队死循环修复）**：本条口径原本无法同时成立——「显式补队能复活 failed」与「自动补水不得复活 failed」共用同一个 `enqueue_missing`，真机因此刷出 12 万行垃圾任务。现按调用方拆分：自动路径（runner 低水位补水、watcher 对账、旧命令排空循环）用带闸门的 `enqueue_missing`，人触发的「补充入队」/「重建索引」用 `enqueue_missing_reviving`。**两份定稿口径均未改动**，只是各归其位；文件重新出现时 `scanner::index_one` / `reconcile_missing_files` 会调 `jobs::reset_abandoned_jobs` 清零 `attempts` 解除闸门（红线 2：索引必须能从原图重建）。
 
 ---
 

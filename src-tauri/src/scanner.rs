@@ -137,7 +137,7 @@ pub fn scan_root_with_excludes<'a>(
     (added, skipped, errors)
 }
 
-/// 判断单文件是否变化并入库。返回 Ok(true)=新增/更新, Ok(false)=未变化跳过。
+/// 判断单文件是否变化并入库。返回 Ok(true)=新增/更新, Ok(false)=未变化/非图片跳过。
 ///
 /// `pub(crate)`：文件监听（P0-6 `watcher::flush`）复用同一份入库逻辑，**不复制**。
 pub(crate) fn index_one(
@@ -150,6 +150,31 @@ pub(crate) fn index_one(
     let path_str = path.to_string_lossy().to_string();
     let mtime = mtime_iso(path)?;
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len() as i64;
+
+    // 白名单收口在这里：scan_root 的 walk 循环已经挡过一道，但 watcher 的 Upsert
+    // 分支是直接调本函数（notify 事件不带目录遍历），漏挡会让浏览器下载中的
+    // `.crdownload`/`.part` 也建成照片，且文件消失后留下永远失败的索引任务。
+    if !is_image(path) {
+        return Ok(false);
+    }
+
+    // 此前标记缺失、现在又读得到 = 文件回来了（下载完成/网盘重新同步/从回收站还原）。
+    // 必须解除入队闸门，否则这张照片从此不再被索引（红线 2：索引要能从原图重建）。
+    let back_again: Option<String> = conn
+        .query_row(
+            "SELECT photo_id FROM files WHERE path=?1 AND is_missing=1",
+            params![path_str],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(lost) = back_again {
+        match crate::jobs::reset_abandoned_jobs(conn, &lost) {
+            Ok(n) if n > 0 => crate::log_info!("[scan] {} 重新出现，解除 {} 个已放弃任务", path_str, n),
+            Ok(_) => {}
+            Err(e) => crate::log_warn!("[scan] 解除已放弃任务失败 {}: {}", path_str, e),
+        }
+    }
 
     // 快速路径：path + mtime + size 未变 → 跳过（避免重复算 SHA256）
     let unchanged: Option<i64> = conn
@@ -400,11 +425,31 @@ pub(crate) fn reconcile_missing_files(conn: &Connection) -> (usize, usize) {
         if !std::path::Path::new(&path).exists() {
             continue;
         }
+        let photo_id: Option<String> = conn
+            .query_row(
+                "SELECT photo_id FROM files WHERE path=?1 AND is_missing=1",
+                params![path],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
         match conn.execute(
             "UPDATE files SET is_missing=0 WHERE path=?1 AND is_missing=1",
             params![path],
         ) {
-            Ok(n) => cleared += n,
+            Ok(0) => {}
+            Ok(n) => {
+                cleared += n;
+                // 顺带解除入队闸门：应用在关闭期间文件回来的话不会有 watcher 事件，
+                // 这里是最可靠的兜底点；不解除的话这张照片从此不再被索引。
+                if let Some(pid) = photo_id {
+                    match crate::jobs::reset_abandoned_jobs(conn, &pid) {
+                        Ok(0) => {}
+                        Ok(k) => crate::log_info!("[reconcile] {} 已回来，解除 {} 个已放弃任务", path, k),
+                        Err(e) => crate::log_warn!("[reconcile] 解除已放弃任务失败 {}: {}", path, e),
+                    }
+                }
+            }
             Err(e) => crate::log_warn!("[reconcile] 恢复 {} 失败: {}", path, e),
         }
     }
@@ -709,6 +754,79 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lumina-scan-test-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// 回归：`index_one` 必须自带扩展名白名单。`scan_root` 的 walk 循环虽然挡过一道，
+    /// 但 watcher 的 Upsert 分支是直接调本函数（notify 事件不带目录遍历）——真机因此把
+    /// 浏览器下载中的 `未确认 NNN.crdownload` 建成照片，文件消失后又刷出 11.8 万条失败任务。
+    #[test]
+    fn index_one_rejects_non_image_extension() {
+        let dir = fixture_dir();
+        let thumb_dir = dir.join("thumbs");
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+
+        let partial = dir.join("未确认 495873.crdownload");
+        std::fs::write(&partial, b"partial-download-bytes").unwrap();
+        assert!(!is_image(&partial), "白名单不该放行 .crdownload");
+        assert!(
+            !index_one(&conn, &partial, &thumb_dir, &RustThumbnailer).unwrap(),
+            "非图片应静默跳过（Ok(false)），不得报错"
+        );
+
+        let real = dir.join("ok.png");
+        DynamicImage::new_rgb8(40, 30).save(&real).unwrap();
+        assert!(index_one(&conn, &real, &thumb_dir, &RustThumbnailer).unwrap());
+
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 1, "只应入库那张 PNG");
+        let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(files, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 文件重新出现（下载完成 / 网盘回同步）→ 解除入队闸门，否则这张照片从此不再被索引。
+    #[test]
+    fn index_one_lifts_giveup_mark_when_file_returns() {
+        let dir = fixture_dir();
+        let thumb_dir = dir.join("thumbs");
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+
+        let img = dir.join("back.png");
+        DynamicImage::new_rgb8(50, 40).save(&img).unwrap();
+        assert!(index_one(&conn, &img, &thumb_dir, &RustThumbnailer).unwrap());
+        let photo: String = conn
+            .query_row("SELECT id FROM photos LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+
+        // 模拟：文件一度消失（标记缺失），embed 重试到上限进了 failed
+        crate::scanner::mark_one_missing(&conn, &img);
+        conn.execute(
+            "INSERT INTO jobs (id,kind,photo_id,status,attempts,error_msg,created_at)
+             VALUES ('j1','embed',?1,'failed',3,'打开失败','t')",
+            params![photo],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::jobs::enqueue_missing(&conn, crate::jobs::JobKind::Embed).unwrap(),
+            0,
+            "已放弃的照片不再自动入队"
+        );
+
+        // 文件回来：同 mtime/size 走的是快路径，闸门也必须被解除
+        assert!(!index_one(&conn, &img, &thumb_dir, &RustThumbnailer).unwrap());
+        assert_eq!(
+            conn.query_row("SELECT is_missing FROM files WHERE path=?1", params![img.to_string_lossy().to_string()], |r| r.get::<_, i64>(0)).unwrap(),
+            0,
+            "文件回来应撤销缺失标记"
+        );
+        assert_eq!(
+            crate::jobs::enqueue_missing(&conn, crate::jobs::JobKind::Embed).unwrap(),
+            1,
+            "文件回来后要能重新入队"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

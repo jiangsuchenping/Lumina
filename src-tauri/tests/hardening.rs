@@ -534,7 +534,7 @@ fn property_cosine_similarity_symmetric_and_bounded() {
     }
 }
 
-// ============ 3. 迁移链幂等：空库 v0 → v7，重复执行 ============
+// ============ 3. 迁移链幂等：空库 → 当前版本，重复执行 ============
 
 #[test]
 fn migration_chain_is_idempotent_and_preserves_data() {
@@ -543,7 +543,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第一次：空库跑全链
     db::run_migrations(&conn).unwrap();
     let v: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v, 10, "空库迁移后 user_version 应为 10");
+    assert_eq!(v, db::SCHEMA_VERSION, "空库迁移后 user_version 应为当前版本");
 
     // 造一行数据，验证重复迁移不破坏它
     conn.execute(
@@ -554,7 +554,7 @@ fn migration_chain_is_idempotent_and_preserves_data() {
     // 第二次：重复执行必须幂等（ALTER TABLE ADD COLUMN 曾在此踩坑）
     db::run_migrations(&conn).unwrap();
     let v2: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(v2, 10, "重复迁移后 user_version 不应变化");
+    assert_eq!(v2, db::SCHEMA_VERSION, "重复迁移后 user_version 不应变化");
 
     // 完整性检查
     let integrity: String = conn

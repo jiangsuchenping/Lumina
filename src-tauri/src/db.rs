@@ -26,7 +26,9 @@ pub const MIGRATION_0008: &str = include_str!("../../migrations/0008_dedupe_acti
 pub const MIGRATION_0009: &str = include_str!("../../migrations/0009_xmp_synced_at.sql");
 /// 0010 规则归档：archive_rules / archive_actions / archive_action_targets 三表 + 两索引。
 pub const MIGRATION_0010: &str = include_str!("../../migrations/0010_archive_rules.sql");
-const SCHEMA_VERSION: u32 = 10;
+/// 0011 索引：入队闸门的「已放弃任务」探测走 (kind, photo_id, attempts) 部分索引。
+pub const MIGRATION_0011: &str = include_str!("../../migrations/0011_jobs_abandoned_index.sql");
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// 打开（或创建）索引库。data_dir 由 Tauri app_data_dir 提供，不碰原图。
 pub fn open_database(data_dir: &Path) -> Result<Connection> {
@@ -132,6 +134,14 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(MIGRATION_0010)?;
         tx.pragma_update(None, "user_version", 10)?;
+        tx.commit()?;
+    }
+    if current < 11 {
+        // 0011 自身原子：一条部分索引 + user_version 同一事务（CONVENTIONS §5.4-2）。
+        // IF NOT EXISTS 天然幂等；无加列，不涉及守卫 ALTER。
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_0011)?;
+        tx.pragma_update(None, "user_version", 11)?;
         tx.commit()?;
     }
     Ok(())
@@ -1090,6 +1100,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx, 2, "两个索引应已建成");
+    }
+
+    /// O11：入队闸门的「已放弃任务」部分索引——建成、幂等、且查询计划真的走它。
+    /// 不加最后一条断言的话，索引等于白建（0005 就是被 EXPLAIN 判为多余才空转的）。
+    #[test]
+    fn migration_0011_adds_abandoned_index_used_by_enqueue_probe() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+        let v: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION, "0011 后应到当前版本");
+
+        let count_idx = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_jobs_abandoned'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_idx(&conn), 1, "部分索引应已建成");
+
+        // 幂等：重复执行迁移体不报错、索引不翻倍
+        conn.execute_batch(MIGRATION_0011).unwrap();
+        assert_eq!(count_idx(&conn), 1, "重复迁移不得重复建索引");
+
+        insert_photo(&conn, "p1", "h1");
+        for (id, status) in [("j1", "failed"), ("j2", "done"), ("j3", "cancelled")] {
+            conn.execute(
+                "INSERT INTO jobs (id,kind,photo_id,status,attempts,created_at)
+                 VALUES (?1,'embed','p1',?2,3,'t')",
+                rusqlite::params![id, status],
+            )
+            .unwrap();
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM jobs j
+                 WHERE j.kind='embed' AND j.photo_id='p1'
+                   AND j.status='failed' AND j.attempts >= 3",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(
+            plan.iter().any(|s| s.contains("idx_jobs_abandoned")),
+            "入队探测应命中 idx_jobs_abandoned，实际计划 {:?}",
+            plan
+        );
     }
 
     /// G4：加列之后，删标签清关联但留照片；删照片清关联但留标签。

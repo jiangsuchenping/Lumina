@@ -151,6 +151,7 @@ P0-2 起，原始错误串保留原文，另算一个 `errorKind` 供 UI 分组�
 | `0008` | P1-6 | `dedupe_actions` / `dedupe_action_targets` + 移除标记 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=8`） |
 | `0009` | P1-8 | `photos.xmp_synced_at` | 已占用（2026-12-04 落地，`SCHEMA_VERSION=9`） |
 | `0010` | P2-1 | `archive_rules` / `archive_actions` / `archive_action_targets` 三表 | 已占用（2026-12-04 落地，`SCHEMA_VERSION=10`） |
+| `0011` | 缺陷修复（入队死循环） | `idx_jobs_abandoned` 部分索引，为入队闸门的「已放弃任务」探测兜住 12 万行扫描 | 已占用（2026-12-07 落地，`SCHEMA_VERSION=11`） |
 | `0010+` | 先到先得 | 新增前必须在 `TASKS.md` 里登记 | — |
 
 P1 扩展规范与 P0 共用本契约层：命名、错误、事件、连接并发、前端约定、验证命令、勾选规则一律引用本文，不在 P1 各目录重复定义。

@@ -605,7 +605,8 @@ pub fn rebuild_index_core(
 
     let enqueued: i64 = {
         let jkind = crate::jobs::JobKind::parse(kind).map_err(|e| e.to_string())?;
-        crate::jobs::enqueue_missing(conn, jkind).map_err(|e| e.to_string())? as i64
+        // 用户点「重建」= 显式补队：产物刚被清空，所有照片都算缺项，已放弃的也要重新试。
+        crate::jobs::enqueue_missing_reviving(conn, jkind).map_err(|e| e.to_string())? as i64
     };
 
     Ok(serde_json::json!({ "deleted": deleted, "enqueued": enqueued }))
@@ -1454,7 +1455,8 @@ pub(crate) fn do_enqueue_jobs(
 ) -> Result<serde_json::Value, String> {
     let inserted = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
-        crate::jobs::enqueue_missing(&conn, kind)?
+        // 前端「补充入队」是人触发的显式补队，允许为已放弃的照片另起一条 pending。
+        crate::jobs::enqueue_missing_reviving(&conn, kind)?
     };
     let backlog = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
