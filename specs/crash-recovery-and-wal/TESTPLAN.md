@@ -17,8 +17,8 @@
 | 项 | 值 |
 |---|---|
 | 操作系统 | Windows 11 x64 |
-| 数据目录 | `%APPDATA%\com.lumina.app`（记为 `$D`） |
-| 备份命令 | `cp -r "$APPDATA/com.lumina.app" "$APPDATA/com.lumina.app.bak-$(date +%H%M)"` |
+| 数据目录 | `%APPDATA%\com.lumina.photo`（记为 `$D`；⚠️ 2026-12-07 更正：立规范时误写为 `com.lumina.app`，与 `tauri.conf.json` 的 `identifier` 不符，按旧路径操作会改错目录，详见 `docs/真机验收操作手册.md` §0.1） |
+| 备份命令 | `cp -r "$APPDATA/com.lumina.photo" "$APPDATA/com.lumina.photo.bak-$(date +%H%M)"` |
 | 真实库 | 266 张照片 / 266 向量 / 72 人脸 |
 
 ⚠️ **每个破坏性用例前必须备份**，用例后必须还原。不还原会导致后续用例结果失真。
@@ -40,16 +40,22 @@
 | `lock_is_exclusive` | C6 | 同一路径 `acquire_lock` 两次 | 第二次调用 | 返回 `Err`，`raw_os_error() == Some(32)` |
 | `lock_released_on_drop` | C6 | 第一次的 `File` drop 后再获取 | 第三次调用 | 成功 |
 
-### 2.2 手工（破坏性）
+> **P1-13 补充（2026-12-07）**：上表 8 条只覆盖零件。判定级别的新增自动化见
+> [`../crash-recovery-automation/TESTPLAN.md`](../crash-recovery-automation/TESTPLAN.md)：
+> 目录占位分类（C1）、5 状态页面文案/按钮（C1/C5/C6）、强杀续跑守恒（C2）、
+> 并发写零 locked（C3）、启动后 `-wal` < 1MB（C4）。每条真机用例只需复核下表
+> 「真机复核」列，不必再重复验证已自动化的判定。
 
-| 用例 | 对应验收 | 步骤 | 期望 / 阈值 |
-|---|---|---|---|
-| TC-C1 | C1 | 见 §3.1（用同名文件占位数据目录） | 窗口**正常出现**，显示「无法打开索引库」+ 数据目录路径 + 三个按钮；无 panic 闪退 |
-| TC-C2 | C2 | 见 §3.2（强杀后重启） | 重启后 `running=0`；`pending+running` = 中断时剩余数（±3）；任务继续跑完 |
-| TC-C3 | C3 | 见 §3.3（扫描 + 向量化并发） | 10 分钟内 stderr **零** `database is locked`；两任务都正常完成 |
-| TC-C4 | C4 | 1) 记 `-wal` 当前大小 2) 正常关闭 3) 启动 4) 立即测 `-wal` | 启动后 `-wal` < 1MB（通常为 0） |
-| TC-C5 | C5 | 见 §3.4（截断 DB） | 显示「索引库损坏」页；含「不影响原图」；点重建 → 提示需重启 → 重启后库新建、`lumina.db.corrupt-<时间戳>` 存在 |
-| TC-C6 | C6 | 1) 启动实例 A 2) 再启动实例 B | B 显示「已有一个 Lumina 在运行」，**无**"强制继续"按钮；A 不受影响；`lumina.db` mtime 不变 |
+### 2.2 真机复核（破坏性；判定环节已由 P1-13 自动化）
+
+| 用例 | 对应验收 | 已自动化覆盖（P1-13） | 步骤 | 真机只需复核 / 阈值 |
+|---|---|---|---|---|
+| TC-C1 | C1 | 目录占位归 `dbOpenFailed`（单测）；错误页标题/正文/三按钮（页面模型测试） | 见 §3.1（用同名文件占位数据目录） | 窗口**正常出现**、无 panic 闪退；页面内容与自动化判定一致 |
+| TC-C2 | C2 | `running=0` + `pending+running` 守恒 + 续跑全部完成（e2e） | 见 §3.2（强杀后重启） | 真实 `taskkill /F` 进程行为；`embeddings` 最终回到 266 |
+| TC-C3 | C3 | 8 线程混合写零 `database is locked`、无重复丢失（e2e，200 任务） | 见 §3.3（扫描 + 向量化并发） | 真机 10 分钟 UI 并发 + stderr **全文**留证 |
+| TC-C4 | C4 | 1000 行使 `-wal` 770472 B → 启动后 0 B（e2e） | 1) 记 `-wal` 当前大小 2) 正常关闭 3) 启动 4) 立即测 `-wal` | 真机一眼确认 `-wal` < 1MB（通常为 0） |
+| TC-C5 | C5 | 截断归类 `corrupted` + 重建改名保留 + 页面含「不影响原图」/重建按钮（单测 + 页面模型测试） | 见 §3.4（截断 DB） | 页面交互、二次确认与重启流程真实走一遍 |
+| TC-C6 | C6 | 锁互斥 + `locked` 分类 + 页面只有「退出」按钮（单测 + 页面模型测试） | 见 §3.5（双开） | 真双进程窗口提示；A 不受影响；`lumina.db` mtime 不变 |
 
 ---
 
@@ -60,7 +66,9 @@
 最可靠的办法不是改权限（Windows ACL 繁琐），而是**用一个同名文件占住数据目录**：
 
 ```bash
-D="$APPDATA/com.lumina.app"
+# ⚠️ 2026-12-07 更正：identifier 为 com.lumina.photo，旧路径 com.lumina.app 已失效
+# （详见 docs/真机验收操作手册.md §0.1）
+D="$APPDATA/com.lumina.photo"
 mv "$D" "$D.bak"                 # 备份
 echo "blocker" > "$D"            # 同名文件占位 → create_dir_all / open 必然失败
 ```
@@ -103,7 +111,9 @@ sqlite3 "$D/lumina.db" "SELECT status, COUNT(*) FROM jobs WHERE kind='embed' GRO
 ### 3.4 TC-C5 截断数据库
 
 ```bash
-D="$APPDATA/com.lumina.app"
+# ⚠️ 2026-12-07 更正：identifier 为 com.lumina.photo，旧路径 com.lumina.app 已失效
+# （详见 docs/真机验收操作手册.md §0.1）
+D="$APPDATA/com.lumina.photo"
 cp "$D/lumina.db" "$D/lumina.db.bak"          # 必须备份
 head -c 100 "$D/lumina.db.bak" > "$D/lumina.db"   # 截断到 100 字节
 ```
@@ -194,3 +204,5 @@ DoD 四条命令：`cargo test --lib` 113 passed / `cargo check --lib` 0 error 0
 | TC-C6 双开提示 | ⬜ 待执行（锁互斥单测已过，双开页待真机） |
 
 ⚠️ 手工用例全部具有破坏性，每个之前必须按 §1 备份 `$D`；执行完成后把证据补进 `TASKS.md`「最终 DoD」。
+
+**2026-12-07 减负说明**：上表 6 条的判定环节已由 [`../crash-recovery-automation/`](../crash-recovery-automation/SPEC.md) 自动化（T1–T4 全过），真机只剩「窗口真的出现 / 进程真的被杀 / 画面真的对 / 真机 10 分钟并发」。不必再为已自动化的判定重复造数。

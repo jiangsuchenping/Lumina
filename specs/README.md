@@ -57,6 +57,14 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 
 **P1-12 `rating-badge`（2026-12-06 补立）**：P1-10 能设星、P1-11 能按星筛，但网格卡片上看不出哪张打了几星——三处列表查询（`list_photos` / `list_photos_page` / `filter_photos`）的 item 都只有 7 个键，没有 rating，用户必须逐张点开查看器才知道，筛完也无法核对结果。本模块给 item 加 `rating`（`COALESCE(p.rating,0)`，永不为 null）并在网格缩略图右下角渲染 `★N` 角标，验收编号 S1–S5。属**纯增量契约扩展**：只加键不改既有键名，旧前端忽略多余键不受影响。**2026-12-06 实现收口**：TASKS 12/12，S1–S3 自动化全过（`cargo test --lib` 269 passed、`hardening` 16 passed、`test:rating` 10 passed、`check-specs` 19 目录 0 警告）；真机 TC-S4/S5 留用户。
 
+**P1-13 `crash-recovery-automation`（2026-12-07 补立）**：P0-3 的 6 条真机用例（TC-C1～C6）全部带破坏性，且判定环节从未自动化——目录占位被 `is_lock_contention` 误判成双开、强杀续跑无守恒断言、并发写测试不做 photos 写入、错误页文案/按钮不可被 node 测。本模块把判定逻辑与页面模型自动化，真机只留「窗口真的出现 / 进程真的被杀 / 画面真的对」，验收编号 T1–T5；不改 P0-3 验收结论。**2026-12-07 实现收口**：TASKS 14/14，T1–T5 自动化全过（`cargo test --lib` 270 passed、e2e 3 passed + `hardening` 16 passed、`test:startup-model` 6 passed、`check-specs` 20 目录 0 警告）；上游 TESTPLAN §2.2 已把 6 条真机拆成「已自动化覆盖 / 真机复核」。
+
+**P1-14 `virtual-grid-automation`（2026-12-07 补立）**：P0-4 的 6 条真机用例（TC-D1～D6）要造 2 万条 + CDP 采样，但判定里有大块纯计算从没自动化，且 `App.vue:449-450` 的缩略图淘汰是**死代码**（`LruCache.set` 内部已钳容量，`if (size>300)` 永假）导致 `thumbUrls` 无限增长——TC-D3 真机必挂。本模块抽网格几何/缓存淘汰/年份定位纯函数并补 2 万条后端量级测试，D2 帧率、D5 截图对比、D6 全链路回归仍留真机，验收编号 W1–W5；不改 P0-4 验收结论。**2026-12-07 实现收口**：TASKS 13/13，W1–W5 自动化全过（`npm run test:virtual-grid` 8 passed、`cargo test --lib` 270 passed、`pagination_scale_e2e` 2 passed / 40 页 2 万条 1.808s、`check-specs` 21 目录 0 警告）；上游 TESTPLAN §2.2 已标注自动化覆盖。
+
+**P1-15 `failure-automation`（2026-12-07 补立）**：P0-2 的 B1/B2/B3/B5 四条真机判定全在库内与页面文案里，从没自动化；且 TESTPLAN 的 B5 期望「忽略后不再自动重试」与 SPEC §10「忽略可逆，重新 enqueue 会重新入队」自相矛盾——实现符合设计意图，是文档写反。本模块抽失败页纯模型 + 三条后端 e2e（真实坏图解码错误 → 清单分类、重试闭环 + embedding +1、忽略可逆与 Face 例外），按 SPEC §10 统一文档口径；B6 面板打开时的搜索/切年份/不遮挡仍留真机，验收编号 X1–X5。**2026-12-07 实现收口**：TASKS 12/12，X1–X5 自动化全过（`npm run test:failure` 5 passed、`cargo test --lib` 270 passed、`failure_e2e` 4 passed、`check-specs` 22 目录 0 警告）；上游 TESTPLAN/SPEC 的 B5 期望已统一为「可逆」口径，实现未改。
+
+**P1-16 `queue-automation`（2026-12-07 补立）**：P0-1 剩余 5 条真机里，A1 的「开始索引」按钮在当前 UI 已不存在（步骤过时），A4 取消计数、A2 的 done 不回退、A3 的 attempts 上限都可在库内钉死；A5 进程内存峰值必须真机。本模块补命令层幂等单测、A4 取消 e2e、A2/A3 断言补强，并把前三轮新增的 3 个 Rust e2e 纳入 `scripts/test-all.sh`，验收编号 Y1–Y5。**2026-12-07 实现收口**：TASKS 12/12，Y1–Y5 自动化全过（`cargo test --lib` 271 passed、四个轻量 e2e 13 passed、`cargo check --lib` 0 源码 warning、`npm run build` 73 modules / 4.11s、12 个 node 脚本全 OK、`check-specs` 23 目录 0 警告）；上游 TESTPLAN §2.2 已标注 A1/A2/A3/A4 自动化覆盖并澄清 A3「attempts 上限 ≠ 阻止显式补队」，A5 仍留真机。
+
 | 目录 | 功能 | 验收编号 | 依赖 | 对应梯队项 |
 |---|---|---|---|---|
 | [`tag-schema/`](./tag-schema/SPEC.md) | 既有标签表增量迁移 | G1–G6 | 无 | 标签体系 |
@@ -71,6 +79,16 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | [`rating-ui/`](./rating-ui/SPEC.md) | 照片星级设置（查看器内） | Q1–Q5 | 无 | 评分元数据（补写入） |
 | [`rating-filter/`](./rating-filter/SPEC.md) | 按星级筛选（扩展 filter_photos） | R1–R5 | P1-4、P1-10 | 评分链闭环 |
 | [`rating-badge/`](./rating-badge/SPEC.md) | 网格卡片星级角标（扩展 items） | S1–S5 | P0-4、P1-4、P1-10 | 评分链可见性 |
+| [`crash-recovery-automation/`](./crash-recovery-automation/SPEC.md) | 崩溃恢复真机用例自动化（判定+页面模型） | T1–T5 | P0-3、P0-1、P1-4 | 真机减负 |
+| [`virtual-grid-automation/`](./virtual-grid-automation/SPEC.md) | 虚拟滚动真机用例自动化（几何+缓存） | W1–W5 | P0-4、P1-13 | 真机减负 |
+| [`failure-automation/`](./failure-automation/SPEC.md) | 失败可见真机用例自动化（模型+e2e） | X1–X5 | P0-2、P0-1 | 真机减负 |
+| [`queue-automation/`](./queue-automation/SPEC.md) | 任务队列真机用例自动化（幂等+取消） | Y1–Y5 | P0-1、P1-13、P1-15 | 真机减负 |
+| [`color-backfill-ui/`](./color-backfill-ui/SPEC.md) | 主色回填前端入口（报告+回填+取消） | Z1–Z5 | P1-3、P1-4 | 多维筛选（补前端） |
+| [`watch-rescan-ui/`](./watch-rescan-ui/SPEC.md) | 监听重扫目录前端入口（指定根全扫） | U1–U4 | P0-6 | 监听（补前端） |
+
+**P1-17 `color-backfill-ui`（2026-12-07 补立）**：全量盘点前后端命令覆盖时发现 P1-3 的 `backfill_colors` / `cancel_color_backfill` / `color_report` 三条命令**前端零入口**，而 `App.vue` 里两个契约 interface 定义了却从未使用（死代码）；`scanner.rs` 只在扫描时顺带算主色，历史库的颜色筛选因此永远为空。本模块把类型来源抽到 `src/colorBackfillLogic.ts`，补报告面板 + 回填/取消入口，回填完成刷新筛选选项，验收编号 Z1–Z5；不改后端、不改 schema、不自动回填。**2026-12-07 实现收口**：TASKS 12/12，Z1–Z5 自动化全过（`npm run test:color-backfill` 5 passed、`test:contract` 2 passed、`cargo test --lib` 271 passed、`npm run build` 77 modules / 2.23s、13 个 node 脚本全 OK、`check-specs` 24 目录 0 警告）；真机 TC-Z2～Z5 留用户。
+
+**P1-18 `watch-rescan-ui`（2026-12-07 补立）**：继续用前后端命令覆盖盘点，发现 P0-6 的 `watch_rescan`（指定某扫描根手动全扫、补漏监听漏掉的变化）前端零入口——监听只被动收事件，用户没有「这一根重新扫一遍」的主动手段。本模块复用已有 `list_roots` 数据（每根带 `id`）在监听状态区加「重扫目录…」入口，调 `watch_rescan({rootId})`，验收编号 U1–U4；不改后端、监听未启动也不禁用重扫。**2026-12-07 实现收口**：TASKS 10/10，U1–U4 自动化全过（`npm run test:watch-rescan` 8 passed、`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules / 4.25s、14 个 node 组全 OK、`check-specs` 25 目录 0 警告）；release `lumina.exe` 27,304,960 B、zip 9,855,224 B。真机 TC-U2～U4 留用户。
 
 **2026-12-03 深度评审修订顺序（仅文档）**：P1-6 产品语义 → P1-5 数据/队列模型 → P1-1 既有表迁移 → P1-4 查询契约 → P1-3 算法/状态机 → P1-8 XML/文件安全 → P1-2/P1-7 确认与测试闭环。
 

@@ -94,7 +94,8 @@ DELETE FROM photos WHERE id LIKE 'ir-%';
 ### TC-E5 只读承诺（最容易被实现细节破坏的一条）
 
 ```bash
-D="$APPDATA/com.lumina.app"
+# ⚠️ 2026-12-07 更正：identifier 为 com.lumina.photo，旧路径 com.lumina.app 已失效
+D="$APPDATA/com.lumina.photo"
 stat -c '%Y %s' "$D/lumina.db" > /tmp/before.txt
 # 打开面板，停留 5 秒，滚动、点「检查缩略图」（只读操作）
 stat -c '%Y %s' "$D/lumina.db" > /tmp/after.txt

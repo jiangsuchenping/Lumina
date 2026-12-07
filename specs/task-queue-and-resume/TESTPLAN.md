@@ -6,8 +6,8 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-1 |
-| 用例总数 | 18（自动化 13 / 手工 5） |
-| 最后更新 | 2026-12-02 |
+| 用例总数 | 18（自动化 13 / 手工 5；其中 4 项手工的判定环节已由 P1-16 自动化覆盖） |
+| 最后更新 | 2026-12-07（P1-16 标注自动化覆盖与 A3 口径） |
 
 ---
 
@@ -45,13 +45,15 @@
 
 ### 2.2 集成 / 真机
 
-| 用例 | 对应验收 | 类型 | 前置条件 | 步骤 | 期望结果 / 阈值 |
-|---|---|---|---|---|---|
-| TC-A2 | A2 | 手工 | 真实库，先删掉 `embeddings` 中 50 条制造待办 | 1) `enqueue_jobs(embed)` 2) `run_jobs` 3) 跑 3 秒后 `taskkill /F /IM lumina.exe` 4) 重启 5) `job_stats` | 重启后 `pending+running` = 中断时剩余数；`done` **不小于**中断前的值（不回退）；无 `database is locked` |
-| TC-A4 | A4 | 手工 | 队列中有 ≥200 条 pending | 1) 点「取消」 2) 用 `job_stats` 每秒查一次 | ≤2 秒内 `running=0` 且 `pending=0`；`cancelled` 等于取消时的 pending 数 |
-| TC-A5 | A5 | 压测 | 造数库 1 万条 `photos`（无缩略图、无向量） | 1) `enqueue_jobs(embed)` 2) 任务管理器盯内存峰值 3) 跑 5 分钟 | 进程内存峰值 **< 300MB**；对比基线：改造前 `embed_photos` 全量 `Vec` 在 1 万条时实测（记录数值） |
-| TC-A3-real | A3 | 手工 | 真实库那 2 张「假扩展名」文件（`金价下跌原因及市场分析.jpeg` 实为 PNG、`4.png` 实为 JPEG）**若已修复则用新造的坏图** | 1) 放一张内容为随机字节的 `.jpg` 2) 入队并跑 3) 观察 `attempts` 与 `status` | 第 3 次后 `status='failed'`、`attempts=3`；日志中该文件只出现 3 次失败，**不再自动重试** |
-| TC-A1-ui | A1 | 手工 | 索引已完成的库 | 1) 点两次「开始索引」 2) 看 `job_stats.total` | 第二次 `inserted=0`，`total` 不变 |
+| 用例 | 对应验收 | 类型 | 前置条件 | 步骤 | 期望结果 / 阈值 | 已自动化覆盖（P1-16） |
+|---|---|---|---|---|---|---|
+| TC-A2 | A2 | 手工 | 真实库，先删掉 `embeddings` 中 50 条制造待办 | 1) `enqueue_jobs(embed)` 2) `run_jobs` 3) 跑 3 秒后 `taskkill /F /IM lumina.exe` 4) 重启 5) `job_stats` | 重启后 `pending+running` = 中断时剩余数；`done` **不小于**中断前的值（不回退）；无 `database is locked` | ✅ 守恒 / done 不回退 / 续跑完成：`crash_recovery_e2e::kill_simulated_restart_keeps_jobs_and_finishes`；真实 `taskkill`、无 locked、耗时留真机 |
+| TC-A4 | A4 | 手工 | 队列中有 ≥200 条 pending | 1) 点「取消」 2) 用 `job_stats` 每秒查一次 | ≤2 秒内 `running=0` 且 `pending=0`；`cancelled` 等于取消时的 pending 数 | ✅ 计数守恒 / 幂等 / 不被 enqueue 复活：`queue_e2e`（2 条）；≤2s 计时与点击流程留真机 |
+| TC-A5 | A5 | 压测 | 造数库 1 万条 `photos`（无缩略图、无向量） | 1) `enqueue_jobs(embed)` 2) 任务管理器盯内存峰值 3) 跑 5 分钟 | 进程内存峰值 **< 300MB**；对比基线：改造前 `embed_photos` 全量 `Vec` 在 1 万条时实测（记录数值） | ⬜ 无：1 万条带模型推理的 GUI 进程 RSS 必须真机测 |
+| TC-A3-real | A3 | 手工 | 真实库那 2 张「假扩展名」文件（`金价下跌原因及市场分析.jpeg` 实为 PNG、`4.png` 实为 JPEG）**若已修复则用新造的坏图** | 1) 放一张内容为随机字节的 `.jpg` 2) 入队并跑 3) 观察 `attempts` 与 `status` | 第 3 次后 `status='failed'`、`attempts=3`；日志中该文件只出现 3 次失败，**不再自动重试** | ✅ 三次耗尽 / failed 不被 runner 复活 / 显式 enqueue 可补队 / 随机字节 `.jpg` 归类：`failure_e2e`（A3 两条 + B1）；真实日志 3 次计数留真机 |
+| TC-A1-ui | A1 | 手工（入口已变更） | 索引已完成的库 | 1) 通过 `runQueueKind('embed')` 入口连续触发两次（**当前 UI 无「开始索引」按钮，索引全自动**） 2) 看 `job_stats.total` | 第二次 `inserted=0`，`total` 不变；命令层幂等已由 [`P1-16`](../queue-automation/TESTPLAN.md) 单测覆盖 | ✅ 命令层幂等返回形状：`commands::tests::enqueue_jobs_command_is_idempotent`；实际入口 UI 反馈留真机 |
+
+> **A3 口径澄清（P1-16）**：「不再自动重试」指 **runner 的 attempts 上限**——三次失败后任务停在 `failed`，`claim_next` 不再认领；它**不是**「用户显式补队也不生效」。后者与 P1-15 的「忽略可逆」一致：`enqueue_missing` 会为没有产物的照片新建 `pending`，原 `failed` 行保持不变。详见 [`../queue-automation/DESIGN.md`](../queue-automation/DESIGN.md) §3.4。
 
 ---
 
@@ -118,7 +120,7 @@ UPDATE jobs SET status='running', started_at='2024-01-01T00:00:00+00:00' WHERE r
 
 1. 用 3.1 造 1 万条。
 2. 启动，任务管理器 → 详细信息 → `lumina.exe` → 提交大小。
-3. 点「开始索引」，每 30 秒记录一次峰值。
+3. 通过 `runQueueKind('embed')` 入口触发入队（**当前 UI 无「开始索引」按钮，索引全自动**），每 30 秒记录一次峰值。
 4. 判定：峰值 < 300MB。
 5. 清理（3.1 的 DELETE）。
 

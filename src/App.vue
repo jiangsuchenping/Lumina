@@ -4,9 +4,13 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import FaceAlbum from "./components/FaceAlbum.vue";
-import StartupError, { type StartupStatus } from "./components/StartupError.vue";
+import StartupError from "./components/StartupError.vue";
+// P1-13：StartupStatus 类型移到纯模型文件，供契约测试与 node 单测直接读取。
+import type { StartupStatus } from "./startupStatusModel";
+import { rescanTitle, rescanFailureLines, rescanDisabledReason } from "./watchRescanLogic";
 import JobFailures from "./components/JobFailures.vue";
 import IndexHealth from "./components/IndexHealth.vue";
+import ColorBackfillPanel from "./components/ColorBackfillPanel.vue";
 import DuplicateFinder from "./components/DuplicateFinder.vue";
 import FilterPanel from "./components/FilterPanel.vue";
 import XmpPanel from "./components/XmpPanel.vue";
@@ -20,6 +24,10 @@ import PhotoContextMenu from "./components/PhotoContextMenu.vue";
 import { openPhotoMenu } from "./photoContextMenu";
 import { logFrontend } from "./frontendLog";
 import { LruCache } from "./lruCache";
+// P1-14：缩略图淘汰判定抽成纯函数，node:test 直接覆盖 TC-D3 的缓存上限。
+import { thumbEvictions } from "./virtualGridLogic";
+// P1-15：失败徽标文案与 FailureCounts 类型共用同一来源。
+import { failureBadgeText, type FailureCounts } from "./failureModel";
 import { kneeCut } from "./searchRank";
 import {
   buildYears,
@@ -256,7 +264,6 @@ async function resumeQueue(kind: string) {
 
 // P0-2 失败可见：状态栏徽标 + 失败面板 + 首屏提示条
 /** P0-2 失败徽标计数；P1-5 扩展 faceBackfill（P0-2 契约扩展，T3.2） */
-interface FailureCounts { embed: number; ocr: number; face: number; faceBackfill: number; total: number }
 const failureCounts = ref<FailureCounts>({ embed: 0, ocr: 0, face: 0, faceBackfill: 0, total: 0 });
 const showFailurePanel = ref(false);
 // 「知道了」只隐藏本次会话（不持久化）：问题没解决，下次启动仍应看到
@@ -273,6 +280,16 @@ async function refreshFailureCounts() {
 interface IndexAnomaly { total: number }
 const indexAnomalyCount = ref(0);
 const showIndexHealth = ref(false);
+// P1-17 主色回填面板：回填完成后刷新筛选选项（颜色下拉）与顶部统计
+const showColorBackfill = ref(false);
+async function onColorBackfillChanged() {
+  try {
+    filterOptions.value = await invoke<FilterOptions>("filter_options");
+    await refresh();
+  } catch {
+    /* 刷新失败不阻塞，下次打开筛选面板会重拉 */
+  }
+}
 // 完全重复 / 几乎相同检测面板
 const showDuplicateFinder = ref(false);
 /** P1-7（M5）：去重 apply/undo 成功后刷新主视图（虚拟网格重拉第 0 页 + 统计）。 */
@@ -352,6 +369,44 @@ async function refreshWatchStatus() {
   try {
     watchStatus.value = await invoke<WatchStatus>("watch_status");
   } catch { /* 读取失败保持上次值；active=false 即「未知/已暂停」 */ }
+}
+
+// P1-18：手动重扫目录（watch_rescan，CONTRACT.md §1）——指定某根全扫，补监听漏掉的变化。
+const rescanBusy = ref(false);
+const rescanSelectedRoot = ref("");
+const rescanTitleText = ref("");
+const rescanFailureText = ref("");
+let rescanResultTimer: number | null = null;
+
+const rescanDisabledReasonText = computed(() =>
+  rescanDisabledReason(roots.value, rescanSelectedRoot.value || null, rescanBusy.value),
+);
+
+async function rescanRoot() {
+  if (rescanBusy.value || !rescanSelectedRoot.value) return;
+  rescanBusy.value = true;
+  rescanTitleText.value = "";
+  rescanFailureText.value = "";
+  try {
+    const result: { ok: boolean; roots: number; failed: { path: string; reason: string }[] } =
+      await invoke("watch_rescan", { rootId: rescanSelectedRoot.value });
+    const label = roots.value.find((r) => r.id === rescanSelectedRoot.value)?.path ?? rescanSelectedRoot.value;
+    rescanTitleText.value = rescanTitle(result, label);
+    const lines = rescanFailureLines(result);
+    rescanFailureText.value = lines.map((l) => `${l.path}：${l.reason}`).join("\n");
+    await refreshWatchStatus();
+    void refreshIndexAnomaly();
+  } catch (e) {
+    rescanTitleText.value = `重扫失败：${e}`;
+  } finally {
+    rescanBusy.value = false;
+    if (rescanResultTimer !== null) window.clearTimeout(rescanResultTimer);
+    rescanResultTimer = window.setTimeout(() => {
+      rescanTitleText.value = "";
+      rescanFailureText.value = "";
+      rescanResultTimer = null;
+    }, 4000);
+  }
 }
 
 // T5.2：开关「自动监听目录变化」——写 settings.watch.enabled；开启立即启动，关闭立即停止。
@@ -443,10 +498,11 @@ async function loadThumbsByIds(ids: string[]) {
           thumbUrls.value[id] = url;
           // P0-4：记录进 LRU，超容量淘汰最旧，并同步从渲染源 thumbUrls 删掉，
           // 保证"缩略图缓存 ≤ 300"（SPEC 目标 D3 / DESIGN §4）
+          // P1-14：必须在 set 之前算淘汰——LruCache.set 内部已把容量钳到 300，
+          // 旧的 `if (size > 300)` 恒假，thumbUrls 只增不减（TC-D3 真机必挂）。
+          const evicted = thumbEvictions(thumbLru, id);
           thumbLru.set(id, url);
-          if (thumbLru.size > 300) {
-            for (const k of thumbLru.oldest(thumbLru.size - 300)) delete thumbUrls.value[k];
-          }
+          for (const k of evicted) delete thumbUrls.value[k];
         } catch {
           /* 缩略图缺失：保留占位 */
         }
@@ -483,20 +539,8 @@ interface YearOffset { offset: number; exists: boolean; }
 
 // P1-2 标签类型已迁到 src/tagLogic.ts（P1-9 起唯一来源，contract.test.mjs 从那里读）
 
-// P1-3 主色回填（specs/dominant-color/CONTRACT.md §2，键名由 contract.test.mjs 钉死）
-interface ColorBackfillResult {
-  processed: number;
-  skipped: number;
-  failed: number;
-  cancelled: boolean;
-  remaining: number;
-}
-interface ColorReport {
-  total: number;
-  withColor: number;
-  remaining: number;
-  byBucket: Record<string, number>;
-}
+// P1-17：ColorBackfillResult / ColorReport 已迁到 src/colorBackfillLogic.ts（唯一来源，
+// contract.test.mjs 从那里读）；App.vue 不再重复声明，避免两处漂移。
 
 const PAGE = 200;            // 每页元数据条数（DESIGN §3.1）
 const MAX_PAGES = 5;        // 页 LRU 上限：保留最近 5 页（≈1000 条元数据）
@@ -1168,6 +1212,11 @@ function formatDate(iso: string) {
 }
 
 onMounted(async () => {
+  // P1-14：TESTPLAN §4.4 的 CDP 脚本通过 window.__debugCacheSize 读缓存大小；
+  // 仅 dev 构建暴露，发布版被 tree-shake 掉。
+  if (import.meta.env.DEV) {
+    (window as Window & { __debugCacheSize?: () => number }).__debugCacheSize = () => thumbLru.size;
+  }
   // P0-3：这是整个前端的第一个 invoke，必须能成功（后端无条件 manage 状态）。
   try {
     const st = await invoke<StartupStatus>("startup_status");
@@ -1313,6 +1362,12 @@ onBeforeUnmount(() => {
         <span class="chev">›</span>
       </button>
 
+      <!-- P1-17 主色回填入口：历史库无主色时颜色筛选永远为空，需显式触发回填 -->
+      <button class="index-health-entry" @click="showColorBackfill = true">
+        <span>主色回填</span>
+        <span class="chev">›</span>
+      </button>
+
       <!-- 完全重复 / 几乎相同照片检测入口（2026-12-03） -->
       <button class="index-health-entry" @click="showDuplicateFinder = true">
         <span>重复与相似照片</span>
@@ -1381,6 +1436,30 @@ onBeforeUnmount(() => {
         />
         <span>自动监听目录变化</span>
       </label>
+      <!-- P1-18：手动重扫某扫描根（CONTRACT §1）；监听未启动也可用 -->
+      <div class="watch-rescan">
+        <select
+          v-model="rescanSelectedRoot"
+          :disabled="rescanBusy || rescanDisabledReasonText !== ''"
+          title="选择要重扫的目录"
+        >
+          <option value="">重扫目录…</option>
+          <option v-for="r in roots" :key="r.id" :value="r.id">{{ r.path }}</option>
+        </select>
+        <button
+          class="watch-rescan-btn"
+          type="button"
+          :disabled="rescanDisabledReasonText !== ''"
+          :title="rescanDisabledReasonText || '立即全扫所选目录'"
+          @click="rescanRoot"
+        >
+          {{ rescanBusy ? "重扫中…" : "重扫" }}
+        </button>
+      </div>
+      <div v-if="rescanTitleText || rescanFailureText" class="watch-rescan-result">
+        <div>{{ rescanTitleText }}</div>
+        <div v-if="rescanFailureText" class="watch-rescan-fail">{{ rescanFailureText }}</div>
+      </div>
 
       <div class="privacy-note">🔒 纯本地运行 · 原图永不移动</div>
     </aside>
@@ -1429,7 +1508,7 @@ onBeforeUnmount(() => {
               class="fail-badge"
               title="查看处理失败的照片清单"
               @click="showFailurePanel = true"
-            >失败 {{ failureCounts.total }}</button>
+            >{{ failureBadgeText(failureCounts.total) }}</button>
           </div>
         </template>
       </section>
@@ -1572,6 +1651,13 @@ onBeforeUnmount(() => {
         v-if="showIndexHealth"
         @close="showIndexHealth = false"
         @changed="refreshIndexAnomaly"
+      />
+
+      <!-- P1-17 主色回填面板：回填完成 emit changed → 刷新筛选选项与统计 -->
+      <ColorBackfillPanel
+        v-if="showColorBackfill"
+        @close="showColorBackfill = false"
+        @changed="onColorBackfillChanged"
       />
 
       <!-- 重复与相似照片面板：点侧栏入口才挂载（2026-12-03；P1-7 加 apply/undo 后刷新主视图） -->
@@ -1778,6 +1864,22 @@ body { margin: 0; }
   font-size: 12px; color: #5a6172; padding: 2px 10px 8px; cursor: pointer;
 }
 .watch-toggle input { cursor: pointer; }
+.watch-rescan {
+  display: flex; align-items: center; gap: 6px; padding: 2px 10px 4px;
+}
+.watch-rescan select {
+  flex: 1; min-width: 0; font-size: 12px; color: #4f5563;
+  padding: 4px 6px; border: 1px solid #dfe2e8; border-radius: 5px; background: #fff;
+}
+.watch-rescan-btn {
+  font-size: 12px; padding: 4px 10px; border: 1px solid #4f7cff;
+  border-radius: 5px; background: #4f7cff; color: #fff; cursor: pointer; white-space: nowrap;
+}
+.watch-rescan-btn:disabled { opacity: 0.4; cursor: default; background: #9db8ff; border-color: #9db8ff; }
+.watch-rescan-result {
+  font-size: 11px; color: #5a6172; padding: 2px 10px 6px; line-height: 1.5;
+}
+.watch-rescan-fail { color: #d9534f; white-space: pre-line; }
 .watch-toast {
   position: fixed; right: 20px; bottom: 20px; z-index: 60;
   background: rgba(31, 36, 48, 0.92); color: #fff;

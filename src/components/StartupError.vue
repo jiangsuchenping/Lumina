@@ -2,47 +2,25 @@
 import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-
-export interface StartupStatus {
-  state: "ok" | "dbOpenFailed" | "migrationFailed" | "corrupted" | "locked";
-  message: string | null;
-  dataDir: string;
-  canRebuild: boolean;
-  otherPid: number | null;
-}
+import {
+  startupTitle,
+  startupBody,
+  startupButtons,
+  type StartupStatus,
+} from "../startupStatusModel";
 
 const props = defineProps<{ status: StartupStatus }>();
 const busy = ref(false);
 const hint = ref("");
 
-const title = computed(() => {
-  switch (props.status.state) {
-    case "dbOpenFailed": return "无法打开索引库";
-    case "migrationFailed": return "索引库升级失败";
-    case "corrupted": return "索引库损坏";
-    case "locked": return "已有一个 Lumina 在运行";
-    default: return "启动失败";
-  }
-});
-
-const body = computed(() => {
-  switch (props.status.state) {
-    case "dbOpenFailed":
-      return "索引目录不可写或被占用。Lumina 没有改动任何原图，请检查下面的数据目录后重试。";
-    case "migrationFailed":
-      return "索引库结构升级失败。原图不受影响，请查看数据目录与下方错误详情。";
-    case "corrupted":
-      return "索引库自检未通过。不影响原图，可重建索引；旧库会改名保留，不会直接删除。";
-    case "locked":
-      return "另一个 Lumina 实例正在使用这个索引库。请切回那个窗口，本窗口不会改动任何数据。";
-    default:
-      return "启动时发生未知错误，原图不受影响。";
-  }
-});
-
-const showRetry = computed(() => props.status.state === "dbOpenFailed");
-const showRebuild = computed(() => props.status.state === "corrupted" && props.status.canRebuild);
-const showDataDir = computed(() => props.status.state !== "locked" && !!props.status.dataDir);
+// P1-13：标题/正文/按钮判定抽到 startupStatusModel.ts，由 node:test 直接覆盖；
+// 这里只做薄调用，模板 DOM 与中文文案逐字不变。
+const title = computed(() => startupTitle(props.status));
+const body = computed(() => startupBody(props.status));
+const buttons = computed(() => startupButtons(props.status));
+const showRetry = computed(() => buttons.value.includes("retry"));
+const showRebuild = computed(() => buttons.value.includes("rebuild"));
+const showDataDir = computed(() => buttons.value.includes("openDataDir"));
 
 async function retry() {
   hint.value = "正在重试…";

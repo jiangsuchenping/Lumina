@@ -170,7 +170,10 @@ pub fn try_init(data_dir: PathBuf) -> Result<Initialized, StartupError> {
     crate::log_info!("[startup] try_init 开始 data_dir={}", data_dir.display());
     // 1. 单实例锁必须最先：拿不到锁就绝不碰 DB，否则会把另一实例的活跃任务复位。
     let lock = acquire_lock(&data_dir).map_err(|e| {
-        if is_lock_contention(&e) {
+        // 数据目录被同名文件占位时 create_dir_all 也会返回 AlreadyExists，
+        // 但那不是"另一个实例在跑"。没有这个守卫，TC-C1 会错误地显示双开页
+        // （没有重试 / 打开数据目录按钮）。真正的双开目录仍是目录，归 locked。
+        if data_dir.is_dir() && is_lock_contention(&e) {
             fail(
                 "locked",
                 "另一个 Lumina 实例正在运行（索引库被其锁定）。".to_string(),
@@ -278,6 +281,22 @@ mod tests {
         p
     }
 
+    /// TC-C1 造数：用一个普通文件占住"数据目录"路径（不是目录）。
+    fn temp_blocking_file(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "lumina-p03-file-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&p, b"blocker").unwrap();
+        p
+    }
+
     #[test]
     fn lock_is_exclusive() {
         let dir = temp_dir("exclusive");
@@ -323,6 +342,26 @@ mod tests {
         assert!(st.data_dir.contains("lumina-p03-lock-locked") || !st.data_dir.is_empty());
         drop(_holder);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_init_reports_db_open_failed_when_data_dir_is_file() {
+        let blocker = temp_blocking_file("occupied");
+        let path = blocker.to_string_lossy().into_owned();
+        let err = match try_init(blocker.clone()) {
+            Ok(_) => panic!("数据目录被同名文件占位时 try_init 必须失败"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.state, "dbOpenFailed",
+            "目录占位必须归 dbOpenFailed（显示重试/打开目录按钮），实际 {} / {}",
+            err.state, err.message
+        );
+        assert!(err.message.contains(&path), "message 必须含数据目录路径：{}", err.message);
+        let st = err.to_status();
+        assert!(!st.can_rebuild, "打不开库时不得提供重建入口");
+        assert_eq!(st.data_dir, path);
+        let _ = std::fs::remove_file(&blocker);
     }
 
     #[test]

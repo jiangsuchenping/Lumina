@@ -7,6 +7,7 @@
 #             + 埋点 E2E（1：真实扫描产出 [perf] 日志，perf-report.py 可聚合）
 #             + 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
 #             + 真机监听 E2E（3：TC-F1/F2/F4，真实 notify + 临时库，不碰真实照片）
+#             + 轻量进程内 E2E（4 个二进制：crash/pagination/failure/queue，纯内存库）
 #   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑 + 契约交叉校验
 #   静态      doctor.sh 环境自检 + check-specs.mjs 规范一致性
 #
@@ -85,8 +86,20 @@ if [ "$ONLY_E2E" -eq 0 ]; then
     grep -E "FAILED|panicked" /tmp/lumina-perf-e2e.log | head -10
   fi
 
+  head1 "L1-Rust 轻量进程内 E2E（队列 / 崩溃 / 分页 / 失败判定，无真实模型）"
+  (cd src-tauri && CARGO_INCREMENTAL=0 cargo test --test crash_recovery_e2e \
+      --test pagination_scale_e2e --test failure_e2e --test queue_e2e \
+      > /tmp/lumina-pure-e2e.log 2>&1)
+  if [ $? -eq 0 ]; then
+    N=$(grep -oE "[0-9]+ passed" /tmp/lumina-pure-e2e.log | awk '{s+=$1} END{print s+0}')
+    ok "轻量判定 E2E 全过（${N:-?} 项，A2/A3/A4 + C2/C3/C4 + D 分页 + B 组）"
+  else
+    bad "轻量判定 E2E 存在失败（详见 /tmp/lumina-pure-e2e.log）"
+    grep -E "FAILED|panicked" /tmp/lumina-pure-e2e.log | head -10
+  fi
+
   head1 "L2-前端纯逻辑 + 契约交叉校验"
-  for task in test:rank test:lru test:logic test:filter test:dedupe test:tag test:rating test:archive test:contract; do
+  for task in test:rank test:lru test:logic test:filter test:dedupe test:tag test:rating test:startup-model test:virtual-grid test:failure test:color-backfill test:watch-rescan test:archive test:contract; do
     npm run "$task" >/dev/null 2>&1 && ok "$task" || bad "$task 失败"
   done
 fi

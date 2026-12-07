@@ -1447,21 +1447,28 @@ pub fn job_stats(state: State<'_, AppState>, kind: String) -> Result<crate::jobs
     crate::jobs::stats(&conn, k)
 }
 
-#[tauri::command(async)]
-pub fn enqueue_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
-    let k = crate::jobs::JobKind::parse(&kind)?;
+/// P1-16：命令体抽成可测内部函数（Y1 幂等单测直接调用），返回 JSON 逐字不变。
+pub(crate) fn do_enqueue_jobs(
+    state: &AppState,
+    kind: crate::jobs::JobKind,
+) -> Result<serde_json::Value, String> {
     let inserted = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
-        crate::jobs::enqueue_missing(&conn, k)?
+        crate::jobs::enqueue_missing(&conn, kind)?
     };
     let backlog = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
-        crate::jobs::stats(&conn, k)?
+        crate::jobs::stats(&conn, kind)?
     };
     Ok(serde_json::json!({
         "inserted": inserted,
         "backlog": backlog.pending + backlog.running
     }))
+}
+
+#[tauri::command(async)]
+pub fn enqueue_jobs(state: State<'_, AppState>, kind: String) -> Result<serde_json::Value, String> {
+    do_enqueue_jobs(&state, crate::jobs::JobKind::parse(&kind)?)
 }
 
 #[tauri::command(async)]
@@ -3645,6 +3652,33 @@ mod tests {
         }
         assert_eq!(photo_path_by_id_core(&conn, "p1").unwrap(), "a:/primary.jpg");
         assert!(photo_path_by_id_core(&conn, "missing").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-16 / TC-A1：命令层幂等 —— 第二次调用 inserted=0、backlog 不变、总任务数不回退。
+    #[test]
+    fn enqueue_jobs_command_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("lumina-enqueue-idem-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, created_at, updated_at) VALUES ('p1','h1','t','t')",
+            [],
+        ).unwrap();
+        let state = build_state(conn, dir.clone()).unwrap();
+
+        let first = do_enqueue_jobs(&state, crate::jobs::JobKind::Embed).unwrap();
+        assert_eq!(first["inserted"].as_i64(), Some(1));
+        assert_eq!(first["backlog"].as_i64(), Some(1));
+        let second = do_enqueue_jobs(&state, crate::jobs::JobKind::Embed).unwrap();
+        assert_eq!(second["inserted"].as_i64(), Some(0), "第二次入队必须 inserted=0");
+        assert_eq!(second["backlog"].as_i64(), Some(1), "backlog 不得因重复入队增长");
+        let total: i64 = state.conn.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM jobs WHERE kind='embed'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(total, 1, "job_stats.total 必须保持不变");
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

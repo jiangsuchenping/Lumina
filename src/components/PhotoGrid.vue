@@ -13,6 +13,16 @@ import { computed, onMounted, onBeforeUnmount, ref, watch, nextTick } from "vue"
 import { openPhotoMenu } from "../photoContextMenu";
 import { logFrontend } from "../frontendLog";
 import { ratingBadge } from "../ratingLogic";
+// P1-14：几何计算交给纯函数，node:test 直接覆盖 D1/D4 判定。
+import {
+  gridColumns,
+  gridRowHeight,
+  gridTotalRows,
+  gridTotalHeight,
+  visibleRowRange,
+  scrollTopForIndex,
+  type GridLayout,
+} from "../virtualGridLogic";
 
 export interface Photo {
   id: string; name: string; takenAt: string;
@@ -65,26 +75,28 @@ function readLayoutVars() {
 }
 
 const total = computed(() => props.total);
-const rowHeight = computed(() => cardH.value + gap.value);
-// 列数（DESIGN §2）：max(1, floor((width - 2*pad + gap) / (minW + gap)))
-const columns = computed(() => {
-  const w = contentW.value;
-  if (w <= 0) return 1;
-  const c = Math.floor((w - 2 * padX.value + gap.value) / (minW.value + gap.value));
-  return Math.max(1, c);
-});
-const totalRows = computed(() => Math.ceil(total.value / columns.value));
+// P1-14：CSS 变量仍是唯一数据源，纯函数只负责计算（与 node 测试共用同一实现）。
+const layout = computed<GridLayout>(() => ({
+  cardH: cardH.value,
+  gap: gap.value,
+  padX: padX.value,
+  minW: minW.value,
+}));
+const rowHeight = computed(() => gridRowHeight(layout.value));
+const columns = computed(() => gridColumns(contentW.value, layout.value));
+const totalRows = computed(() => gridTotalRows(total.value, columns.value));
 // 占位总高：totalRows * rowHeight - gap（最后一行不留 gap）
-const totalHeight = computed(() => Math.max(0, totalRows.value * rowHeight.value - gap.value));
+const totalHeight = computed(() => gridTotalHeight(totalRows.value, layout.value));
 
 // 滚动位置
 const scrollTop = ref(0);
 // 渲染窗口：±BUFFER 行
 const BUFFER = 2;
-const firstRow = computed(() => Math.max(0, Math.floor(scrollTop.value / rowHeight.value) - BUFFER));
-const lastRow = computed(() =>
-  Math.min(totalRows.value - 1, Math.floor((scrollTop.value + viewportH.value) / rowHeight.value) + BUFFER)
+const rowRange = computed(() =>
+  visibleRowRange(scrollTop.value, viewportH.value, totalRows.value, layout.value, BUFFER)
 );
+const firstRow = computed(() => rowRange.value.firstRow);
+const lastRow = computed(() => rowRange.value.lastRow);
 
 // 当前要渲染的行号列表
 interface RowSlot { row: number; index: number; items: (Photo | null)[]; }
@@ -174,8 +186,7 @@ defineExpose({
   scrollTop: () => scrollTop.value,
   // 年份尺跳转：滚到第 index 张所在的行首（DESIGN §5.2，floor(offset/columns)*rowHeight）
   scrollToIndex(index: number) {
-    const r = Math.max(0, Math.floor(index / columns.value));
-    if (scroller.value) scroller.value.scrollTop = r * rowHeight.value;
+    if (scroller.value) scroller.value.scrollTop = scrollTopForIndex(index, columns.value, layout.value);
   },
 });</script>
 

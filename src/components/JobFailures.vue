@@ -2,37 +2,24 @@
 import { ref, onMounted, onBeforeUnmount } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 
-// P0-2 契约 §2.2：类型与后端 serde camelCase 输出逐字对应
-// P1-5（P0-2 契约扩展，T3.2）：新增 face_backfill
-export type JobKind = "embed" | "ocr" | "face" | "face_backfill";
-export type ErrorKind =
-  | "decode" | "missing" | "permission" | "unsupported" | "busy" | "unknown";
-
-export interface FailureRow {
-  jobId: string;
-  kind: JobKind;
-  photoId: string | null;
-  fileName: string;
-  filePath: string;
-  errorKind: ErrorKind;
-  errorHint: string;
-  errorMsg: string;
-  attempts: number;
-  finishedAt: string;
-}
-
-export interface FailureCounts { embed: number; ocr: number; face: number; faceBackfill: number; total: number }
+// P1-15：契约类型与纯判定抽到 failureModel.ts，node:test 可直接覆盖；
+// 模板 DOM 与中文文案逐字不变，这里只做薄调用。
+import {
+  FAILURE_TABS,
+  kindLabel,
+  countOf as countOfModel,
+  shortTime,
+  isBenignRetryError,
+  DISMISS_CONFIRM_TEXT,
+  type FailureRow,
+  type FailureCounts,
+  type JobKind,
+} from "../failureModel";
 
 const emit = defineEmits<{ (e: "close"): void; (e: "changed"): void }>();
 
-// kind 分组 Tab：null = 全部
-const TABS: { key: JobKind | "all"; label: string }[] = [
-  { key: "all", label: "全部" },
-  { key: "embed", label: "语义索引" },
-  { key: "ocr", label: "文字识别" },
-  { key: "face", label: "人脸" },
-  { key: "face_backfill", label: "人脸补漏" },
-];
+// kind 分组 Tab：null = 全部（P1-15：标签与顺序由纯模型定义）
+const TABS = FAILURE_TABS;
 
 const activeTab = ref<JobKind | "all">("all");
 const rows = ref<FailureRow[]>([]);
@@ -50,22 +37,9 @@ function kindParam(): string | null {
   return activeTab.value === "all" ? null : activeTab.value;
 }
 
-function kindLabel(k: string): string {
-  if (k === "embed") return "语义索引";
-  if (k === "ocr") return "文字识别";
-  if (k === "face_backfill") return "人脸补漏";
-  return "人脸";
-}
-
 /** Tab 徽标数：kind → camelCase 计数键（face_backfill → faceBackfill）。 */
 function countOf(k: JobKind | "all"): number {
-  if (k === "all") return counts.value.total;
-  if (k === "face_backfill") return counts.value.faceBackfill;
-  return counts.value[k];
-}
-
-function shortTime(iso: string): string {
-  return iso ? iso.slice(0, 10) : "";
+  return countOfModel(counts.value, k);
 }
 
 async function refreshCounts() {
@@ -128,7 +102,7 @@ async function retryRow(row: FailureRow) {
     await refreshCounts();
   } catch (e) {
     const msg = String(e);
-    if (msg.includes("已不存在") || msg.includes("不在失败状态")) {
+    if (isBenignRetryError(msg)) {
       rows.value = rows.value.filter((r) => r.jobId !== row.jobId);
       await refreshCounts();
     } else {
@@ -156,9 +130,7 @@ async function retryAll() {
 
 /** 忽略全部：需要二次确认（DESIGN §5.2）。忽略只改任务状态，不动照片。 */
 async function dismissAll() {
-  const ok = window.confirm(
-    "确定忽略这些失败项吗？\n\n只是不再提示，不会删除照片或影响已建索引。"
-  );
+  const ok = window.confirm(DISMISS_CONFIRM_TEXT);
   if (!ok) return;
   busy.value = true;
   try {
