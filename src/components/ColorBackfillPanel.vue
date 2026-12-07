@@ -81,6 +81,10 @@ async function cancelBackfill() {
     actionError.value = `取消回填失败: ${e}`;
   }
 }
+
+// 真机 TC-Z2（2026-12-07）：面板打开即拉报告——此前 onMounted 只 import 未调用，
+// 报告永不加载、永久停在「读取中…」。
+onMounted(loadReport);
 </script>
 
 <template>
@@ -166,7 +170,7 @@ async function cancelBackfill() {
 .cb-red { background: #e5484d; } .cb-orange { background: #f76b15; }
 .cb-yellow { background: #f5d90a; } .cb-green { background: #30a46c; }
 .cb-cyan { background: #00b8c4; } .cb-blue { background: #3e63dd; }
-.cb-purple { background: #8e4ec6; } .cb-gray { background: #8b8d98; }
+.cb-purple { background: #8e4ec6; } .cb-monochrome { background: #8b8d98; }
 .cb-bucket-name { flex: 1; color: #6b7280; }
 .cb-bucket-n { font-variant-numeric: tabular-nums; font-weight: 600; }
 .cb-actions {

@@ -35,7 +35,9 @@ export const COLOR_BUCKETS = [
   "cyan",
   "blue",
   "purple",
-  "gray",
+  // 契约第 8 桶 = monochrome（dominant_color.rs BUCKETS / SPEC §2.1）；
+  // 真机 TC-Z2（2026-12-07）曾误写 "gray"，导致黑白桶计数在面板丢失。
+  "monochrome",
 ] as const;
 
 /** 与后端「limit 必须在 1 到 2000 之间」同一口径；null/undefined 取缺省 200。 */

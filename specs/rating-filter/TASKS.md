@@ -52,6 +52,13 @@
 
 - `src/filterLogic.ts`：`FilterInput`/`FilterDraft` 加可选 `minRating`；抽出私有 `validMinRating`（只认 1..=5 整数，0/越界/小数/NaN 一律当作「没设条件」），`buildFilterInput`、`isFilterActive`、`filterChips`、`stripChip`、`ChipKey` 五处同步。
 - `src/components/FilterPanel.vue`：`.fp-grid` 之后、标签之前插入「星级下限」5 星控件；`toggleRating` 点同一颗取消。这里**刻意不额外 emit**——`draft` 是 reactive 对象，赋值和 `delete` 都会触发既有的 `watch(draft)` → `change`，与其它控件走同一条「即改即发」路径，避免出现两套提交时机。
+
+### 2026-12-07 · 真机 TC-R6 执行与 bug 修复
+
+- 真机（发布包 + CDP 9222）首次执行 R6a–e，**发现 bug**：点 ≥3 星后 topbar 计数恒 `266 张`、网格 36 张永久骨架、`initVirtualGrid 缓存页数=0`；手动 `invoke filter_photos` 复现 `missing field tagIds`。
+- 根因：`buildFilterInput` 无标签条件时不输出 `tagIds` 键（条件输出），而 `FilterInput.tag_ids: Vec<String>` 无 `#[serde(default)]`（`Option` 缺失宽容、`Vec` 不宽容）→ IPC 反序列化报错 → `App.vue ensurePages` 静默 catch → 页 0 永不加载。三层自动化（Rust 直造结构体 / TS 只测输出键名 / 契约只测键名）全漏。
+- 修复：`filter.rs` `tag_ids` 加 `#[serde(default)]` + 失败测试 `filter_input_json_without_tag_ids_deserializes`（先红后绿，错误信息与真机逐字一致）。
+- 复验（重新打包后真机）：≥3 星 → `1 张` ✓、清条件 → `266` ✓、2026 年 + ≥3 交集 = `1 张` ✓、chip 逐个移除恢复 ✓、清空筛选 → `266` ✓（R6a–e 全过）。`cargo test --lib filter` 19 passed、test-all 23 组 0 失败。
 - 纪律：同一文件的三处改动（脚本 / 模板 / 样式）分三条消息提交，改完 `grep -n` 回读核对 12 处标记全部落地，未只凭编辑成功提示判定。
 
 ### 2026-12-06 · 验收与打包（阶段 4）

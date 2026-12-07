@@ -31,6 +31,9 @@ pub struct FilterInput {
     pub camera_model: Option<String>,
     pub lens_model: Option<String>,
     pub color_bucket: Option<String>,
+    /// 空数组 = 不过滤标签（J5）。`default`：前端无标签条件时不输出该键
+    /// （真机 TC-R6 修复，见 `filter_input_json_without_tag_ids_deserializes`）。
+    #[serde(default)]
     pub tag_ids: Vec<String>,
     pub taken_from: Option<String>, // YYYY-MM-DD
     pub taken_to: Option<String>,   // YYYY-MM-DD
@@ -538,6 +541,23 @@ mod tests {
         assert_eq!(zero.total, base.total, "0 归一为不限");
         assert_eq!(ids(&none), ids(&base));
         assert_eq!(ids(&zero), ids(&base));
+    }
+
+    /// 真机 TC-R6（2026-12-07）：前端 `buildFilterInput` 无标签条件时**不输出** `tagIds`
+    /// （filterLogic.ts L122-123 条件输出），而 `tag_ids: Vec<String>` 若无 `serde(default)`
+    /// 会在 IPC 反序列化时报 `missing field tagIds` → `ensurePages` 静默 catch →
+    /// 筛选一激活网格卡死骨架。J5 语义「空对象 = 无筛选」要求入参字段全可缺省。
+    #[test]
+    fn filter_input_json_without_tag_ids_deserializes() {
+        let v: FilterInput =
+            serde_json::from_str(r#"{"limit":200,"offset":0,"minRating":3}"#).unwrap();
+        assert!(v.tag_ids.is_empty(), "缺 tagIds 应宽容为不限");
+        assert_eq!(v.min_rating, Some(3));
+        assert!(v.year.is_none());
+
+        // 空对象 = 无筛选（J5）
+        let v: FilterInput = serde_json::from_str(r#"{"limit":10,"offset":0}"#).unwrap();
+        assert!(v.tag_ids.is_empty());
     }
 
     /// R3：越界拒绝且无副作用；无匹配时返回空页而非错误。

@@ -63,6 +63,9 @@ test("TC-Z1d sortedBuckets 降序、同序按名、缺桶补零", () => {
   const rows = sortedBuckets({ green: 9, blue: 3, red: 3 });
   assert.equal(rows.length, COLOR_BUCKETS.length);
   assert.equal(rows.length, 8);
+  // 契约第 8 桶必须与 dominant_color.rs BUCKETS 一致（真机 TC-Z2 曾漂移成 gray）
+  assert.ok(COLOR_BUCKETS.includes("monochrome"), "第 8 桶应为 monochrome");
+  assert.ok(!COLOR_BUCKETS.includes("gray"), "不应存在 gray 桶");
   assert.deepEqual(rows[0], ["green", 9]);
   assert.deepEqual(rows[1], ["blue", 3]);
   assert.deepEqual(rows[2], ["red", 3]);

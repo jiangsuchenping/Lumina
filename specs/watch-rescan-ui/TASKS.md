@@ -37,3 +37,5 @@
 ## 完成记录
 
 （2026-12-07）Y1.1–Y3.4 全部完成，TASKS 10/10。自动化验收全过：`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules、`test:watch-rescan` 8 + 14 个 node 组全 OK、`check-specs` 25 目录 0 警告。断链复核：`invoke("watch_rescan", { rootId })` 前端已接入。release 重打包完成。真机 TC-U2～U4 留用户，执行前 SPEC 不翻「已验收」。
+
+（2026-12-07 追加）真机部分执行：**TC-U2 过**（下拉列出 Pictures/Downloads 全部根 + 上次扫描时间，只读）、**TC-U4b 过**（连点两次：第一次后「重扫中…」`disabled=true`、第二次被挡不重复触发、完成后恢复）；**TC-U3/U4a 待用户确认**（放新照片进 Downloads / 改根为失效路径，涉真实目录与库配置）。同日发布 zip 因真机修复三处 bug（tagIds serde / onMounted / monochrome 色桶）重打：**9,855,752 B**、内含 lumina.exe 27,304,448 B。SPEC 保持「实现中」（U3/U4a 未过）。

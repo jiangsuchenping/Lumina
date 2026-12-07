@@ -63,4 +63,11 @@
 
 **实测汇总**：`cargo test --lib` 271 passed / `cargo check --lib` 0 error 0 warning / `npm run build` ✓ 77 modules / `test:color-backfill` 5 passed / `test:contract` 2 passed / 13 个 node 脚本全 OK / `check-specs` 24 目录 0 警告 / release 构建并打包。
 
-**遗留**：真机 TC-Z2～Z5（报告数字对照、回填后筛选可见、取消、统计刷新）留用户执行，见 TESTPLAN §4 与真机手册批次 2；全过后翻「已验收」。
+**遗留**：~~真机 TC-Z2～Z5 留用户~~ → 2026-12-07 已执行（见下节）；批次 2 剩余 A4/B5/U3/U4a 待用户确认，与本模块无关。
+
+**2026-12-07 · 真机 TC-Z2～Z5 执行与两处 bug 修复**
+
+- **bug②**：打开面板永久「读取中…」（`color_report` 手动 invoke 正常返回）。根因 `ColorBackfillPanel.vue` 的 `onMounted` 只 import 从未调用 → 报告永不加载；12 个 import `onMounted` 的组件中唯一漏调者（已 grep 全量核对）。修复：`onMounted(loadReport)` + 注释标注真机出处。
+- **bug③**：报告分桶缺黑白照片计数（后端 `byBucket.monochrome=1` 面板不显示）。根因 `colorBackfillLogic.ts` `COLOR_BUCKETS` 第 8 桶误写 `gray`，而契约（`dominant_color.rs BUCKETS` / SPEC §2.1）第 8 桶是 `monochrome`——契约漂移致该桶计数被 `sortedBuckets` 丢弃。修复：桶名改 `monochrome` + 面板 CSS `.cb-gray`→`.cb-monochrome` + 单测加双向断言（含 monochrome、不含 gray）防回归。
+- **复验**（三修复重新打包后真机）：Z2 报告加载「已上色 119 / 271（剩余 152）」且分桶 `monochrome | 82` 正常显示 ✓；Z3 limit50「回填完成：处理 50 · 跳过 0 · 失败 0 · 剩余 219」✓；Z4 全量回填中取消「已取消：处理 67 · 跳过 0 · 失败 0 · 剩余 152」、报告刷新 119/271、按钮恢复 ✓；Z5 统计行与失败数在结果文案 ✓。`test:color-backfill` 6 passed、test-all 23 组 0 失败。
+

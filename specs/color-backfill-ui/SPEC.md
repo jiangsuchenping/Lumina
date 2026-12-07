@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P1-17 |
-| 状态 | 实现中（2026-12-07：TASKS 12/12，Z1–Z5 自动化全过；真机 TC-Z2～Z5 留用户，全过后翻「已验收」） |
+| 状态 | 已验收（2026-12-07：TASKS 12/12，Z1–Z5 自动化全过 + 真机 TC-Z2～Z5 全过——期间发现并修复 2 个 bug（`onMounted` 漏调用致面板永久「读取中…」；`COLOR_BUCKETS` 第8桶 gray→monochrome 致黑白桶计数丢失），修复后报告/limit50/中途取消/统计与筛选保持全过，见 TASKS 完成记录与真机手册批次 2e） |
 | 优先级 | P1（补断链，不改后端） |
 | 依赖 | P1-3 `dominant-color`（命令与契约）、P1-4 `multi-filter`（颜色筛选出口） |
 | 影响模块 | `src/colorBackfillLogic.ts`（新增）、`src/components/ColorBackfillPanel.vue`（新增）、`src/App.vue`、`tests/colorBackfillLogic.test.mjs`（新增）、`tests/contract.test.mjs`、`package.json`、`scripts/test-all.sh` |
