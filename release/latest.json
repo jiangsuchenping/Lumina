@@ -1,11 +1,11 @@
 {
-  "version": "0.1.1",
-  "notes": "在线升级能力上线：侧栏「检查更新」+ 每 30 分钟自动检查一次版本（只提示不自动安装）；同时修复真机反馈的三个问题（人脸补漏点击无反应 / 重扫目录重复 / 删除照片后仍显示且定位报文件不存在）",
-  "pub_date": "2026-12-08T08:23:39Z",
+  "version": "0.1.2",
+  "notes": "与 v0.1.1 功能相同，仅版本号不同：用于验证已安装 v0.1.1 的应用能自动发现并升级到 v0.1.2（下载 → Ed25519 验签 → 静默安装 → 重启）",
+  "pub_date": "2026-12-08T08:28:04Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTzJmNmlCRW9nM21XblB5TzBuS0F5eVpibGFVNHY1NHVjU0M3M3ovblpDSjduVlpVTXEvMjhMMW13YVl3VWhuOUdwSnNHelB0ek5obnFOalZUVEpDZWFIYk9jZDlqNEFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzE4MjA5CWZpbGU6THVtaW5hXzAuMS4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuMQp0Mms4K01LdFpzQk45dVkyRzM4d043QVU0WWpXd3B6NVlXMytGUXJXclhlUzVKTndDOEJuSFdBV01ZbFBGaWsxLzZ1bU9IK21SNWhwb3lJK2wwZElCQT09Cg==",
-      "url": "https://github.com/jiangsuchenping/Lumina/releases/download/v0.1.1/Lumina_0.1.1_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTzJmNmlCRW9nM3R5ZE9zUXVNN0diVmw4UEpDUXJ3eHNUaENEWEg3ZCtlVkx1TVRkUnB1MWxUWEZIYzhRa3pxa2d5V1VTTkdHTnFGTU9NdUJOYTdiOTJFSy9jQitqTUFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzE4NDc2CWZpbGU6THVtaW5hXzAuMS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuMgppRmZ4ODVVWld1Q29veW9rU0xUOS9XRnFQWWgySnZsRHZ6ZnFhVjM5QlZrY1RLeUZRYmhuQ3ZVZ2JxSVpzTExnWUJXcHpZNWJvMHBUUit3R1MybGtDUT09Cg==",
+      "url": "https://github.com/jiangsuchenping/Lumina/releases/download/v0.1.2/Lumina_0.1.2_x64-setup.exe"
     }
   }
 }
