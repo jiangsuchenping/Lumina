@@ -1,1 +1,1 @@
-{"main-capability":{"identifier":"main-capability","description":"主窗口基础权限 + 原生目录选择对话框 + 主题切换（原生标题栏跟随界面深浅色）","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-set-theme","dialog:allow-open"]}}
+{"main-capability":{"identifier":"main-capability","description":"主窗口基础权限 + 原生目录选择对话框 + 主题切换（原生标题栏跟随界面深浅色）","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-set-theme","dialog:allow-open","updater:default","process:allow-restart"]}}

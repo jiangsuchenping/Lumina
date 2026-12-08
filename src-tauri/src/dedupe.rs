@@ -270,10 +270,15 @@ fn ensure_no_active_overlap(conn: &Connection, targets: &[DedupeTarget]) -> Resu
 /// 规则：照片级未隐藏，且（无文件记录 或 至少还有一个未隐藏的文件副本）。
 /// 子查询内固定用 `vf` 别名，避免与调用方外层的 `f` 冲突。
 pub fn photo_visible_where(photo_alias: &str) -> String {
+    // 可见 = 未被整张去重移除，且至少有一个「既未去重移除、也未标缺失」的文件副本。
+    // is_missing 过滤（2026-12-08）：用户删掉原图后该副本被标 is_missing=1，
+    // SPEC §99 要求「变灰/消失」——此前只过滤 dedupe_removed，导致删掉的照片仍显示在网格、
+    // 点定位又报「文件不存在」。多副本照片只要还有一份存在仍可见。
     format!(
         "{a}.dedupe_removed = 0 AND (\
            NOT EXISTS (SELECT 1 FROM files vf WHERE vf.photo_id = {a}.id) \
-           OR EXISTS (SELECT 1 FROM files vf WHERE vf.photo_id = {a}.id AND vf.dedupe_removed = 0))",
+           OR EXISTS (SELECT 1 FROM files vf WHERE vf.photo_id = {a}.id \
+                      AND vf.dedupe_removed = 0 AND vf.is_missing = 0))",
         a = photo_alias
     )
 }
@@ -281,9 +286,11 @@ pub fn photo_visible_where(photo_alias: &str) -> String {
 /// 主文件路径标量子查询：只在未隐藏文件里选，优先 `role='primary'`，
 /// 再回退到 id 最小的可见文件（保证 exact 隐藏主副本后路径自动切换）。
 pub fn visible_file_path_select(photo_alias: &str) -> String {
+    // 只从「未去重移除且未标缺失」的副本里选主路径；is_missing=1 的副本路径已失效
+    // （文件被删），选它会让「定位文件」报「文件不存在」。优先 role='primary'，再回退 id 最小。
     format!(
         "(SELECT vf.path FROM files vf \
-          WHERE vf.photo_id = {a}.id AND vf.dedupe_removed = 0 \
+          WHERE vf.photo_id = {a}.id AND vf.dedupe_removed = 0 AND vf.is_missing = 0 \
           ORDER BY CASE WHEN vf.role = 'primary' THEN 0 ELSE 1 END, vf.id \
           LIMIT 1)",
         a = photo_alias
@@ -1326,5 +1333,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_x);
         let _ = std::fs::remove_dir_all(&dir_ab);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    /// 2026-12-08：删除原图（is_missing=1）后，照片应从所有视图消失（SPEC §99「变灰/消失」）。
+    /// 此前 photo_visible_where 只过滤 dedupe_removed，删掉的照片仍显示、定位又报「文件不存在」。
+    #[test]
+    fn missing_files_hidden_from_all_views() {
+        let conn = setup();
+        // p1 单副本、p2 双副本（用于验证「还有一份存在仍可见」）
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, taken_at, created_at, updated_at) VALUES ('p1','h1','2020-05-01T00:00:00Z','t','t')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO photos (id, content_hash, taken_at, created_at, updated_at) VALUES ('p2','h2','2021-06-01T00:00:00Z','t','t')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type) VALUES ('f1','p1','/a.png',1,'t','png')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type) VALUES ('f2a','p2','/b1.png',1,'t','png')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type) VALUES ('f2b','p2','/b2.png',1,'t','png')",
+            [],
+        ).unwrap();
+
+        // 初始：两张都可见
+        let page = crate::scanner::list_photos_page(&conn, 10, 0).unwrap();
+        assert_eq!(page.total, 2, "初始两张都可见");
+
+        // p1 的唯一副本被删（标缺失）→ 整张应从列表消失
+        conn.execute("UPDATE files SET is_missing=1 WHERE id='f1'", []).unwrap();
+        let page = crate::scanner::list_photos_page(&conn, 10, 0).unwrap();
+        assert_eq!(page.total, 1, "p1 唯一副本缺失后应从列表消失");
+        assert!(visible_photo_ids(&conn).unwrap().get("p1").is_none(), "p1 不应在可见集合");
+        // 路径选择应返回 NULL（没有可用的存在副本）
+        let fp: Option<String> = conn.query_row(
+            &format!("SELECT {} FROM photos p WHERE p.id='p1'", visible_file_path_select("p")),
+            [], |r| r.get(0),
+        ).unwrap();
+        assert!(fp.is_none(), "p1 全部副本缺失时路径应为 NULL（不再指向已删文件）");
+
+        // p2 删掉一个副本，另一个仍在 → 仍可见，且路径指向仍存在的那个
+        conn.execute("UPDATE files SET is_missing=1 WHERE id='f2a'", []).unwrap();
+        let page = crate::scanner::list_photos_page(&conn, 10, 0).unwrap();
+        assert_eq!(page.total, 1, "p2 仍有一个副本存在，仍可见");
+        let fp2: String = conn.query_row(
+            &format!("SELECT {} FROM photos p WHERE p.id='p2'", visible_file_path_select("p")),
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(fp2, "/b2.png", "路径应跳过缺失副本，指向仍存在的 /b2.png");
+
+        // 年份视图、统计也应排除缺失照片
+        let year_sum: i64 = crate::scanner::list_years(&conn).unwrap().iter().map(|b| b.count).sum();
+        assert_eq!(year_sum, 1, "年份视图应只剩 p2");
     }
 }

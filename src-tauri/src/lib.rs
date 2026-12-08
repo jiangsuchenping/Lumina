@@ -40,6 +40,10 @@ pub fn run() {
     // 前端读状态渲染修复页。绝不在这里 panic / 返回 Err。
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // 在线升级：updater 负责查 latest.json / 下载 / 校验签名 / 跑安装器，
+        // process 提供 relaunch（安装完成后自动重启）。两者均为官方插件，无额外配置项。
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let data_dir = match app.path().app_data_dir() {
                 Ok(d) => d,

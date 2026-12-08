@@ -97,6 +97,7 @@ params![format!("{}%", prefix.trim_end_matches(['/', '\\']))]
 
 - 我把手机里的 200 张照片拷进 `D:\Photos`，切回 Lumina 就能看到它们，不需要点任何按钮。
 - 我在资源管理器里删掉一张照片，Lumina 里它变灰/消失（记录保留、`is_missing=1`，符合"原图不动、记录可留"）。
+  - **2026-12-08 落实口径**：此前只标 `is_missing=1`、视图仍照旧显示（`dedupe::photo_visible_where` 只过滤 `dedupe_removed`），用户看到的是「删了还在、点定位报文件不存在」。现已在 `photo_visible_where` / `visible_file_path_select` 两处补 `is_missing=0` 过滤——缺失照片**从列表、年份尺、统计、搜索、归档全部视图消失**，多副本照片只要还有一份存在仍可见；文件回来（重扫或 watcher Upsert）即恢复显示。已知副作用：整块目录离线（如移动盘拔出）期间该目录照片会全部暂时消失，插回后恢复。
 - 我把 `a.jpg` 改名成 `b.jpg`，Lumina 里不会变成两条记录，也不会重新算一遍向量。
 - 我插上移动硬盘，Lumina 自动开始索引新盘；我拔掉它，Lumina 提示"离线"而不是报错弹窗。
 - 我拷 3000 张照片进去，Lumina 不会卡死，也不会把 CPU 打满——它在后台排队慢慢来。

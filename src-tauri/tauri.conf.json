@@ -1,7 +1,7 @@
 {
   "$schema": "./gen/schemas/desktop-schema.json",
   "productName": "Lumina",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.lumina.photo",
   "build": {
     "devUrl": "http://localhost:5173",
@@ -29,7 +29,9 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/icon.ico",
       "icons/32x32.png",
@@ -37,5 +39,15 @@
       "icons/128x128@2x.png"
     ]
   },
-  "plugins": {}
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERFMjA0QTA0QTJGRUQ5Q0UKUldUTzJmNmlCRW9nM29kRlBXczFaOE44OEFpbDQ4dzZoaS96Zjk4QXRvaGs0aThFNVp4ZjJodEUK",
+      "endpoints": [
+        "https://github.com/jiangsuchenping/Lumina/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
 }

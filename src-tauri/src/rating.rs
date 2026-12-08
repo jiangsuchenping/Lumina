@@ -78,7 +78,8 @@ mod tests {
                  photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
                  path TEXT NOT NULL,
                  role TEXT,
-                 dedupe_removed INTEGER NOT NULL DEFAULT 0);",
+                 dedupe_removed INTEGER NOT NULL DEFAULT 0,
+                 is_missing INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
         conn

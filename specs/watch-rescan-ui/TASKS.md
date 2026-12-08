@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-18 |
-| 当前进度 | **10 / 10** |
+| 当前进度 | **11 / 11** |
 | 迁移编号占用 | 无 |
 | 前置 | P0-6 file-watcher-incremental-index |
 | 验收编号 | U1–U4，见 [`TESTPLAN.md`](./TESTPLAN.md) |
@@ -32,9 +32,15 @@
 - [x] **Y3.3** `specs/README.md` / `STATUS.md` / 真机手册 / 日志与长期记忆回填 —— **验证：** README 表行+P1-18 段、STATUS「最后更新」+P1 行+P1-18 完成表行、真机手册批次 2 加 U 组、当日日志与长期记忆均已回填
 - [x] **Y3.4** 构建 release 并重打包 `release/Lumina-0.1.0-win-x64.zip` —— **验证：** `npm run tauri build` `Finished release profile in 1m 40s`，`lumina.exe` 27,304,960 B @13:02:41；zip **9,855,224 B** @13:02:58，包内仅根目录 `lumina.exe`
 
+## 阶段 4 · 入口合并（2026-12-08 真机反馈）
+
+- [x] **Y4.1** 真机反馈「重扫目录与目录行 ▶ / 全部扫描重复」→ 核实三者底层同为 `scan_root_with_excludes`、`watch_rescan` 返回更弱（无 added/skipped/errors、无 `scan-progress`）→ 删除 `App.vue` 监听区 `.watch-rescan` 下拉/按钮及 `rescanBusy`/`rescanRoot`/`rescanDisabledReasonText`/`watchRescanLogic` import，保留 ▶ 与「全部扫描」—— **验证：** `grep -n "watch-rescan\|rescanRoot\|rescanSelectedRoot" src/App.vue` 0 命中；`npm run build` 78 modules / 223.88 kB 通过；`watch_rescan` 命令与 `watchRescanLogic.ts` 保留（TESTPLAN 契约仍校验其存在，`test:watch-rescan` 8 passed），真机手册 U 组四条改为对 ▶ 复核
+
 ---
 
 ## 完成记录
+
+（2026-12-08）真机反馈批次：Y4.1 完成，TASKS 11/11。同批次另修两处（不属本规范但同批真机反馈）：① 「人脸补漏 · 手动」点击无反应——根因是结果只写顶部 `message` 条，而该条被 `v-if="message && !faceMode"` 门控，改侧栏按钮下方 `faceBackfillMsg` 就地提示 + `faceBackfillBusy` 忙碌态；② 「删除照片后仍显示、点定位报文件不存在」——`photo_visible_where` / `visible_file_path_select` 补 `is_missing=0`。验证：`cargo test --lib` 285 passed、`cargo check --lib` 0 源码 warning、`npm run build` ✓、`check-specs` 28 目录 0 警告。改动未提交未推送。
 
 （2026-12-07）Y1.1–Y3.4 全部完成，TASKS 10/10。自动化验收全过：`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules、`test:watch-rescan` 8 + 14 个 node 组全 OK、`check-specs` 25 目录 0 警告。断链复核：`invoke("watch_rescan", { rootId })` 前端已接入。release 重打包完成。真机 TC-U2～U4 留用户，执行前 SPEC 不翻「已验收」。
 

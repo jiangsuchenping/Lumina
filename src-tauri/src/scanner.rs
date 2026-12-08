@@ -906,7 +906,10 @@ mod tests {
         }
         let gone = img_dir.join("p1.png").to_string_lossy().to_string();
         assert_eq!(is_missing(&conn, &gone), 1, "被删除的 p1 应标缺失");
-        assert_eq!(stats(&conn)["photos"], 3, "标缺失不应删 photos 行");
+        // 标缺失不删 photos 行：表行数仍 3；但可见数（stats）已降为 2（缺失照片从列表消失）
+        let raw: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(raw, 3, "标缺失不应删 photos 行");
+        assert_eq!(stats(&conn)["photos"], 2, "缺失照片应从可见统计中排除");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -942,7 +945,10 @@ mod tests {
         scan_root_with_excludes(&conn, &dir, &thumb_dir, &engine, &excludes, None);
         assert_eq!(is_missing(&conn, &kp), 0, "排除 skip 后 keep 仍应存在");
         assert_eq!(is_missing(&conn, &sp), 1, "被排除的 skip 文件应从索引消失（is_missing=1）");
-        assert_eq!(stats(&conn)["photos"], 2, "排除只标缺失，不删 photos 行");
+        // 排除只标缺失不删行：表行数仍 2；可见数降为 1（被排除的照片从列表消失）
+        let raw: i64 = conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(raw, 2, "排除只标缺失，不删 photos 行");
+        assert_eq!(stats(&conn)["photos"], 1, "被排除照片应从可见统计中排除");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

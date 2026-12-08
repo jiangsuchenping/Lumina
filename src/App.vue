@@ -8,10 +8,13 @@ import FaceAlbum from "./components/FaceAlbum.vue";
 import StartupError from "./components/StartupError.vue";
 // P1-13：StartupStatus 类型移到纯模型文件，供契约测试与 node 单测直接读取。
 import type { StartupStatus } from "./startupStatusModel";
-import { rescanTitle, rescanFailureLines, rescanDisabledReason } from "./watchRescanLogic";
 import JobFailures from "./components/JobFailures.vue";
 import IndexHealth from "./components/IndexHealth.vue";
 import ColorBackfillPanel from "./components/ColorBackfillPanel.vue";
+// 在线升级：查 GitHub Release 的 latest.json，下载签名安装包并重启（specs/online-update）
+import UpdatePanel from "./components/UpdatePanel.vue";
+// 升级副作用与共享状态（每 30 分钟自动检查一次版本，发现新版本只提示不自动安装）
+import { updateState, initUpdateService, stopAutoCheck, updateEntryText } from "./updateService";
 import DuplicateFinder from "./components/DuplicateFinder.vue";
 import FilterPanel from "./components/FilterPanel.vue";
 import XmpPanel from "./components/XmpPanel.vue";
@@ -283,6 +286,8 @@ async function refreshFailureCounts() {
 interface IndexAnomaly { total: number }
 const indexAnomalyCount = ref(0);
 const showIndexHealth = ref(false);
+// 在线升级面板开关（specs/online-update）：手动触发检查，绝不自动联网
+const showUpdate = ref(false);
 // P1-17 主色回填面板：回填完成后刷新筛选选项（颜色下拉）与顶部统计
 const showColorBackfill = ref(false);
 async function onColorBackfillChanged() {
@@ -387,44 +392,6 @@ async function refreshWatchStatus() {
   try {
     watchStatus.value = await invoke<WatchStatus>("watch_status");
   } catch { /* 读取失败保持上次值；active=false 即「未知/已暂停」 */ }
-}
-
-// P1-18：手动重扫目录（watch_rescan，CONTRACT.md §1）——指定某根全扫，补监听漏掉的变化。
-const rescanBusy = ref(false);
-const rescanSelectedRoot = ref("");
-const rescanTitleText = ref("");
-const rescanFailureText = ref("");
-let rescanResultTimer: number | null = null;
-
-const rescanDisabledReasonText = computed(() =>
-  rescanDisabledReason(roots.value, rescanSelectedRoot.value || null, rescanBusy.value),
-);
-
-async function rescanRoot() {
-  if (rescanBusy.value || !rescanSelectedRoot.value) return;
-  rescanBusy.value = true;
-  rescanTitleText.value = "";
-  rescanFailureText.value = "";
-  try {
-    const result: { ok: boolean; roots: number; failed: { path: string; reason: string }[] } =
-      await invoke("watch_rescan", { rootId: rescanSelectedRoot.value });
-    const label = roots.value.find((r) => r.id === rescanSelectedRoot.value)?.path ?? rescanSelectedRoot.value;
-    rescanTitleText.value = rescanTitle(result, label);
-    const lines = rescanFailureLines(result);
-    rescanFailureText.value = lines.map((l) => `${l.path}：${l.reason}`).join("\n");
-    await refreshWatchStatus();
-    void refreshIndexAnomaly();
-  } catch (e) {
-    rescanTitleText.value = `重扫失败：${e}`;
-  } finally {
-    rescanBusy.value = false;
-    if (rescanResultTimer !== null) window.clearTimeout(rescanResultTimer);
-    rescanResultTimer = window.setTimeout(() => {
-      rescanTitleText.value = "";
-      rescanFailureText.value = "";
-      rescanResultTimer = null;
-    }, 4000);
-  }
 }
 
 // T5.2：开关「自动监听目录变化」——写 settings.watch.enabled；开启立即启动，关闭立即停止。
@@ -791,18 +758,27 @@ async function onRemoveChip(key: string) {
 }
 
 /** P1-5 人脸补漏手动触发（绝不自动运行）：limit=null 走后端默认 500（CONTRACT §1）。 */
+const faceBackfillBusy = ref(false);
+// 结果反馈显示在侧栏按钮下方，不用顶部 `message` 条：`message` 被 `v-if="message && !faceMode"`
+// 门控，用户在「人物」模式下点补漏时完全看不到任何反馈（2026-12-08 真机「点击无反应」的根因之一）。
+const faceBackfillMsg = ref("");
 async function runFaceBackfill() {
+  if (faceBackfillBusy.value) return;
+  faceBackfillBusy.value = true;
+  faceBackfillMsg.value = "正在扫描候选脸…";
   try {
     const r = await invoke<FaceBackfillResult>("run_face_backfill", { limit: null });
-    message.value =
+    faceBackfillMsg.value =
       r.enqueuedJobs > 0
-        ? `人脸补漏：已入队 ${r.enqueuedJobs} 张候选照片（候选脸共 ${r.candidateFaces} 张，仅自动挂接相似归属，不改原图）`
+        ? `已入队 ${r.enqueuedJobs} 张（候选脸 ${r.candidateFaces} 张）：只挂接与现有人物足够相似的，其余保持未归属，稍后看「人物」面板变化。`
         : r.candidateFaces > 0
-          ? `人脸补漏：没有新入队的照片（候选脸 ${r.candidateFaces} 张已在队列中）`
-          : "人脸补漏：没有待处理的候选照片";
+          ? `候选脸 ${r.candidateFaces} 张都已在队列中或已跑过，本次没有新任务。`
+          : "没有待处理的候选照片（所有未归属人脸都已尝试挂接）。";
     await refreshJobStats();
   } catch (e) {
-    message.value = `人脸补漏启动失败: ${e}`;
+    faceBackfillMsg.value = `启动失败：${e}`;
+  } finally {
+    faceBackfillBusy.value = false;
   }
 }
 
@@ -1230,6 +1206,8 @@ function formatDate(iso: string) {
 }
 
 onMounted(async () => {
+  // 在线升级：读版本号 + 起「每 30 分钟自动检查一次」的定时器（与主链路无关，失败不影响启动）
+  void initUpdateService();
   // P1-14：TESTPLAN §4.4 的 CDP 脚本通过 window.__debugCacheSize 读缓存大小；
   // 仅 dev 构建暴露，发布版被 tree-shake 掉。
   if (import.meta.env.DEV) {
@@ -1308,6 +1286,8 @@ onBeforeUnmount(() => {
     window.clearTimeout(watchToastTimer);
     watchToastTimer = null;
   }
+  // 停掉升级自动检查定时器（避免卸载后还在发请求）
+  stopAutoCheck();
 });
 </script>
 
@@ -1403,12 +1383,15 @@ onBeforeUnmount(() => {
       <!-- P1-5 人脸补漏手动入口：绝不自动运行，点击才入队启动 -->
       <button
         class="index-health-entry"
+        :disabled="faceBackfillBusy"
         title="把与已有人物簇高度相似的未归属人脸自动挂接（只改索引，不碰原图）"
         @click="runFaceBackfill"
       >
-        <span>人脸补漏 · 手动</span>
+        <span>{{ faceBackfillBusy ? "人脸补漏 · 处理中…" : "人脸补漏 · 手动" }}</span>
         <span class="chev">›</span>
       </button>
+      <!-- 补漏结果就地反馈（两种视图下都可见，不依赖顶部 message 条） -->
+      <div v-if="faceBackfillMsg" class="face-backfill-msg">{{ faceBackfillMsg }}</div>
 
       <!-- P1-8 XMP sidecar 写回入口（默认关闭，面板内二次确认） -->
       <button
@@ -1429,6 +1412,19 @@ onBeforeUnmount(() => {
         <span>规则归档</span>
         <span class="chev">›</span>
       </button>
+
+      <!-- 在线升级入口（specs/online-update）：默认每 30 分钟自动检查一次版本，发现新版本只提示 -->
+      <button
+        class="index-health-entry"
+        :class="{ warn: updateState.hasUpdate }"
+        title="检查 GitHub 上是否有新版本（下载安装包前会校验签名；照片库不受影响）"
+        @click="showUpdate = true"
+      >
+        <span>{{ updateEntryText() }}</span>
+        <span class="chev">›</span>
+      </button>
+      <!-- 自动检查发现新版本的提示：贴在按钮旁，两种视图都可见 -->
+      <div v-if="updateState.notice" class="update-notice">{{ updateState.notice }}</div>
 
       <!-- P1-9 标签管理入口：新建/改名/删标签；给照片打标走右键菜单或查看器 -->
       <button
@@ -1456,30 +1452,6 @@ onBeforeUnmount(() => {
         />
         <span>自动监听目录变化</span>
       </label>
-      <!-- P1-18：手动重扫某扫描根（CONTRACT §1）；监听未启动也可用 -->
-      <div class="watch-rescan">
-        <select
-          v-model="rescanSelectedRoot"
-          :disabled="rescanBusy || rescanDisabledReasonText !== ''"
-          title="选择要重扫的目录"
-        >
-          <option value="">重扫目录…</option>
-          <option v-for="r in roots" :key="r.id" :value="r.id">{{ r.path }}</option>
-        </select>
-        <button
-          class="watch-rescan-btn"
-          type="button"
-          :disabled="rescanDisabledReasonText !== ''"
-          :title="rescanDisabledReasonText || '立即全扫所选目录'"
-          @click="rescanRoot"
-        >
-          {{ rescanBusy ? "重扫中…" : "重扫" }}
-        </button>
-      </div>
-      <div v-if="rescanTitleText || rescanFailureText" class="watch-rescan-result">
-        <div>{{ rescanTitleText }}</div>
-        <div v-if="rescanFailureText" class="watch-rescan-fail">{{ rescanFailureText }}</div>
-      </div>
 
       <div class="sidebar-foot">
         <div class="privacy-note">🔒 纯本地运行 · 原图永不移动</div>
@@ -1702,6 +1674,9 @@ onBeforeUnmount(() => {
         @close="showColorBackfill = false"
         @changed="onColorBackfillChanged"
       />
+
+      <!-- 在线升级面板：点侧栏「检查更新」才挂载（不挂载就不联网） -->
+      <UpdatePanel v-if="showUpdate" @close="showUpdate = false" />
 
       <!-- 重复与相似照片面板：点侧栏入口才挂载（2026-12-03；P1-7 加 apply/undo 后刷新主视图） -->
       <DuplicateFinder
@@ -2375,6 +2350,14 @@ body { margin: 0; }
 .index-health-entry .chev { color: var(--dim); font-size: 16px; }
 .index-health-entry.warn { border-color: var(--danger-line); background: var(--danger-bg); color: var(--danger-text); }
 .index-health-entry.warn .chev { color: var(--danger-text-strong); }
+/* 人脸补漏结果就地反馈：字号小于按钮、两行内换行，避免撑破侧栏宽度 */
+.face-backfill-msg {
+  margin: -2px 2px 6px; font-size: 12px; line-height: 1.45; color: var(--dim);
+}
+/* 自动检查发现新版本的提示：字号小于按钮、就地显示在入口下方 */
+.update-notice {
+  margin: -2px 2px 6px; font-size: 12px; line-height: 1.45; color: var(--ok-text);
+}
 
 /* 原图查看器 */
 .viewer {

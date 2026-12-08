@@ -84,14 +84,14 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | [`failure-automation/`](./failure-automation/SPEC.md) | 失败可见真机用例自动化（模型+e2e） | X1–X5 | P0-2、P0-1 | 真机减负 |
 | [`queue-automation/`](./queue-automation/SPEC.md) | 任务队列真机用例自动化（幂等+取消） | Y1–Y5 | P0-1、P1-13、P1-15 | 真机减负 |
 | [`color-backfill-ui/`](./color-backfill-ui/SPEC.md) | 主色回填前端入口（报告+回填+取消） | Z1–Z5 | P1-3、P1-4 | 多维筛选（补前端） |
-| [`watch-rescan-ui/`](./watch-rescan-ui/SPEC.md) | 监听重扫目录前端入口（指定根全扫） | U1–U4 | P0-6 | 监听（补前端） |
+| [`watch-rescan-ui/`](./watch-rescan-ui/SPEC.md) | 监听重扫目录前端入口（指定根全扫；2026-12-08 入口合并到目录行 ▶） | U1–U4 | P0-6 | 监听（补前端） |
 | [`watcher-f3-automation/`](./watcher-f3-automation/SPEC.md) | 文件监听 F3 真机用例自动化（删除与放回） | V1–V2 | P0-6 | 真机减负 |
 | [`index-report-scale/`](./index-report-scale/SPEC.md) | 索引报告 10 万条量级自动化（E6 计时） | R1–R2 | P0-5 | 真机减负 |
 | [`watcher-f6-automation/`](./watcher-f6-automation/SPEC.md) | 文件监听 F6 真机用例自动化（离线与恢复） | W1–W2 | P0-6、P1-19 | 真机减负 |
 
 **P1-17 `color-backfill-ui`（2026-12-07 补立）**：全量盘点前后端命令覆盖时发现 P1-3 的 `backfill_colors` / `cancel_color_backfill` / `color_report` 三条命令**前端零入口**，而 `App.vue` 里两个契约 interface 定义了却从未使用（死代码）；`scanner.rs` 只在扫描时顺带算主色，历史库的颜色筛选因此永远为空。本模块把类型来源抽到 `src/colorBackfillLogic.ts`，补报告面板 + 回填/取消入口，回填完成刷新筛选选项，验收编号 Z1–Z5；不改后端、不改 schema、不自动回填。**2026-12-07 实现收口**：TASKS 12/12，Z1–Z5 自动化全过（`npm run test:color-backfill` 5 passed、`test:contract` 2 passed、`cargo test --lib` 271 passed、`npm run build` 77 modules / 2.23s、13 个 node 脚本全 OK、`check-specs` 24 目录 0 警告）；真机 TC-Z2～Z5 留用户。
 
-**P1-18 `watch-rescan-ui`（2026-12-07 补立）**：继续用前后端命令覆盖盘点，发现 P0-6 的 `watch_rescan`（指定某扫描根手动全扫、补漏监听漏掉的变化）前端零入口——监听只被动收事件，用户没有「这一根重新扫一遍」的主动手段。本模块复用已有 `list_roots` 数据（每根带 `id`）在监听状态区加「重扫目录…」入口，调 `watch_rescan({rootId})`，验收编号 U1–U4；不改后端、监听未启动也不禁用重扫。**2026-12-07 实现收口**：TASKS 10/10，U1–U4 自动化全过（`npm run test:watch-rescan` 8 passed、`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules / 4.25s、14 个 node 组全 OK、`check-specs` 25 目录 0 警告）；release `lumina.exe` 27,304,960 B、zip 9,855,224 B。真机 TC-U2～U4 留用户。
+**P1-18 `watch-rescan-ui`（2026-12-07 补立）**：继续用前后端命令覆盖盘点，发现 P0-6 的 `watch_rescan`（指定某扫描根手动全扫、补漏监听漏掉的变化）前端零入口——监听只被动收事件，用户没有「这一根重新扫一遍」的主动手段。本模块复用已有 `list_roots` 数据（每根带 `id`）在监听状态区加「重扫目录…」入口，调 `watch_rescan({rootId})`，验收编号 U1–U4；不改后端、监听未启动也不禁用重扫。**2026-12-07 实现收口**：TASKS 10/10，U1–U4 自动化全过（`npm run test:watch-rescan` 8 passed、`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules / 4.25s、14 个 node 组全 OK、`check-specs` 25 目录 0 警告）；release `lumina.exe` 27,304,960 B、zip 9,855,224 B。真机 TC-U2～U4 留用户。**2026-12-08 真机反馈后入口合并**：用户指出「重扫目录」与目录行 ▶ /「全部扫描」重复，核实三者底层同为 `scan_root_with_excludes`、`watch_rescan` 返回最弱，遂删除监听区下拉与按钮（TASKS 加 Y4.1，11/11），保留 ▶/全部扫描；`watch_rescan` 命令与 `watchRescanLogic.ts` 保留但暂无 UI 调用方，唯一丢失能力＝重扫「已停用」的根，真机 U 组改为对 ▶ 复核。
 
 **P1-19 `watcher-f3-automation`（2026-12-08 补立）**：P0-6 TC-F3（删除与放回）此前标「需用户真实目录删图，按红线留用户」，但已有 `watch_e2e.rs` 的临时库 + 真实 OS 事件框架（F1/F2/F4 已跑通），F3 的 `files.is_missing` 与 photos 行判定完全可在临时库自动化、不碰用户原图。本模块加 `tc_f3_delete_and_restore`，验收编号 V1–V2；不改后端/schema/契约。**2026-12-08 实现收口**：TASKS 8/8，F3 连跑 3 轮稳定；**自动化抓到真实生产缺陷并修复**——`scan_root_with_excludes` 的 `mark_missing_files` 时序颠倒（walk 后 mark 把扫描到的文件全标缺失），已移到 walk 前；lib 282 passed、watch_e2e 4 passed、check-specs 26 目录 0 警告。真机 TC-F3-real 只留界面复核。
 
@@ -114,8 +114,11 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | 目录 | 功能 | 验收编号 | 依赖 | 对应梯队项 |
 |---|---|---|---|---|
 | [`archive-rules/`](./archive-rules/SPEC.md) | 规则归档与可撤销移动 | O1–O11 | P1-1、P1-2、P1-6、P0-6 | 规则归档 |
+| [`online-update/`](./online-update/SPEC.md) | 应用内检查更新与自动安装 | T1–T7 | 无（复用 GitHub Releases） | 分发能力 |
 
 ✅ 状态**已验收**（2026-12-04 P2-1 实现收口，TASKS 18/18、test-all 15 组 0 失败）。凡涉及移动文件的操作（执行/撤销/删规则）一律二次确认，见其 SPEC 红线段；迁移 `0010` 已落地（`SCHEMA_VERSION=10`）。
+
+**P2-2 `online-update`（2026-12-08 补立）**：用户提问「工具现在实现在线升级功能了吗？」，核查结论是完全没有任何升级能力——无 updater 插件、无 `plugins.updater` 配置、无版本显示、CSP 还挡住了前端联网，用户只能靠人告知去 GitHub 下载 zip 手动覆盖。本模块接官方 `tauri-plugin-updater` + `tauri-plugin-process`（Ed25519 验签、NSIS passive 安装、装完重启），把判定与文案抽到 `src/updateLogic.ts` 纯函数（node 单测 5 条），发版侧补 `scripts/gen-latest-json.mjs` 与 [`../docs/发版与在线升级.md`](../docs/发版与在线升级.md)，验收编号 T1–T7。**红线**：不点「检查更新」不联网、验签失败必须中止、私钥不入库、更新不碰照片库。T1–T3/T7 已自动化；T4–T6 需发布 v0.1.1 后真机执行。
 
 ---
 
