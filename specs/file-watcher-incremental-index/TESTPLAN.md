@@ -68,6 +68,10 @@ cargo test --lib                                            → 172 passed; 0 fa
 
 > `debounce_coalesces_same_path` 与 `debounce_flushes_after_window` 由同一个单测覆盖（它同时断言「后到者覆盖前到者」与「799ms 不 flush / 800ms flush 3 条」）；`normalize_*` 系列另有 11 条补充用例（folder/unknown/data/metadata/remove/empty_paths 等），共 27 条 watcher 单测。
 
+**P1-19 `watcher-f3-automation` 追加（2026-12-08）**：TC-F3（删除与放回）已用 `watch_e2e.rs::tc_f3_delete_and_restore` 在临时库 + 真实 OS 事件下自动化（连跑 3 轮稳定），不必再在用户真实目录做库内判定；真机只复核界面删/放回。该用例抓到 `scan_root_with_excludes` 的 is_missing 时序缺陷并已修复。详见 [`specs/watcher-f3-automation/`](../watcher-f3-automation/SPEC.md)。
+
+**P1-21 `watcher-f6-automation` 追加（2026-12-08）**：TC-F6（目录离线与恢复）已用 `watch_e2e.rs::tc_f6_offline_then_recover` 自动化（目录改名模拟离线，29.5s 检测 degraded、30.2s 恢复补扫，60s 用例不进 L1 轻量组），真机只复核界面不卡死。恢复补扫同时回归 P1-19 的 is_missing 时序修复。详见 [`specs/watcher-f6-automation/`](../watcher-f6-automation/SPEC.md)。
+
 ### 2.2 手工（真机）
 
 | 用例 | 对应验收 | 步骤 | 期望 / 阈值 |
@@ -88,8 +92,10 @@ cargo test --lib                                            → 172 passed; 0 fa
 | TC-F1 | ✅ 已自动化实测 | `src-tauri/tests/watch_e2e.rs::tc_f1_new_file_indexed_within_3s`。3 轮稳定 256~382ms，photos +1，embed 入队，批次 `[(1,0,1)]` |
 | TC-F2 | ✅ 已自动化实测 | 同上 `tc_f2_burst_500_files_coalesced`。500 张内容唯一 PNG，拷入 ~3.2s，flush 批次 **1 次**，files 表恰好 500 行、无重复；连跑 3 轮全过 |
 | TC-F4 | ✅ 已自动化实测 | 同上 `tc_f4_rename_keeps_photo_id`。改名后 photo_id 不变、photos 计数不变、旧路径 `is_missing=1` |
+| TC-F3 | ✅ 已自动化实测（P1-19） | 同上 `tc_f3_delete_and_restore`。删除后 `is_missing=1` 且 photos 行在、放回后 `is_missing=0`、photo_id 全程不变；连跑 3 轮稳定，批次 `[(1,0,1),(0,0,1),(1,0,1)]`。**抓到并修复 `scan_root_with_excludes` 的 is_missing 时序缺陷**（旧实现 walk 后 mark，把扫描到的文件全标缺失；已移到 walk 前）。真机只复核界面消失/恢复 |
 | TC-F8 | ✅ 自动化覆盖 | `commands::tests::watch_start_is_idempotent`（连点不累积） |
-| TC-F3 / F6 / F7 / F9 | ⬜ 未执行 | 需在**用户真实目录**删/改名图片（F3/F6），或需 CDP 9222（F7，实测未开放）、UNC 共享（F9）。按红线留用户执行；`SPEC.md` 不因此标「已验收」 |
+| TC-F6 | ✅ 已自动化实测（P1-21） | 同上 `watch_e2e.rs::tc_f6_offline_then_recover`。目录改名模拟离线：29.5s 内 degraded 含「目录离线」、无刷屏、photos 行不变；改回后 30.2s 内新增 ScanDir、`is_missing=0`、degraded 清空。恢复补扫同时回归 P1-19 的 is_missing 时序修复。用例 60s，**不进 L1 轻量组**。真机只复核界面不卡死 |
+| TC-F7 / F9 | ⬜ 未执行 | 需 CDP 9222（F7，实测未开放）、UNC 共享（F9）。按红线留用户执行；`SPEC.md` 不因此标「已验收」 |
 
 **自动化与手工的差异（重要，不得混淆）**：自动化版用 `start_watch` + **真实 OS 事件**（notify::RecommendedWatcher）+ 临时 SQLite 库 + 真实缩略图，跑完整 worker→flush 链路；data_dir 是临时目录，**不碰用户真实照片与真实库**。它验证的是后端入库语义，不验证 GUI 状态栏/前端事件订阅。
 

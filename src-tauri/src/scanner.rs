@@ -58,6 +58,10 @@ pub fn scan_root_with_excludes<'a>(
     );
     let root_id = ensure_root(conn, root);
 
+    // P1-19 修复：先集中标缺失，再由 walk 中 index_one 逐个重置「本次见到的」文件。
+    // 旧实现反过来了（walk 后 mark），导致扫描结束时根下所有存在文件都被误标 is_missing=1。
+    mark_missing_files(conn, &root_id);
+
     std::fs::create_dir_all(thumb_dir).ok();
 
     // 缩略图目录若落在扫描根目录下必须排除，否则扫描过程中生成的缩略图会被自索引。
@@ -122,7 +126,6 @@ pub fn scan_root_with_excludes<'a>(
         "UPDATE scan_roots SET last_scan_at=?1 WHERE id=?2",
         params![now, root_id],
     );
-    mark_missing_files(conn, &root_id);
 
     if let Some(cb) = on_progress {
         cb(added + skipped + errors, added, skipped);
@@ -863,6 +866,83 @@ mod tests {
         let list = list_photos(&conn, 10, 0);
         assert_eq!(list.len(), 3);
         assert!(list[0].get("id").is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// P1-19 回归保护：扫描结束后，只把本次未见到的文件标缺失，
+    /// 盘上仍存在的文件必须保持 is_missing=0。
+    /// 旧实现把 mark_missing_files 放在 walk 之后，会把所有文件（含存在的）全标 1，
+    /// 这个单测直接钉死「存在 vs 消失」的区分语义（毫秒级，不依赖 e2e）。
+    #[test]
+    fn scan_marks_only_absent_files_missing() {
+        let dir = fixture_dir();
+        let img_dir = dir.join("photos");
+        let thumb_dir = dir.join("thumbs");
+        std::fs::create_dir_all(&img_dir).unwrap();
+
+        for i in 0..3 {
+            DynamicImage::new_rgb8(100 + i * 10, 80)
+                .save(img_dir.join(format!("p{}.png", i)))
+                .unwrap();
+        }
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let engine = RustThumbnailer;
+
+        // 首扫：3 张全在，全部 is_missing=0
+        scan_root(&conn, &img_dir, &thumb_dir, &engine, None);
+        for i in 0..3 {
+            let p = img_dir.join(format!("p{}.png", i)).to_string_lossy().to_string();
+            assert_eq!(is_missing(&conn, &p), 0, "首扫后 p{} 应存在", i);
+        }
+
+        // 删掉 p1，再扫：p0/p2 仍 0，p1 才 1
+        std::fs::remove_file(img_dir.join("p1.png")).unwrap();
+        scan_root(&conn, &img_dir, &thumb_dir, &engine, None);
+        for i in [0usize, 2] {
+            let p = img_dir.join(format!("p{}.png", i)).to_string_lossy().to_string();
+            assert_eq!(is_missing(&conn, &p), 0, "再扫后仍存在的 p{} 不应被误标缺失", i);
+        }
+        let gone = img_dir.join("p1.png").to_string_lossy().to_string();
+        assert_eq!(is_missing(&conn, &gone), 1, "被删除的 p1 应标缺失");
+        assert_eq!(stats(&conn)["photos"], 3, "标缺失不应删 photos 行");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// P1-19 边界：排除目录与 mark_missing 的交互。
+    /// 语义 = 用户主动排除某目录后，该目录的文件应从索引「消失」（is_missing=1），
+    /// 而保留目录的文件仍 is_missing=0。验证 mark_missing（按根前缀标缺失、不识别 excludes）
+    /// 与 walk（跳过 excludes、不重置其文件）的组合是否达成这个语义。
+    #[test]
+    fn excludes_make_previously_indexed_files_missing() {
+        let dir = fixture_dir();
+        let keep = dir.join("keep");
+        let skip = dir.join("skip");
+        let thumb_dir = dir.join("thumbs");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&skip).unwrap();
+        DynamicImage::new_rgb8(30, 30).save(keep.join("k.png")).unwrap();
+        DynamicImage::new_rgb8(40, 40).save(skip.join("s.png")).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+        let engine = RustThumbnailer;
+        let kp = keep.join("k.png").to_string_lossy().to_string();
+        let sp = skip.join("s.png").to_string_lossy().to_string();
+
+        // 首扫无 excludes：两张都入库、都 is_missing=0
+        scan_root(&conn, &dir, &thumb_dir, &engine, None);
+        assert_eq!(is_missing(&conn, &kp), 0, "首扫 keep 应存在");
+        assert_eq!(is_missing(&conn, &sp), 0, "首扫 skip 应存在");
+
+        // 再扫带 excludes=[skip]：skip 文件应被标缺失，keep 仍存在
+        let excludes = vec![skip.to_string_lossy().to_string()];
+        scan_root_with_excludes(&conn, &dir, &thumb_dir, &engine, &excludes, None);
+        assert_eq!(is_missing(&conn, &kp), 0, "排除 skip 后 keep 仍应存在");
+        assert_eq!(is_missing(&conn, &sp), 1, "被排除的 skip 文件应从索引消失（is_missing=1）");
+        assert_eq!(stats(&conn)["photos"], 2, "排除只标缺失，不删 photos 行");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

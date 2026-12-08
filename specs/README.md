@@ -85,10 +85,19 @@ P0-1 是三个规范的前置；P0-3 紧随其后（队列一落地就会踩到 
 | [`queue-automation/`](./queue-automation/SPEC.md) | 任务队列真机用例自动化（幂等+取消） | Y1–Y5 | P0-1、P1-13、P1-15 | 真机减负 |
 | [`color-backfill-ui/`](./color-backfill-ui/SPEC.md) | 主色回填前端入口（报告+回填+取消） | Z1–Z5 | P1-3、P1-4 | 多维筛选（补前端） |
 | [`watch-rescan-ui/`](./watch-rescan-ui/SPEC.md) | 监听重扫目录前端入口（指定根全扫） | U1–U4 | P0-6 | 监听（补前端） |
+| [`watcher-f3-automation/`](./watcher-f3-automation/SPEC.md) | 文件监听 F3 真机用例自动化（删除与放回） | V1–V2 | P0-6 | 真机减负 |
+| [`index-report-scale/`](./index-report-scale/SPEC.md) | 索引报告 10 万条量级自动化（E6 计时） | R1–R2 | P0-5 | 真机减负 |
+| [`watcher-f6-automation/`](./watcher-f6-automation/SPEC.md) | 文件监听 F6 真机用例自动化（离线与恢复） | W1–W2 | P0-6、P1-19 | 真机减负 |
 
 **P1-17 `color-backfill-ui`（2026-12-07 补立）**：全量盘点前后端命令覆盖时发现 P1-3 的 `backfill_colors` / `cancel_color_backfill` / `color_report` 三条命令**前端零入口**，而 `App.vue` 里两个契约 interface 定义了却从未使用（死代码）；`scanner.rs` 只在扫描时顺带算主色，历史库的颜色筛选因此永远为空。本模块把类型来源抽到 `src/colorBackfillLogic.ts`，补报告面板 + 回填/取消入口，回填完成刷新筛选选项，验收编号 Z1–Z5；不改后端、不改 schema、不自动回填。**2026-12-07 实现收口**：TASKS 12/12，Z1–Z5 自动化全过（`npm run test:color-backfill` 5 passed、`test:contract` 2 passed、`cargo test --lib` 271 passed、`npm run build` 77 modules / 2.23s、13 个 node 脚本全 OK、`check-specs` 24 目录 0 警告）；真机 TC-Z2～Z5 留用户。
 
 **P1-18 `watch-rescan-ui`（2026-12-07 补立）**：继续用前后端命令覆盖盘点，发现 P0-6 的 `watch_rescan`（指定某扫描根手动全扫、补漏监听漏掉的变化）前端零入口——监听只被动收事件，用户没有「这一根重新扫一遍」的主动手段。本模块复用已有 `list_roots` 数据（每根带 `id`）在监听状态区加「重扫目录…」入口，调 `watch_rescan({rootId})`，验收编号 U1–U4；不改后端、监听未启动也不禁用重扫。**2026-12-07 实现收口**：TASKS 10/10，U1–U4 自动化全过（`npm run test:watch-rescan` 8 passed、`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules / 4.25s、14 个 node 组全 OK、`check-specs` 25 目录 0 警告）；release `lumina.exe` 27,304,960 B、zip 9,855,224 B。真机 TC-U2～U4 留用户。
+
+**P1-19 `watcher-f3-automation`（2026-12-08 补立）**：P0-6 TC-F3（删除与放回）此前标「需用户真实目录删图，按红线留用户」，但已有 `watch_e2e.rs` 的临时库 + 真实 OS 事件框架（F1/F2/F4 已跑通），F3 的 `files.is_missing` 与 photos 行判定完全可在临时库自动化、不碰用户原图。本模块加 `tc_f3_delete_and_restore`，验收编号 V1–V2；不改后端/schema/契约。**2026-12-08 实现收口**：TASKS 8/8，F3 连跑 3 轮稳定；**自动化抓到真实生产缺陷并修复**——`scan_root_with_excludes` 的 `mark_missing_files` 时序颠倒（walk 后 mark 把扫描到的文件全标缺失），已移到 walk 前；lib 282 passed、watch_e2e 4 passed、check-specs 26 目录 0 警告。真机 TC-F3-real 只留界面复核。
+
+**P1-20 `index-report-scale`（2026-12-08 补立）**：P0-5 TC-E6（10 万条造数库，`index_report` 5 次计时中位数 < 200ms）此前只靠真机 CDP 计时，从未自动化——而真正耗时来源是 `build_index_report` 的 SQLite 聚合查询。本模块用内存库造 10 万 photos + embeddings，直接测聚合 5 次取中位数并断言数字正确（防假达标），验收编号 R1–R2；不改后端/schema/契约。**2026-12-08 实现收口**：TASKS 8/8，内存库 10 万条 5 次中位数 **11ms**（阈值 200ms）+ 数字断言防假达标；`test-all.sh` L1 组补进 `watch_e2e` + `index_report_scale_e2e`；lib 282 passed、check-specs 27 目录 0 警告。真机 TC-E6-real 只测含 IPC 总耗时。
+
+**P1-21 `watcher-f6-automation`（2026-12-08 补立）**：P0-6 TC-F6（目录离线与恢复）此前标「需让目录不可访问 ≥30s，按红线留用户」，但 degraded/is_missing/ScanDir 判定全在后端，可用 `watch_e2e` 临时库 + 真实 OS 事件自动化（目录改名模拟离线）；恢复补扫还顺带回归 P1-19 的 is_missing 时序修复。验收编号 W1–W2；不改后端/schema/契约；用例约 60–90s，不进 L1 轻量组。实现进行中。
 
 **2026-12-03 深度评审修订顺序（仅文档）**：P1-6 产品语义 → P1-5 数据/队列模型 → P1-1 既有表迁移 → P1-4 查询契约 → P1-3 算法/状态机 → P1-8 XML/文件安全 → P1-2/P1-7 确认与测试闭环。
 

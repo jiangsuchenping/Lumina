@@ -47,7 +47,9 @@
 | TC-E2 | E2 | 手动删 2 个缩略图文件 → 点「检查缩略图」→ 点「补生成」 | 先列出 2 张；补生成后缺失归零，网格里这 2 张显示正常 |
 | TC-E3 | E3 | 点「重建语义索引」→ 确认 → 观察 `job-progress` | `embeddings` 先归零，再逐步回升，最终 = 266 |
 | TC-E5 | E5 | 记 `lumina.db` mtime → 打开面板 → 等 5 秒 → 再记 mtime | **两次 mtime 完全相同** |
-| TC-E6 | E6 | 10 万条造数库，CDP 计时 `index_report` | < 200ms（贴 5 次测量值，取中位数） |
+| TC-E6 | E6 | 10 万条造数库，CDP 计时 `index_report` | < 200ms（贴 5 次测量值，取中位数）。**聚合部分已自动化**（P1-20 `index_report_scale_e2e`：10 万条内存库 5 次中位数 **11ms**，数字断言防假达标）；真机只测含 Tauri IPC 的总耗时 |
+
+**P1-20 `index-report-scale` 追加（2026-12-08）**：TC-E6 的 `build_index_report` 聚合耗时已用内存库 10 万条自动化（5 次中位数 11ms），真机不再需要为「聚合是否 < 200ms」造数，只需在 CDP 上确认含 IPC 的总耗时仍达标。详见 [`specs/index-report-scale/`](../index-report-scale/SPEC.md)。
 
 ---
 

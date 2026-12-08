@@ -6,8 +6,9 @@
 #             + 启动性能 E2E（2：冷/温启动 <3s，临时库）
 #             + 埋点 E2E（1：真实扫描产出 [perf] 日志，perf-report.py 可聚合）
 #             + 5 个真实模型 E2E（13，CLIP/OCR/人脸全链路）
-#             + 真机监听 E2E（3：TC-F1/F2/F4，真实 notify + 临时库，不碰真实照片）
-#             + 轻量进程内 E2E（4 个二进制：crash/pagination/failure/queue，纯内存库）
+#             + 轻量进程内 E2E（6 个二进制：crash/pagination/failure/queue/watch/index_report，
+#               临时库 + 真实 notify，不碰真实照片；watch 的 F6 因 60s 标 #[ignore] 不进此组）
+#   L3-真机   F6 离线/恢复（60s，#[ignore]，仅全量/--only-e2e 时单独跑）
 #   L2-前端   searchRank 判定 + lruCache 淘汰 + appLogic 纯逻辑 + 契约交叉校验
 #   静态      doctor.sh 环境自检 + check-specs.mjs 规范一致性
 #
@@ -86,9 +87,10 @@ if [ "$ONLY_E2E" -eq 0 ]; then
     grep -E "FAILED|panicked" /tmp/lumina-perf-e2e.log | head -10
   fi
 
-  head1 "L1-Rust 轻量进程内 E2E（队列 / 崩溃 / 分页 / 失败判定，无真实模型）"
+  head1 "L1-Rust 轻量进程内 E2E（队列 / 崩溃 / 分页 / 失败判定 / 文件监听 / 索引报告量级，无真实模型）"
   (cd src-tauri && CARGO_INCREMENTAL=0 cargo test --test crash_recovery_e2e \
       --test pagination_scale_e2e --test failure_e2e --test queue_e2e \
+      --test watch_e2e --test index_report_scale_e2e \
       > /tmp/lumina-pure-e2e.log 2>&1)
   if [ $? -eq 0 ]; then
     N=$(grep -oE "[0-9]+ passed" /tmp/lumina-pure-e2e.log | awk '{s+=$1} END{print s+0}')
@@ -115,14 +117,25 @@ if [ "$NO_E2E" -eq 0 ]; then
     grep -E "FAILED|panicked" /tmp/lumina-e2e.log | head -10
   fi
 
-  head1 "L1-真机监听 E2E（TC-F1/F2/F4，真实 OS 事件 + 临时库）"
+  head1 "L1-真机监听 E2E（TC-F1/F2/F3/F4，真实 OS 事件 + 临时库；F6 60s 见 L3）"
   (cd src-tauri && cargo test --test watch_e2e -- --test-threads=1 > /tmp/lumina-watch-e2e.log 2>&1)
   if [ $? -eq 0 ]; then
     N=$(grep -oE "[0-9]+ passed" /tmp/lumina-watch-e2e.log | tail -1)
-    ok "真机监听全过（${N:-?}，TC-F1/F2/F4）"
+    ok "真机监听全过（${N:-?}，TC-F1/F2/F3/F4；F6 ignored）"
   else
     bad "真机监听存在失败（详见 /tmp/lumina-watch-e2e.log）"
     grep -E "FAILED|panicked" /tmp/lumina-watch-e2e.log | head -10
+  fi
+
+  head1 "L3-真机监听 F6 离线/恢复（60s，#[ignore] 单独跑）"
+  (cd src-tauri && CARGO_INCREMENTAL=0 cargo test --test watch_e2e tc_f6_offline_then_recover \
+      -- --ignored --nocapture > /tmp/lumina-watch-f6.log 2>&1)
+  if [ $? -eq 0 ]; then
+    grep -E '\[TC-F6\]' /tmp/lumina-watch-f6.log | tail -2
+    ok "F6 离线/恢复全过（60s，degraded + 恢复补扫）"
+  else
+    bad "F6 离线/恢复失败（详见 /tmp/lumina-watch-f6.log）"
+    grep -E "FAILED|panicked|F6 " /tmp/lumina-watch-f6.log | head -10
   fi
 fi
 

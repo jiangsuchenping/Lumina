@@ -209,3 +209,121 @@ fn tc_f4_rename_keeps_photo_id() {
     assert_eq!(fx.photo_count(), before_count, "F4 photos 计数不应变化");
     eprintln!("[TC-F4] PASS photo_id={} batches={:?}", before_id, fx.event_batches());
 }
+
+/// P1-19 / TC-F3（P0-6）：删除文件 → is_missing=1 且 photos 行仍在 →
+/// 放回同内容文件 → is_missing=0，photo_id 与 photos 计数全程不变。
+/// 用 ULID 临时库 + 真实 OS 事件，不碰用户真实照片目录。
+#[test]
+fn tc_f3_delete_and_restore() {
+    let fx = setup();
+    let name = "f3-delete-restore.png";
+    let p = fx.path(name);
+    write_unique_png(&p, 11);
+    assert!(fx.wait_for(Duration::from_secs(3), |f| f.photo_count() == 1), "F3 前置：首张未索引");
+    let before_id = fx.photo_id_for(name).expect("F3 前置：应有 photo_id");
+    let before_count = fx.photo_count();
+    let path_str = p.to_string_lossy().to_string();
+
+    // 删除 → Delete 事件 → mark_one_missing：files 行标缺失，photos 行保留
+    std::fs::remove_file(&p).unwrap();
+    let deleted = fx.wait_for(Duration::from_secs(3), |f| {
+        f.conn().query_row(
+            "SELECT is_missing FROM files WHERE path=?1",
+            rusqlite::params![path_str],
+            |r| r.get::<_, i64>(0),
+        ).unwrap_or(0) == 1
+    });
+    assert!(deleted, "F3 超时：删除后 is_missing 未置 1，批次={:?}", fx.event_batches());
+    let missing = fx.conn().query_row(
+        "SELECT is_missing FROM files WHERE path=?1",
+        rusqlite::params![path_str],
+        |r| r.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(missing, 1, "F3 删除后 is_missing 应为 1");
+    assert_eq!(fx.photo_count(), before_count, "F3 删除不应删 photos 行");
+    assert_eq!(fx.photo_id_for(name).as_deref(), Some(before_id.as_str()), "F3 删除不应改 photo_id");
+    eprintln!("[TC-F3] 删除确认 is_missing={} photos={} id={} batches={:?}", missing, fx.photo_count(), before_id, fx.event_batches());
+
+    // 放回同内容 → Upsert → index_one 幂等：重置 is_missing、复用 photo_id
+    write_unique_png(&p, 11);
+    let restored = fx.wait_for(Duration::from_secs(3), |f| {
+        f.conn().query_row(
+            "SELECT is_missing FROM files WHERE path=?1",
+            rusqlite::params![path_str],
+            |r| r.get::<_, i64>(0),
+        ).unwrap_or(1) == 0
+    });
+    assert!(restored, "F3 超时：放回后 is_missing 未归 0，批次={:?}", fx.event_batches());
+    let back = fx.conn().query_row(
+        "SELECT is_missing FROM files WHERE path=?1",
+        rusqlite::params![path_str],
+        |r| r.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(back, 0, "F3 放回后 is_missing 应为 0");
+    assert_eq!(fx.photo_count(), before_count, "F3 放回不应增 photos 行");
+    assert_eq!(fx.photo_id_for(name).as_deref(), Some(before_id.as_str()), "F3 放回不应改 photo_id");
+    eprintln!("[TC-F3] PASS 放回确认 is_missing={} photos={} id={} batches={:?}", back, fx.photo_count(), before_id, fx.event_batches());
+}
+
+/// P1-21 / TC-F6（P0-6）：目录离线 → degraded 含路径 → 恢复 → 自动 ScanDir 且 is_missing 归零。
+/// 30s 维护周期 ×2，约 60–90 秒；不进 test-all.sh 的 L1 轻量组。
+/// 恢复补扫走 scan_root_with_excludes，同时回归 P1-19 的 is_missing 时序修复。
+/// `#[ignore]`：60s 用例不拖慢默认 `cargo test` 与 test-all.sh 的秒级 L1 组；
+/// 手动跑：`cargo test --test watch_e2e tc_f6_offline_then_recover -- --ignored --nocapture`。
+#[test]
+#[ignore = "60s 离线/恢复周期，单独跑；不进 L1 轻量组"]
+fn tc_f6_offline_then_recover() {
+    let fx = setup();
+    let name = "f6-offline.png";
+    write_unique_png(&fx.path(name), 13);
+    assert!(fx.wait_for(Duration::from_secs(3), |f| f.photo_count() == 1), "F6 前置：首张未索引");
+    let before_count = fx.photo_count();
+    let path_str = fx.path(name).to_string_lossy().to_string();
+    let root_str = fx.watch_root.to_string_lossy().to_string();
+    // 记录恢复前的 ScanDir 批次数——不能用「历史有 scans」判定恢复，
+    // 因为初始索引本身也产生过 ScanDir 批次。
+    let scans_before = fx.event_batches().iter().filter(|(_, _, s)| *s > 0).count();
+
+    // 目录改名模拟离线（不删任何 DB 行）
+    let offline = fx.watch_root.with_extension("offline");
+    std::fs::rename(&fx.watch_root, &offline).unwrap();
+    let t_offline = Instant::now();
+    let degraded_ok = fx.wait_for(Duration::from_secs(40), |f| {
+        f.handle.as_ref().unwrap().degraded().iter().any(|s| s.contains(&root_str) && s.contains("目录离线"))
+    });
+    assert!(degraded_ok, "F6 离线 40s 内 degraded 应含路径与「目录离线」，实际={:?}", fx.handle.as_ref().unwrap().degraded());
+    let degraded = fx.handle.as_ref().unwrap().degraded();
+    assert!(fx.photo_count() == before_count, "F6 离线不应删 photos 行");
+    eprintln!("[TC-F6] 离线确认 elapsed={}ms degraded={:?} photos={}",
+        t_offline.elapsed().as_millis(), degraded, fx.photo_count());
+
+    // 无刷屏：离线期间事件批次数有上界（30s 探测，正常只有个位数）
+    let batches_during_offline = fx.event_batches().len();
+    assert!(batches_during_offline < 20, "F6 离线期间事件刷屏: {} 批", batches_during_offline);
+
+    // 恢复目录 → 下个 30s 维护周期重建 watch + ScanDir → is_missing 归零
+    std::fs::rename(&offline, &fx.watch_root).unwrap();
+    let t_recover = Instant::now();
+    let recovered = fx.wait_for(Duration::from_secs(60), |f| {
+        let scans = f.event_batches().iter().filter(|(_, _, s)| *s > 0).count();
+        let degraded_clear = f.handle.as_ref().unwrap().degraded().is_empty();
+        let missing = f.conn().query_row(
+            "SELECT is_missing FROM files WHERE path=?1",
+            rusqlite::params![path_str],
+            |r| r.get::<_, i64>(0),
+        ).unwrap_or(1);
+        scans > scans_before && missing == 0 && degraded_clear
+    });
+    assert!(recovered, "F6 恢复 60s 内应新增 ScanDir、is_missing=0 且 degraded 清空，批次={:?} degraded={:?}",
+        fx.event_batches(), fx.handle.as_ref().unwrap().degraded());
+    let missing = fx.conn().query_row(
+        "SELECT is_missing FROM files WHERE path=?1",
+        rusqlite::params![path_str],
+        |r| r.get::<_, i64>(0),
+    ).unwrap();
+    assert_eq!(missing, 0, "F6 恢复后 is_missing 应为 0");
+    assert_eq!(fx.photo_count(), before_count, "F6 恢复不应增 photos 行");
+    assert!(fx.handle.as_ref().unwrap().degraded().is_empty(), "F6 恢复后 degraded 应清空");
+    eprintln!("[TC-F6] PASS 恢复确认 elapsed={}ms is_missing={} photos={} batches={:?}",
+        t_recover.elapsed().as_millis(), missing, fx.photo_count(), fx.event_batches());
+}
