@@ -1,11 +1,11 @@
 {
-  "version": "0.1.2",
-  "notes": "与 v0.1.1 功能相同，仅版本号不同：用于验证已安装 v0.1.1 的应用能自动发现并升级到 v0.1.2（下载 → Ed25519 验签 → 静默安装 → 重启）",
-  "pub_date": "2026-12-08T08:28:04Z",
+  "version": "0.1.3",
+  "notes": "新增「发现新版本时自动下载安装」可选开关（默认关）；在线升级能力首发版含三处真机反馈修复",
+  "pub_date": "2026-12-08T09:04:46Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTzJmNmlCRW9nM3R5ZE9zUXVNN0diVmw4UEpDUXJ3eHNUaENEWEg3ZCtlVkx1TVRkUnB1MWxUWEZIYzhRa3pxa2d5V1VTTkdHTnFGTU9NdUJOYTdiOTJFSy9jQitqTUFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzE4NDc2CWZpbGU6THVtaW5hXzAuMS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuMgppRmZ4ODVVWld1Q29veW9rU0xUOS9XRnFQWWgySnZsRHZ6ZnFhVjM5QlZrY1RLeUZRYmhuQ3ZVZ2JxSVpzTExnWUJXcHpZNWJvMHBUUit3R1MybGtDUT09Cg==",
-      "url": "https://github.com/jiangsuchenping/Lumina/releases/download/v0.1.2/Lumina_0.1.2_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTzJmNmlCRW9nM2tRblRNK01XbTEwdE5yTnRPbkpvS1c0bGxkS0tlckVpYUVGbjVQdXdSMHgvME9WbDNwbDcvVzloQ2pEVEk2MytUQmRsMjZxeThnTndYSnpTaFdRZlE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzIwNjYzCWZpbGU6THVtaW5hXzAuMS4zX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuMwp1aC80eUFkZUZBOFJkb1RoNWd3dkFzV0FueDlkdUV3Z2dwSWhrZDlNalB5Rlp2WVd3QUpZSytjcE4vdTZMcEE5amRFUTNGaDBNWFY4Vm4vMWNsSjBDQT09Cg==",
+      "url": "https://github.com/jiangsuchenping/Lumina/releases/download/v0.1.3/Lumina_0.1.3_x64-setup.exe"
     }
   }
 }
