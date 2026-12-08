@@ -131,9 +131,20 @@ export const FIRST_AUTO_CHECK_DELAY_MS = 60 * 1000;
 /** localStorage 键：是否开启自动检查（默认开；用户可关）。 */
 export const AUTO_CHECK_ENABLED_KEY = "lumina.update.autoCheck";
 
+/** localStorage 键：发现新版本后是否自动下载并安装（默认关；用户可开）。 */
+export const AUTO_DOWNLOAD_ENABLED_KEY = "lumina.update.autoDownload";
+
 /** 读取本地偏好：只有显式存了 "off" 才关闭，缺省（首次运行）＝开启。 */
 export function parseAutoCheckEnabled(stored: string | null | undefined): boolean {
   return String(stored ?? "").trim().toLowerCase() !== "off";
+}
+
+/**
+ * 自动下载偏好：与自动检查相反，缺省（首次运行）＝关闭。
+ * 只有显式存了 "on" 才开启——自动下载安装是副作用更强的行为，默认必须保守。
+ */
+export function parseAutoDownloadEnabled(stored: string | null | undefined): boolean {
+  return String(stored ?? "").trim().toLowerCase() === "on";
 }
 
 /**

@@ -8,6 +8,7 @@ import {
   installUpdate,
   restartNow,
   setAutoCheckEnabled,
+  setAutoDownloadEnabled,
   currentTitleText,
   currentProgressText,
 } from "../updateService";
@@ -72,6 +73,16 @@ onMounted(() => {
         每 30 分钟自动检查一次（只查版本，不自动下载安装）
       </label>
 
+      <label class="up-check" :class="{ dim: !updateState.autoCheckEnabled }">
+        <input
+          type="checkbox"
+          :checked="updateState.autoDownloadEnabled"
+          :disabled="!updateState.autoCheckEnabled"
+          @change="setAutoDownloadEnabled(($event.target as HTMLInputElement).checked)"
+        />
+        发现新版本时自动下载安装（默认关；安装前仍校验签名，重启需手动点「重启」）
+      </label>
+
       <p class="up-muted up-hint">
         更新包从 GitHub Releases 下载，安装前会校验 Ed25519 签名；照片库与索引不受影响。
       </p>
@@ -118,5 +129,6 @@ onMounted(() => {
   display: flex; align-items: center; gap: 6px; margin: 4px 0 8px;
   font-size: 12px; color: var(--text); cursor: pointer;
 }
+.up-check.dim { opacity: 0.55; }
 .up-hint { margin-top: 6px; line-height: 1.5; }
 </style>

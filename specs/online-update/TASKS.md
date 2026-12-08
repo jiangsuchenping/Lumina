@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P2-2 |
-| 当前进度 | **16 / 17** |
+| 当前进度 | **17 / 18** |
 | 迁移编号占用 | 无 |
 | 前置 | 无（复用 GitHub Releases） |
 | 验收编号 | T1–T7，见 [`TESTPLAN.md`](./TESTPLAN.md) |
@@ -28,6 +28,7 @@
 - [x] **U2.4** **每 30 分钟自动检查一次版本**（2026-12-08 用户追加）：`src/updateLogic.ts` 增 `AUTO_CHECK_INTERVAL_MS` / `FIRST_AUTO_CHECK_DELAY_MS` / `AUTO_CHECK_ENABLED_KEY` / `parseAutoCheckEnabled` / `shouldAutoCheckNow` / `updateBadgeText` —— **验证：** `npm run test:update` → `# pass 7 / # fail 0`（T8 节流与偏好、T9 角标两组新断言）
 - [x] **U2.5** 新增 `src/updateService.ts`（唯一持有插件 API 与定时器：`updateState` 共享状态、`checkForUpdate(manual)`、`installUpdate`、`restartNow`、`setAutoCheckEnabled`、`start/stopAutoCheck`）；`UpdatePanel.vue` 改为只读状态 + 「每 30 分钟自动检查」开关；`App.vue` 入口变「检查更新 · 有新版本」+ 就地提示，`onMounted` 初始化、`onBeforeUnmount` 停表 —— **验证：** `npm run build` → 86 modules / `index-BxOyxelX.js` 233.68 kB；`check-theme-tokens.mjs` 无裸色值
 - [x] **U2.6** 同步规范红线与契约：SPEC 红线 1 由「不点不联网」改为「有节制的自动检查（只查不装、可关闭）」、目标/用户故事补自动检查、验收标准补 T8/T9；DESIGN §5.1 自动检查策略；CONTRACT §8 自动检查契约 —— **验证：** `node scripts/check-specs.mjs` 29 目录 0 警告（验收编号 T1–T9 连续）
+- [x] **U2.7** 新增「发现新版本时自动下载安装」开关（2026-12-08 用户追加）：`updateLogic.ts` 增 `AUTO_DOWNLOAD_ENABLED_KEY` + `parseAutoDownloadEnabled`（缺省关、显式 `on` 才开）；`updateService.ts` 增 `autoDownloadEnabled` 状态 + `setAutoDownloadEnabled`，自动检查发现新版本且开启该开关时自动 `installUpdate()`（**不自动重启**）；`UpdatePanel.vue` 加第二个 checkbox（依赖自动检查开启、默认灰化）；测试补 T10 —— **验证：** `npm run test:update` → `# pass 8 / # fail 0`（T10 自动下载偏好解析）；`npm run build` → 86 modules 0 错误
 
 ## 阶段 3 · 发版脚本与文档
 

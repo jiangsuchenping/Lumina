@@ -7,7 +7,10 @@
  * - `UpdatePanel.vue`：只读状态 + 渲染 + 触发动作，不再自己调插件。
  *
  * 自动检查策略（用户 2026-12-08 要求）：每 30 分钟查一次清单；
- * **只查不装** —— 发现新版本只提示，下载与安装必须用户点；
+ * **默认只查不装** —— 发现新版本只提示，下载与安装必须用户点；
+ * 可选「发现新版本时自动下载安装」开关（默认关，用户 2026-12-08 追加）：
+ * 开启后自动检查发现新版本会直接下载并安装（签名校验兜底），但**不自动重启**——
+ * 重启会打断用户工作，重启保留手动按钮；
  * 自动检查失败静默（不弹错误），只有手动检查才提示原因。
  */
 
@@ -23,9 +26,11 @@ import {
   friendlyUpdateError,
   accumulateChunk,
   parseAutoCheckEnabled,
+  parseAutoDownloadEnabled,
   shouldAutoCheckNow,
   AUTO_CHECK_INTERVAL_MS,
   AUTO_CHECK_ENABLED_KEY,
+  AUTO_DOWNLOAD_ENABLED_KEY,
   FIRST_AUTO_CHECK_DELAY_MS,
   type UpdateStage,
   type UpdateInfo,
@@ -49,6 +54,8 @@ export const updateState = reactive({
   hasUpdate: false,
   /** 自动检查是否开启 */
   autoCheckEnabled: true,
+  /** 发现新版本后是否自动下载安装（默认关，重启仍需手动） */
+  autoDownloadEnabled: false,
   /** 上次检查时间戳（ms） */
   lastCheckAt: 0,
   /** 自动检查发现新版本时的提示（两种视图都可见） */
@@ -94,6 +101,25 @@ function saveAutoCheckPref(enabled: boolean): void {
   }
 }
 
+function loadAutoDownloadPref(): boolean {
+  try {
+    const enabled = parseAutoDownloadEnabled(localStorage.getItem(AUTO_DOWNLOAD_ENABLED_KEY));
+    updateState.autoDownloadEnabled = enabled;
+    return enabled;
+  } catch {
+    return false;
+  }
+}
+
+function saveAutoDownloadPref(enabled: boolean): void {
+  updateState.autoDownloadEnabled = enabled;
+  try {
+    localStorage.setItem(AUTO_DOWNLOAD_ENABLED_KEY, enabled ? "on" : "off");
+  } catch {
+    /* 隐私模式等场景写不进去：内存状态仍然生效 */
+  }
+}
+
 /**
  * 检查更新。
  * @param manual 手动点击时为 true —— 失败要显示原因；自动检查失败静默。
@@ -130,6 +156,12 @@ export async function checkForUpdate(manual: boolean): Promise<void> {
     updateState.stage = "available";
     updateState.hasUpdate = true;
     updateState.notice = `发现新版本 v${update.version.replace(/^[vV]/, "")}，点「检查更新」可下载安装`;
+    // 自动检查（非手动）且开了「自动下载安装」→ 自动下载并安装（验签兜底）；
+    // 不自动重启，重启保留给手动「重启」按钮。
+    if (!manual && updateState.autoDownloadEnabled) {
+      updateState.notice = `发现新版本 v${update.version.replace(/^[vV]/, "")}，正在自动下载安装…`;
+      void installUpdate();
+    }
   } catch (e) {
     updateState.lastCheckAt = Date.now();
     updateState.stage = "error";
@@ -201,6 +233,11 @@ export function setAutoCheckEnabled(enabled: boolean): void {
   }
 }
 
+/** 开关「发现新版本自动下载安装」并持久化。 */
+export function setAutoDownloadEnabled(enabled: boolean): void {
+  saveAutoDownloadPref(enabled);
+}
+
 /** 启动定时器：启动后 60 秒首次检查，之后每 30 分钟一次。 */
 export function startAutoCheck(): void {
   stopAutoCheck();
@@ -236,5 +273,6 @@ export async function initUpdateService(): Promise<void> {
     updateState.current = "未知";
   }
   loadAutoCheckPref();
+  loadAutoDownloadPref();
   startAutoCheck();
 }

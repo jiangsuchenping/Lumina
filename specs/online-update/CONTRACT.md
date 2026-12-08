@@ -108,7 +108,8 @@ relaunch(): Promise<void>                // 实际调用 restart 命令
 | 偏好键 | `localStorage["lumina.update.autoCheck"]`，值 `"on"` / `"off"`，**缺省＝开** | `updateService.saveAutoCheckPref` |
 | 节流判定 | `shouldAutoCheckNow(now, lastCheckAt)`：从未查过 → 查；距上次 ≥ 间隔 → 查 | `updateLogic.ts` |
 | 侧栏角标 | 有新版本时入口文案为 `检查更新 · 有新版本`，就地提示 `发现新版本 vX，点「检查更新」可下载安装` | `updateBadgeText` / `updateService` |
+| 自动下载偏好键 | `localStorage["lumina.update.autoDownload"]`，值 `"on"` / `"off"`，**缺省＝关**（副作用更强必须保守，只有显式 `on` 才开） | `updateService.saveAutoDownloadPref` / `updateLogic.parseAutoDownloadEnabled` |
 
 **错误可见性**：手动检查失败 → 面板显示 `friendlyUpdateError()` 的中文原因；自动检查失败 → 静默（同一文案留在面板里供查看），**不弹提示、不改入口角标**。
 
-**自动检查不做的事**：不下载安装包、不安装、不重启、不写任何文件（只读 `latest.json`）。
+**自动检查不做的事**：不重启、不写任何用户数据文件（只读 `latest.json`）。默认（未开自动下载）也**不下载安装包、不安装**；仅当用户勾选「发现新版本自动下载安装」（`lumina.update.autoDownload`，默认关）时，自动检查发现新版本才会调用 `installUpdate()` 下载并安装（验签兜底），**但自动检查路径永不自动重启**——重启只在用户手动点「重启」时发生。

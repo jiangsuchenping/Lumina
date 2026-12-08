@@ -13,7 +13,9 @@ import {
   AUTO_CHECK_INTERVAL_MS,
   FIRST_AUTO_CHECK_DELAY_MS,
   AUTO_CHECK_ENABLED_KEY,
+  AUTO_DOWNLOAD_ENABLED_KEY,
   parseAutoCheckEnabled,
+  parseAutoDownloadEnabled,
   shouldAutoCheckNow,
   updateBadgeText,
 } from "../src/updateLogic.ts";
@@ -92,4 +94,15 @@ test("T8 自动检查：间隔 30 分钟、启动后 60 秒首查、偏好默认
 test("T9 侧栏角标：有新版本时标题带「有新版本」", () => {
   assert.equal(updateBadgeText(false), "检查更新");
   assert.equal(updateBadgeText(true), "检查更新 · 有新版本");
+});
+
+test("T10 自动下载偏好：缺省关闭，只有显式 on 才开启（副作用更强必须保守）", () => {
+  assert.equal(AUTO_DOWNLOAD_ENABLED_KEY, "lumina.update.autoDownload");
+  assert.equal(parseAutoDownloadEnabled(null), false, "首次运行默认关闭");
+  assert.equal(parseAutoDownloadEnabled(""), false);
+  assert.equal(parseAutoDownloadEnabled("on"), true);
+  assert.equal(parseAutoDownloadEnabled("ON"), true, "大小写不敏感");
+  assert.equal(parseAutoDownloadEnabled(" on "), true);
+  assert.equal(parseAutoDownloadEnabled("off"), false, "显式 off 关闭");
+  assert.equal(parseAutoDownloadEnabled("1"), false, "非 on 一律视为关闭");
 });

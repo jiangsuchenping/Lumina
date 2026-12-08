@@ -97,19 +97,22 @@
 | 失败处理 | 静默（只留错误文案在面板里） | 自动检查失败不该用弹窗打扰用户 |
 | 重复防护 | `shouldAutoCheckNow(now, lastCheckAt)` 按时间戳节流 | 页面休眠/挂起后定时器会堆积，补一个时间判定 |
 | 关闭开关 | 面板内复选框，偏好存 `localStorage["lumina.update.autoCheck"]`，默认开 | 隐私兜底：用户不想被联网检查可以关掉 |
+| 自动下载 | 第二个复选框「发现新版本时自动下载安装」，偏好存 `localStorage["lumina.update.autoDownload"]`，**默认关**；开启后自动检查发现新版本会调 `installUpdate()` 下载安装（验签兜底），**不自动重启** | 给用户「省得手动点下载」的选项，但副作用更强（下载 7.4 MB + 替换运行中程序文件）故默认关；且依赖自动检查开启才可用 |
 
 实现分层（避免多处各自为政）：
 
 ```
 src/updateLogic.ts    纯函数：AUTO_CHECK_INTERVAL_MS、FIRST_AUTO_CHECK_DELAY_MS、
-                      parseAutoCheckEnabled、shouldAutoCheckNow、updateBadgeText
+                      parseAutoCheckEnabled、parseAutoDownloadEnabled、
+                      shouldAutoCheckNow、updateBadgeText
 src/updateService.ts  副作用与共享状态：updateState（reactive）、checkForUpdate(manual)、
-                      installUpdate、restartNow、setAutoCheckEnabled、start/stopAutoCheck
+                      installUpdate、restartNow、setAutoCheckEnabled、setAutoDownloadEnabled、
+                      start/stopAutoCheck
 src/components/UpdatePanel.vue   只读 updateState + 触发动作（不再自己调插件）
 src/App.vue            onMounted → initUpdateService()；onBeforeUnmount → stopAutoCheck()
 ```
 
-**为什么自动检查只「提示」不「装」**：静默下载 7.4 MB + 静默替换正在运行的程序文件，对一个主打「纯本地运行、不动我的文件」的工具是危险品；用户点一下才装，既满足「及时知道有新版本」，又不越权。
+**为什么自动检查默认只「提示」不「装」**：静默下载 7.4 MB + 静默替换正在运行的程序文件，对一个主打「纯本地运行、不动我的文件」的工具是危险品；用户点一下才装，既满足「及时知道有新版本」，又不越权。若用户愿意省得手动点下载，可勾选「自动下载安装」（默认关、依赖自动检查），此时会自动下载并安装但**仍不自动重启**——重启会打断用户当前工作，永远保留手动按钮。
 
 ## 6. 发版产物与脚本
 
