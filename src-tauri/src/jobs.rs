@@ -582,14 +582,33 @@ pub fn dismiss_failed(conn: &Connection, kind: Option<JobKind>) -> Result<usize,
 /// 单条重试。区分"任务不存在"与"不在失败状态"，供 P0-2 的失败面板决定提示方式。
 /// 成功时返回该任务的 kind——命令层用它决定自动拉起哪个 runner（DESIGN §3.3）。
 pub fn retry_job(conn: &Connection, id: &str) -> Result<JobKind, String> {
-    let n = retry(|| {
+    let n = match retry(|| {
         conn.execute(
             "UPDATE jobs SET status='pending', attempts=0, priority=5,
                              error_msg=NULL, started_at=NULL, finished_at=NULL
              WHERE id=?1 AND status='failed'",
             params![id],
         )
-    })?;
+    }) {
+        Ok(n) => n,
+        // idx_jobs_active(kind, photo_id) 部分唯一索引：同照片已有排队/运行中的任务时，
+        // 这条失败行是冗余的——直接删掉（界面效果一致=移行），让排队行去干活。
+        // 不删的话用户会看到内部约束错误 UNIQUE constraint failed 泄漏到面板
+        // （真机 TC-B3，2026-12-09）。
+        Err(e) if e.contains("UNIQUE constraint failed") => {
+            let kind_str: String = conn
+                .query_row("SELECT kind FROM jobs WHERE id=?1", params![id], |r| r.get(0))
+                .map_err(|e2| e2.to_string())?;
+            let deleted = retry(|| {
+                conn.execute("DELETE FROM jobs WHERE id=?1 AND status='failed'", params![id])
+            })?;
+            if deleted == 0 {
+                return Err("该任务不在失败状态".to_string());
+            }
+            return JobKind::parse(&kind_str);
+        }
+        Err(e) => return Err(e),
+    };
     if n > 0 {
         let kind_str: String = conn
             .query_row("SELECT kind FROM jobs WHERE id=?1", params![id], |r| r.get(0))
@@ -974,6 +993,28 @@ mod tests {
         assert_eq!(retry_job(&conn, "j2").unwrap_err(), "该任务不在失败状态");
         let kind = retry_job(&conn, "j1").unwrap();
         assert_eq!(kind, JobKind::Embed, "重试成功必须返回 kind 供命令层拉起 runner");
+    }
+
+    /// 重试撞上 idx_jobs_active（同照片已有排队行）→ 删冗余失败行并返回 Ok，
+    /// 不把 UNIQUE 约束错误泄漏到失败面板（真机 TC-B3，2026-12-09）。
+    #[test]
+    fn retry_job_drops_redundant_row_when_active_exists() {
+        let conn = setup_db();
+        add_photos(&conn, 1);
+        add_job(&conn, "j-failed", "embed", "p0", "failed", 3, 2);
+        add_job(&conn, "j-active", "embed", "p0", "pending", 0, 5);
+
+        let kind = retry_job(&conn, "j-failed").unwrap();
+        assert_eq!(kind, JobKind::Embed, "应返回 kind 供命令层拉起 runner");
+
+        let failed_left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs WHERE id='j-failed'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(failed_left, 0, "冗余失败行应被删除（界面移行）");
+        let (status,): (String,) = conn
+            .query_row("SELECT status FROM jobs WHERE id='j-active'", [], |r| Ok((r.get(0)?,)))
+            .unwrap();
+        assert_eq!(status, "pending", "排队行必须原样保留继续干活");
     }
 
     #[test]

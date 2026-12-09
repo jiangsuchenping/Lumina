@@ -245,17 +245,79 @@ pub(crate) fn index_one(
         .map_err(|e| e.to_string())?;
     }
 
-    // 文件记录：路径唯一，已存在则更新 mtime/size（内容可能变了）
-    let file_id = ulid::Ulid::new().to_string();
+    // 文件记录：路径唯一，已存在则更新 mtime/size，并把 photo_id 重指到本次内容
+    // 对应的照片——同路径被覆盖成不同内容时，按 content_hash 查到的是新照片行，
+    // 若不重指 photo_id，新照片会变成零 file 行的孤儿（任务永久报「没有主文件
+    // 路径」），旧行还留着过期的 content_hash（真机 TC-B3，2026-12-09）。
+    let prev_owner: Option<String> = tx
+        .query_row(
+            "SELECT photo_id FROM files WHERE path=?1",
+            params![path_str],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let new_file_id = ulid::Ulid::new().to_string();
     let file_type = extension(path).unwrap_or("unknown").to_lowercase();
     tx.execute(
         "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type, indexed_at) \
          VALUES (?1,?2,?3,?4,?5,?6,?7) \
-         ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size_bytes=excluded.size_bytes, \
-         is_missing=0, indexed_at=excluded.indexed_at",
-        params![file_id, photo_id, path_str, size, mtime, file_type, now],
+         ON CONFLICT(path) DO UPDATE SET photo_id=excluded.photo_id, mtime=excluded.mtime, \
+         size_bytes=excluded.size_bytes, is_missing=0, indexed_at=excluded.indexed_at",
+        params![new_file_id, photo_id, path_str, size, mtime, file_type, now],
     )
     .map_err(|e| e.to_string())?;
+    // 冲突时真身是已有行（新 id 被 ON CONFLICT 丢弃）：主文件指针必须用真实 id
+    let file_id: String = tx
+        .query_row(
+            "SELECT id FROM files WHERE path=?1",
+            params![path_str],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+
+    // 文件移交给别的照片后：旧照片若再无文件行 → 整行删除（索引可抛弃，附属表
+    // 级联清理，磁盘缩略图尽力删除）；若同内容还在别的路径则保留，并纠正可能
+    // 被移走的主文件指针。
+    if let Some(prev) = prev_owner.filter(|p| p != &photo_id) {
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE photo_id=?1",
+                params![prev],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if remaining == 0 {
+            tx.execute("DELETE FROM photos WHERE id=?1", params![prev])
+                .map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(thumb_dir.join(format!("{}.jpg", prev)));
+        } else {
+            let points_away: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM photos WHERE id=?1 AND primary_file_id=?2",
+                    params![prev, file_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if points_away > 0 {
+                let fallback: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM files WHERE photo_id=?1 ORDER BY is_missing, id LIMIT 1",
+                        params![prev],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some(fb) = fallback {
+                    tx.execute(
+                        "UPDATE photos SET primary_file_id=?1, updated_at=?2 WHERE id=?3",
+                        params![fb, now, prev],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
 
     // 主文件指针：首张照片指向自己
     tx.execute(
@@ -785,6 +847,73 @@ mod tests {
         assert_eq!(photos, 1, "只应入库那张 PNG");
         let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(files, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 同路径被覆盖成不同内容：files.photo_id 必须重指到新内容的照片行，旧行无剩余
+    /// 文件时删除——否则新照片成零 file 行的孤儿，任务永久报「没有主文件路径」
+    /// （真机 TC-B3 发现的缺陷，2026-12-09）。
+    #[test]
+    fn index_one_repoints_file_when_content_overwritten() {
+        let dir = fixture_dir();
+        let thumb_dir = dir.join("thumbs");
+        let conn = Connection::open_in_memory().unwrap();
+        db::run_migrations(&conn).unwrap();
+
+        let img = dir.join("shot.png");
+        DynamicImage::new_rgb8(40, 30).save(&img).unwrap();
+        assert!(index_one(&conn, &img, &thumb_dir, &RustThumbnailer).unwrap());
+        let old_id: String = conn
+            .query_row("SELECT id FROM photos LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(thumb_dir.join(format!("{}.jpg", old_id)).exists());
+
+        // 覆盖为不同内容（尺寸不同 → 文件大小与 content_hash 都不同，必走慢路径）
+        DynamicImage::new_rgb8(77, 55).save(&img).unwrap();
+        assert!(index_one(&conn, &img, &thumb_dir, &RustThumbnailer).unwrap());
+
+        let photos: i64 = conn
+            .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(photos, 1, "旧照片行应被删除，不得留下无文件的孤儿");
+        let new_id: String = conn
+            .query_row("SELECT id FROM photos", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(new_id, old_id, "内容变了应是新的照片行");
+        let path_str = img.to_string_lossy().to_string();
+        let (owner, file_row_id): (String, String) = conn
+            .query_row(
+                "SELECT photo_id, id FROM files WHERE path=?1",
+                params![path_str],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, new_id, "files 行必须重指到新照片");
+        let primary: Option<String> = conn
+            .query_row(
+                "SELECT primary_file_id FROM photos WHERE id=?1",
+                params![new_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            primary.as_deref(),
+            Some(file_row_id.as_str()),
+            "主文件指针必须指向真实存在的 file 行"
+        );
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM photos p WHERE NOT EXISTS \
+                 (SELECT 1 FROM files f WHERE f.photo_id = p.id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0, "不允许出现零 file 行的照片");
+        assert!(
+            !thumb_dir.join(format!("{}.jpg", old_id)).exists(),
+            "旧照片的磁盘缩略图应随之清理"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
