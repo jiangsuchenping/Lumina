@@ -1,7 +1,7 @@
 {
   "$schema": "./gen/schemas/desktop-schema.json",
   "productName": "Lumina",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "identifier": "com.lumina.photo",
   "build": {
     "devUrl": "http://localhost:5173",
