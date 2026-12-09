@@ -505,7 +505,9 @@ pub fn regenerate_thumbs(
         }
     }
 
-    Ok(serde_json::json!({ "ok": ok, "failed": failed }))
+    // CONTRACT（index-diagnostics-and-rebuild §失败语义）：返回计数 `{ok, failed}`，
+    // 不是 id 列表——前端文案按张数拼接；失败明细已逐张写入日志。
+    Ok(serde_json::json!({ "ok": ok.len(), "failed": failed.len() }))
 }
 
 /// 分页检查 medium 缩略图是否仍在磁盘（P0-5 T3.1 / E2）。
