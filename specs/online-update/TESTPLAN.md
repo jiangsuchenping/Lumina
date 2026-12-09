@@ -48,6 +48,15 @@
 - 更新后原目录配置、标签、星级、人物簇全部还在。
 - 断网状态下点「检查更新」→ 提示「连不上更新服务器」，主界面不卡。
 
+**执行结果（2026-12-09，真机 UP1–UP3 对应 T4–T6，实际以 0.1.3 → 0.1.4 执行）**：
+
+- **T4（UP1）✅**：客户端 0.1.3 →「已是最新版本 v0.1.3」（检查耗时 3,949ms）；无「下载并安装」「重启」按钮，检查完成后无残留 TCP 连接。
+- **T5（UP2）✅**：0.1.3 →「发现新版本 v0.1.4（当前 v0.1.3）」→ 下载进度 0%→97% → passive 安装 → 自动重启后 `lumina.exe` 版本 0.1.4（路径与版本双证据）。**偏差①**：下载进度未单独截全屏，由 UP3 的 stages 佐证同一渲染路径；**偏差②**：实测为安装器自动重启应用，非手册写的用户点「重启」按钮（done 按钮未出现）。
+- **T6（UP3）✅**：把 `latest.json` 明文签名行（第 2 行；首行是 untrusted comment 不参与验签——首轮改注释行验签照样通过，已修正）改坏后，下载 0→97% 后 21,479ms 报「更新包签名校验失败：包可能被篡改或签名密钥不匹配，已中止安装。」（与期望文案逐字一致）；安装器未运行、无「重启」按钮、应用仍为 0.1.3 且可正常使用；收尾已还原正确 `latest.json` 并重传。
+- **偏差③**：测试中发现 `autoDownload=on` 会让自动检查抢跑用正确清单完成下载安装（前两轮窗口作废），已改回默认 off（`localStorage lumina.update.autoDownload=off`）。
+- 同日完成 v0.1.4 完整发版链：bump 三文件 → 带签名 `tauri build` → `gen-latest-json` → push + tag + GitHub Release（setup.exe + .sig + latest.json）。
+- 证据：`C:\t\evidence\TC-UP1-3.txt` + 脚本 `up1.mjs` / `up2.mjs` / `up3.mjs` / `pre-up3.mjs` / `up3-json.mjs`。
+
 ## 3. 执行命令
 
 ```bash
@@ -64,5 +73,5 @@ bash scripts/test-all.sh
 | 编号 | 证据 | 状态 |
 |---|---|---|
 | T1–T3 | `npm run test:update` → 8 tests passed（T1/T2/T3/T4 错误翻译/T8/T9/T10 共 8 条，T2 进度与累加各 1 条） | ✅ 2026-12-08 |
-| T7 | `--dry-run` 输出（版本/URL/signature 长度） | 待构建产物就绪后补 |
-| T4–T6 | 真机截图 + 版本号变化 | ⬜ 待发布 v0.1.1 后执行 |
+| T7 | `--dry-run` 输出（版本/URL/signature 长度）+ v0.1.4 发版链实跑 `gen-latest-json` 产出线上 `latest.json` | ✅ 2026-12-09 |
+| T4–T6 | 真机 UP1/UP2/UP3：`C:\t\evidence\TC-UP1-3.txt` + 脚本 `up1.mjs`/`up2.mjs`/`up3.mjs`/`pre-up3.mjs`/`up3-json.mjs`（0.1.3→0.1.4；三处行为偏差见 §2.2 执行结果） | ✅ 2026-12-09 |

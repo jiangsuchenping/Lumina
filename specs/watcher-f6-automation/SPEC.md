@@ -4,7 +4,7 @@
 |---|---|
 | 编号 | P1-21 |
 | 名称 | watcher-f6-automation |
-| 状态 | 已实现（2026-12-08：离线 29.5s 检测 degraded、恢复 30.2s ScanDir + is_missing 归零；`#[ignore]` + L3 组隔离 60s 用例；真机只复核界面不卡死） |
+| 状态 | 已验收（2026-12-09：真机 TC-F6-real 界面复核已过——离线 17.2s 检测 degraded、恢复 30.6s 界面不卡死、全程日志仅 +5 行无刷屏，证据 `C:\t\evidence\TC-F-group.txt`，后端判定由 `tc_f6_offline_then_recover` 自动化覆盖；2026-12-08 自动化：离线 29.5s 检测 degraded、恢复 30.2s ScanDir + is_missing 归零；`#[ignore]` + L3 组隔离 60s 用例） |
 | 上游 | P0-6 `file-watcher-incremental-index` |
 | 验收编号 | W1–W2 |
 | 迁移编号 | 无（不改 schema） |

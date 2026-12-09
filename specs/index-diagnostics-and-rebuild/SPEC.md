@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-5 |
-| 状态 | 实现中（U1–U7 自动化验收完成：只读聚合 + storage_usage + 单测（含空库）+ OCR 按引擎删除往返 + 缩略图检查补生成 + rebuild_index/export_index_report + 前端诊断面板 IndexHealth.vue/侧栏入口 + 10 自动化用例 + 四条 DoD；TASKS 19/21，剩真机 TC-E1/E2/E3/E5/E6（留用户）与 T6.3，真机过前不标「已验收」） |
+| 状态 | 已验收（2026-12-09：真机 TC-E1/E2/E3/E5/E6 全过——E1/E5 六数字对照 6/6、mtime 两次相同（batch1-evidence.txt），E2 补生成归零且计数文案修复后复验「补生成 3 张，失败 0 张」（0fd383b），E3 清空 32ms/回填 32.9s 回 205（TC-E2-E3.txt），E6 含 IPC 中位数 23ms（TC-E6.txt）；U1–U7 自动化 10 用例与四条 DoD 保持全过，TASKS 21/21） |
 | 优先级 | P0 |
 | 依赖 | 无（失败项展示可选依赖 P0-2） |
 | 参考 | digiKam（维护 / 重建缩略图）、PhotoPrism（索引状态与重建） |

@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-3 |
-| 状态 | 实现中（代码与自动化验收完成；真机 C1–C6 待执行，执行前不得改「已验收」） |
+| 状态 | 已验收（2026-12-09：真机 C1–C6 全过，证据 C:\t\evidence\TC-C1.txt、TC-A2-C2.txt、TC-C3.txt、TC-C5.txt 及截图；偏差注明：C3 dev stderr 被 npm 吞改用应用文件日志口径、C6 第二进程停错误页不自动退出需手动 kill） |
 | 优先级 | P0 |
 | 依赖 | P0-1（需要 `jobs` 的 stale running 语义） |
 | 参考 | Immich（任务恢复 / 一致性校验）、SQLite WAL 官方建议 |

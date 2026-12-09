@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-16 |
-| 状态 | 实现中（2026-12-07：TASKS 12/12，Y1–Y5 自动化全过；A 组真机缩为「A1 UI 反馈 / A2 真实 taskkill / A3 日志 3 次计数 / A4 ≤2s 计时 / A5 RSS」，全过后翻「已验收」） |
+| 状态 | 已验收（2026-12-09：A 组真机全过——A1 不适用（embed 入口已改自动管线无按钮，幂等由 Y1 自动化覆盖）、A2 强杀续跑 PASS、A3 日志恰 3 次解码失败、A4 取消计时 PASS；A5 RSS 884MB 超 <300MB，用户裁决接受为环境偏差；证据 C:\t\evidence\TC-A2-C2.txt、a3.mjs、a4-cancel.mjs） |
 | 上游 | [`../task-queue-and-resume/SPEC.md`](../task-queue-and-resume/SPEC.md)（P0-1，不改验收结论） |
 | 前置 | P0-1 队列、P1-13 崩溃恢复 e2e、P1-15 失败 e2e |
 | 验收编号 | Y1–Y5，见 [`TESTPLAN.md`](./TESTPLAN.md) |

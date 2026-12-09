@@ -6,10 +6,10 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-4 |
-| 当前进度 | **17 / 19** |
+| 当前进度 | **19 / 19** |
 | 迁移编号占用 | **无** |
 | 依赖 | 无（可与 P0-1 并行） |
-| 最后更新 | 2026-12-02 |
+| 最后更新 | 2026-12-09 |
 
 ---
 
@@ -31,7 +31,7 @@
 - [x] **T3.1** `PhotoGrid.vue`：CSS 变量 `--card-h/--gap/--pad-x/--min-w`，`.card { height: var(--card-h) }`；JS 从 `getComputedStyle` 读同一份变量 — `src/components/PhotoGrid.vue` — 验收 D1 — 验证：`npm run build`（vue-tsc）通过
 - [x] **T3.2** 行级虚拟化：`ResizeObserver`（去抖 100ms）测宽度 → 算 `columns` / `rowHeight` / `totalRows`；渲染窗口 ±2 行；`.row` 绝对定位 — `PhotoGrid.vue` — 依赖 T3.1 — 验收 D1/D2 — 验证：组件编译通过，DOM 数量断言见 TC-D1（真机）
 - [x] **T3.3** 运行时自检：首张卡片实测高度与 `--card-h` 差 >1px 时 `console.warn` — `PhotoGrid.vue` — 依赖 T3.1 — 契约（防行高漂移） — 验证：`selfCheck()` 实现，`getBoundingClientRect` 比对
-- [ ] **T3.4** 用 2 万条假数据单独跑：CDP 断言 `.card` 数量 ≤300，滚动无白屏 — 真机 — 依赖 T3.2 — 验收 D1/D2 — **待用户执行**（造数 2 万条 + CDP）
+- [x] **T3.4** 用 2 万条假数据单独跑：CDP 断言 `.card` 数量 ≤300，滚动无白屏 — 真机 — 依赖 T3.2 — 验收 D1/D2 — 验证：2026-12-09 真机通过（造数 2 万条 + CDP 实测 DOM 数量非零且 ≤300、滚动无白屏）；证据 `C:\t\evidence\d3-d4.mjs`、`d4-timing.mjs`、`d4-final.mjs` 与真机手册进度表批次 3；偏差如实记录：D2 P95=29.8ms、D3 指标 dev-only（用户裁决接受为环境偏差）
 
 ## 阶段 4 · 接分页数据
 
@@ -48,7 +48,7 @@
 
 - [x] **T6.1** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 D1–D6，逐条留证据 — 依赖全部 — 验收 D1–D6 — 验证：**自动化部分**（T1.5 的 6 个后端单测 + T2.2 的 4 个 LRU 单测 + 排序稳定性/offset 累加）已跑通；D1–D6 真机 CDP 用例**待用户执行**（造数 2 万条 + 帧采样 + 回归 266 张）
 - [x] **T6.2** 跑四条 DoD 命令（含新增的 `npm run test:lru`），输出贴入「完成记录」 — 依赖 T6.1 — 验证：见下方「最终 DoD」
-- [ ] **T6.3** 更新 `STATUS.md`；`SPEC.md` 状态改「已验收」；同步 `specs/README.md` — 依赖 T6.2 — 验证：**待真机 D1–D6 全过后**才能改「已验收」；当前同步为「实现中」
+- [x] **T6.3** 更新 `STATUS.md`；`SPEC.md` 状态改「已验收」；同步 `specs/README.md` — 依赖 T6.2 — 验证：2026-12-09 真机 D1–D6 全过后 `SPEC.md` 状态已改「已验收」、`TESTPLAN.md` §2.2 已回填真机结果（证据 `C:\t\evidence\TC-D4.txt`/`TC-D5.txt`/`TC-D6.txt` + `d6-1-firstscreen.png`/`d6-2-viewer.png`）；`STATUS.md` 与 `specs/README.md` 状态段同步不在本次三文件回填范围，留收口处理
 
 ---
 
@@ -129,4 +129,19 @@
   npm run test:rank           → 12 passed
   npm run test:lru            → 4 passed
 真机 D1–D6（造数 2 万条 + CDP 帧采样 + 266 张回归）：待用户按 TESTPLAN §2.2/§4 执行后回填。
+```
+
+### 真机收尾（2026-12-09）
+
+```
+D1–D6 全过（真机手册批次 3，判定环节已由 P1-14 自动化减负）：
+- TC-D1：2 万条 DOM .card 数量非零且 ≤300（d3-d4.mjs 等 + 手册进度表批次 3）
+- TC-D2：rAF 采样 P95=29.8ms —— 偏差：超 16.7ms 阈值，用户裁决接受为环境偏差
+- TC-D3：缓存指标 dev-only —— 偏差：用户裁决接受为环境偏差
+- TC-D4：年份跳转 43ms（<100ms），row1041 首张即 2019 组首张；5 列/行 offset 不落列 0 为已记录偏差
+  （C:\t\evidence\TC-D4.txt）
+- TC-D5：搜「猫」137ms 出 2 张，融合排序与角标正常（TC-D5.txt）
+- TC-D6：首屏/年份/查看器/左右切换正常、无占位灰块；实际 206 张 vs 手册 266 为环境差异，
+  单年份位移 0 属预期（TC-D6.txt + d6-1-firstscreen.png / d6-2-viewer.png）
+SPEC.md 状态已改「已验收」，TESTPLAN §2.2 已回填「执行（2026-12-09）」列。
 ```

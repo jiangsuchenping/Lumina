@@ -50,3 +50,5 @@
 - **Y5**：四个轻量 e2e 纳入 `scripts/test-all.sh`；DoD 全绿；上游 TESTPLAN 标注自动化覆盖并澄清 A3 口径。
 
 **实测汇总**：`cargo test --lib` 271 passed / 0 failed；`cargo check --lib` 0 error / 0 源码 warning；四个 e2e 二进制 3+6+2+2=13 passed；`npm run build` 73 modules / 218.15 kB / built in 4.11s；12 个 node 测试脚本全 OK；`node scripts/check-specs.mjs` 23 目录 0 警告。`scripts/test-all.sh --no-e2e` 合并运行时被沙箱 SIGTERM 中断（部分日志已确认 lib 271 / hardening 16），余下组逐条命令复跑均通过：startup_e2e 2、perf_e2e 1、doctor.sh「开发环境就绪，可以开工」。首次不带 cargo PATH 运行时 6 个 Rust 组报 `cargo: command not found`，属沙箱环境而非代码问题，导出 PATH 后全部通过。
+
+**2026-12-09 · A 组真机复核（全过，A5 环境偏差已裁决接受）**：A1 不适用（embed 入口已改自动管线无按钮，幂等由 Y1 自动化覆盖）；A2 mid-run 强杀续跑 PASS（杀时 pending=90+running=1，重启恢复且 sum=1608=total 守恒零丢失，证据 `C:\t\evidence\TC-A2-C2.txt`）；A3 日志恰 3 次解码失败（2026-12-09 15:48:23.025/.036/.049，证据 `C:\t\evidence\a3.mjs` + 应用日志 `lumina-2026-12-09.log`）；A4 取消计时 PASS（证据 `C:\t\evidence\a4-cancel.mjs`）；A5 RSS 884MB 超 <300MB，**偏差，用户裁决接受为环境偏差**（记录见 `docs/真机验收操作手册.md` §0.6 批次3）。上游与本规范 `SPEC.md` 状态同日翻「已验收」。

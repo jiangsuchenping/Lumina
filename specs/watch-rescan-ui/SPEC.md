@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P1-18 |
-| 状态 | 实现中（2026-12-07 补前端入口；**2026-12-08 UI 入口合并**：与目录行 ▶ /「全部扫描」功能重复，删除监听区下拉，`watch_rescan` 与 `watchRescanLogic.ts` 保留但无 UI 调用方，TC-U2～U4 改为对 ▶ 复核） |
+| 状态 | 已验收（2026-12-09：真机 U 组全过——U2/U4b 批次 2 过（2026-12-07：下拉列全部根、连点「重扫中…」disabled 挡第二次）、U3/U4a 过（2026-12-09：▶ 扫描「新增 1」进库、失效根「扫描失败: 目录不存在」不静默，证据 `C:\t\evidence\u3-phase.mjs`/`u3-rescan.mjs`/`u4a-scan.mjs`，手册进度表 L69 有记录）；2026-12-07 补前端入口；**2026-12-08 UI 入口合并**：与目录行 ▶ /「全部扫描」功能重复，删除监听区下拉，`watch_rescan` 与 `watchRescanLogic.ts` 保留但无 UI 调用方，TC-U2～U4 改为对 ▶ 复核） |
 | 优先级 | P1（补断链，不改后端） |
 | 依赖 | P0-6 `file-watcher-incremental-index`（命令与契约） |
 | 影响模块 | `src/watchRescanLogic.ts`（新增）、`src/App.vue`、`tests/watchRescanLogic.test.mjs`（新增）、`package.json`、`scripts/test-all.sh`、`docs/真机验收操作手册.md` |

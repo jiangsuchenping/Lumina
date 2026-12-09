@@ -6,10 +6,10 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-2 |
-| 当前进度 | **15 / 17**（仅剩 T5.1/T5.2 真机用例） |
+| 当前进度 | **17 / 17**（真机已收口） |
 | 迁移编号占用 | **无**（不改表结构） |
 | 前置 | P0-1 的 `jobs::settle` 已能写入 `status='failed'` |
-| 最后更新 | 2026-12-02 |
+| 最后更新 | 2026-12-09 |
 
 ---
 
@@ -43,8 +43,8 @@
 
 ## 阶段 5 · 联调与验收
 
-- [ ] **T5.1** 与 P0-1 runner 联调：单条失败不阻塞队列（10 条里 3 条失败，其余 7 条仍完成） — 真机 — 依赖 T4.2 — 验收 B6
-- [ ] **T5.2** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 B1–B6，逐条留证据 — 依赖全部 — 验收 B1–B6（自动化部分已过，见「完成记录」；真机 TC-B1–TC-B6 待执行）
+- [x] **T5.1** 与 P0-1 runner 联调：单条失败不阻塞队列（10 条里 3 条失败，其余 7 条仍完成） — 真机 — 依赖 T4.2 — 验收 B6 — 验证：2026-12-09 真机通过（面板打开时搜索 93ms、切年份 8ms、失败不阻塞队列），证据 `C:\t\evidence\TC-B3-B5-B6.txt`（`b6-search.mjs`）
+- [x] **T5.2** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 B1–B6，逐条留证据 — 依赖全部 — 验收 B1–B6 — 验证：2026-12-09 真机 TC-B1–B6 全过（B1 decode/锁死、B2 徽标+hint 逐字、B3 重试闭环、B5 二次确认+可逆入队、B6 面板不阻塞），证据 `C:\t\evidence\TC-B3-B5-B6.txt` 及同目录 b3-retry/b5-dismiss/b6-search 脚本（自动化部分见「完成记录」）
 - [x] **T5.3** 跑四条 DoD 命令（`CONVENTIONS.md` §8），输出贴入「完成记录」 — 依赖 T5.2（自动化部分先行执行） — 验证：125 passed / 0 warning / build ✓ 3.15s / rank 12 项
 - [x] **T5.4** 更新 `STATUS.md`；`SPEC.md` 状态按实际进度同步为「实现中」（真机 B2/B6 未执行前**不得**写「已验收」）；同步 `specs/README.md` — 依赖 T5.3 — 验证：`node scripts/check-specs.mjs` 复跑通过
 
@@ -128,4 +128,17 @@ npm run test:rank 12 项全过。
 3. npm run build → vue-tsc 无错误，✓ built in 3.15s
 4. npm run test:rank → 12 项全过
 T5.1/T5.2 真机用例执行后在此补记 CDP 读数与清单 JSON 证据。
+```
+
+### 真机收口（2026-12-09）
+
+```text
+TC-B1–B6 真机全过（发布版二进制，含 Bug A/B 修复 6a8908d），证据 C:\t\evidence\TC-B3-B5-B6.txt：
+- B1：bad.jpeg/bad.png 入清单，errorKind='decode'，attempts=3 锁死不复活。
+- B2：徽标「失败 2」→ 面板「处理失败 (2)」，行提示逐字「图片格式损坏或扩展名不符，修复文件后可重试」×2。
+- B3：面板点「重试」→ 行消失、loadError=null；换同名真图重索引级联清理 orphans=0，新照片 embedding=1。
+- B5：点「忽略全部」→ confirm → failure_counts 全 0，job_stats.cancelled 203→205；
+  重新入队 embed backlog=203 / ocr backlog=47 pending（可逆），面板行清空。
+- B6：pending=112 下面板打开搜「猫」93ms（≤2s）、切年份 8ms、面板不遮挡 → 含 T5.1 联调通过。
+附注：面板为全屏模态抽屉（.jf-mask z-index 900），需 Esc/✕ 关闭后操作底层 UI——设计如此。
 ```

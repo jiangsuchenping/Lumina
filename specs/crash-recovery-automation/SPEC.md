@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-13 |
-| 状态 | 实现中（2026-12-07：TASKS 14/14，T1–T5 自动化全过；C 组真机缩为「窗口/进程/画面」轻量复核，全过后翻「已验收」） |
+| 状态 | 已验收（2026-12-09：C 组真机轻量复核全过——C1 窗口不闪退三按钮、C2 两次强杀 locked=0/panic=0、C3 10 分钟并发 locked=0、C4 批次3、C5 损坏页+重建还原、C6 双开互斥；偏差注明：C6 第二进程不自动退出需手动 kill、C3 stderr 被 npm 吞改用应用文件日志；证据 C:\t\evidence\TC-*.txt） |
 | 上游 | [`../crash-recovery-and-wal/SPEC.md`](../crash-recovery-and-wal/SPEC.md)（P0-3，不修改其验收结论） |
 | 前置 | P0-3 启动自愈、P0-1 任务队列、P1-4 契约快照校验 |
 | 验收编号 | T1–T5，见 [`TESTPLAN.md`](./TESTPLAN.md) |

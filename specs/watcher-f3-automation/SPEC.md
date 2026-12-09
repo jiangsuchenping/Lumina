@@ -4,7 +4,7 @@
 |---|---|
 | 编号 | P1-19 |
 | 名称 | watcher-f3-automation |
-| 状态 | 已实现（2026-12-08：F3 自动化抓到 `scan_root_with_excludes` 的 is_missing 时序缺陷并修复；真机 TC-F3-real 界面复核留用户） |
+| 状态 | 已验收（2026-12-09：真机 TC-F3-real 界面复核已过——删后 1060ms 界面消失、原字节放回 1056ms 恢复可见，证据 `C:\t\evidence\TC-F-group.txt`，库内判定仍由 `tc_f3_delete_and_restore` 自动化覆盖；2026-12-08 F3 自动化抓到 `scan_root_with_excludes` 的 is_missing 时序缺陷并修复） |
 | 上游 | P0-6 `file-watcher-incremental-index` |
 | 验收编号 | V1–V2 |
 | 迁移编号 | 无（不改 schema） |

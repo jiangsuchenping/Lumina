@@ -4,7 +4,7 @@
 |---|---|
 | 编号 | P1-20 |
 | 名称 | index-report-scale |
-| 状态 | 已实现（2026-12-08：E6 聚合计时 10 万条中位数 11ms，真机只复核含 IPC 的总耗时） |
+| 状态 | 已验收（2026-12-09：真机 TC-E6 含 Tauri IPC 计时 5 次中位数 23ms < 200ms，证据 `C:\t\evidence\TC-E6.txt`；R1/R2 自动化 10 万条中位数 11ms 保持全过） |
 | 上游 | P0-5 `index-diagnostics-and-rebuild` |
 | 验收编号 | R1–R2 |
 | 迁移编号 | 无（不改 schema） |

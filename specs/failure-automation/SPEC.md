@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-15 |
-| 状态 | 实现中（2026-12-07：TASKS 12/12，X1–X5 自动化全过；B5 文案已按 SPEC §10「可逆」统一；真机只剩 B6 与各用例的 DOM/点击复核，全过后翻「已验收」） |
+| 状态 | 已验收（2026-12-09：真机 B1–B6 全过，证据 `C:\t\evidence\TC-B3-B5-B6.txt` 及同目录 b3-retry/b5-dismiss/b6-search 脚本；X1–X5 自动化全过、B5 文案按 §10「可逆」统一已验；期间发现并修复 scanner index_one 同路径覆盖与 jobs retry_job 撞 UNIQUE 两处 Bug（6a8908d）） |
 | 上游 | [`../failure-visibility-and-retry/SPEC.md`](../failure-visibility-and-retry/SPEC.md)（P0-2，不改验收结论） |
 | 前置 | P0-2 失败可见、P0-1 队列、P1-13/P1-14 纯逻辑范式 |
 | 验收编号 | X1–X5，见 [`TESTPLAN.md`](./TESTPLAN.md) |

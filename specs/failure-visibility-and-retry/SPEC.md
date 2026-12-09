@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-2 |
-| 状态 | 实现中（代码与自动化验收完成；真机 B2/B6 待执行，执行前不得改「已验收」） |
+| 状态 | 已验收（2026-12-09：真机 TC-B1–B6 全过，证据 `C:\t\evidence\TC-B3-B5-B6.txt` 及同目录 b3-retry/b5-dismiss/b6-search 脚本；B1/B3/B5 判定已由 P1-15 自动化覆盖，B5 按 §10「可逆」口径；期间修复 scanner/jobs 两处 Bug（6a8908d）） |
 | 优先级 | P0 |
 | 依赖 | P0-1（任务队列提供 `jobs.status='failed'` 与 `error_msg`） |
 | 参考 | Immich（任务中心 / 失败可重试）、digiKam（批处理错误报告） |

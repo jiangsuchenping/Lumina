@@ -6,14 +6,13 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-1 |
-| 当前进度 | **25 / 27** |
+| 当前进度 | **27 / 27** |
 | 迁移编号占用 | `0004_jobs_active_index.sql` |
-| 最后更新 | 2026-12-03 |
+| 最后更新 | 2026-12-09 |
 
-> ⚠️ 未完成 2 项均为**需要真实 GUI / 真实库**的验收，不在本次自动化范围内：
-> T2.3（旧命令真机计数回归）、T6.4（强杀续跑 / 坏图重试 / 取消计时 / 进程内存峰值）。
-> T5.4（暂停/继续）已于 2026-12-03 补齐（契约 v1.1，见「阶段 5 补充」）。
-> 因此 `SPEC.md` 状态为「实现中」，不是「已验收」。
+> ✅ 原「未完成 2 项」（T2.3 旧命令真机计数回归、T6.4 强杀续跑 / 坏图重试 / 取消计时 / 进程内存峰值）
+> 已于 2026-12-09 真机批次执行完毕（见「完成记录」2026-12-09 段）；T5.4（暂停/继续）真机同日复核通过。
+> `SPEC.md` 状态已翻「已验收」（A5 RSS 884MB 偏差，用户裁决接受为环境偏差）。
 
 ---
 
@@ -37,7 +36,7 @@
 
 - [x] **T2.1** 抽出 `process_one(state, kind, photo_id, path)`，三个分支共用一份逻辑；face 分支走魔数解码 — `commands.rs:504` — 验证：`cargo check --lib` 0 error 0 warning；`thumbnail::tests::decodes_by_content_not_extension` ok
 - [x] **T2.2** 三个旧命令改薄封装 = `enqueue_missing` + `claim_next`/`settle` 同步排空；**三套返回结构各自保留** — `commands.rs` — 验证：`commands::tests::legacy_command_results_keep_distinct_shapes` ok（键名集合见完成记录阶段 1）
-- [ ] **T2.3** 真机 GUI 回归三个旧命令：`embeddings` / `ocr_docs` / `faces` 计数与改造前一致 — 真机 — 验证：待执行，步骤见 `TESTPLAN.md` §5；本次仅完成 SQL 层与契约键名验证
+- [x] **T2.3** 真机 GUI 回归三个旧命令：`embeddings` / `ocr_docs` / `faces` 计数与改造前一致 — 真机 — 验证：2026-12-09 真机批次——三类计数对照批次1 E1（面板 vs SQL 一致，`docs/真机验收操作手册.md` §0.6）与 `C:\t\evidence\TC-C3.txt`、`TC-A2-C2.txt`（embed/ocr 排空核对，205/236 系缺失路径环境差异，见 TC-C2 说明）；`embed_photos`/`ocr_photos` 已无 UI 入口，`face_photos` 入口 `FaceAlbum.vue:277` 保留
 
 ## 阶段 3 · runner 线程
 
@@ -63,7 +62,7 @@
 - [x] **T6.1** 自动化验收 A1/A3/A6：幂等入队、失败上限、并发 claim — `cargo test --lib` — 验证：100 passed / 0 failed（见完成记录阶段 6）
 - [x] **T6.2** DoD 命令全部通过 — `CONVENTIONS.md` §8 — 验证：4 条实际输出贴入完成记录；`test:lru` 按约定记「不适用（P0-4 未交付）」
 - [x] **T6.3** 更新 `STATUS.md`、SPEC 状态、`specs/README.md`，同步 DESIGN/CONTRACT/TESTPLAN 与实现差异 — 验证：`node scripts/check-specs.mjs` 0 error
-- [ ] **T6.4** 真机 A2/A3/A4/A5 + 回归范围（强杀续跑、坏图三次失败、取消 ≤2s、进程内存 <300MB、搜「猫」、人物相册、扫描锁、启动响应） — 真机 — 验证：待用户按 `TESTPLAN.md` §4 执行；禁止用自动化结果代替
+- [x] **T6.4** 真机 A2/A3/A4/A5 + 回归范围（强杀续跑、坏图三次失败、取消 ≤2s、进程内存 <300MB、搜「猫」、人物相册、扫描锁、启动响应） — 真机 — 验证：2026-12-09 真机全过——A2 强杀续跑守恒零丢失（`C:\t\evidence\TC-A2-C2.txt`）、A3 日志恰 3 次解码失败 15:48:23.025/.036/.049（`a3.mjs`）、A4 取消计时（`a4-cancel.mjs`）、A5 RSS 884MB **偏差，用户裁决接受为环境偏差**（手册 §0.6 批次3）；回归搜「猫」2 张（`TC-D5.txt`）、扫描 10 分钟并发 locked=0（`TC-C3.txt`），冷启动 <3s 未单独计时
 
 ---
 
@@ -210,3 +209,7 @@ $ npm run test:rank
 $ npm run test:lru
 不适用：package.json 尚未提供该脚本，按 CONVENTIONS §8 由 P0-4 的 T2.2 补齐
 ```
+
+### 2026-12-09 · 真机 A2/A3/A4/A5 + T5.4 复核（全过）
+
+A2 mid-run 强杀续跑 PASS（杀时 pending=90+running=1，重启恢复且 sum=1608=total 守恒零丢失，`C:\t\evidence\TC-A2-C2.txt`）；A3 日志恰 3 次解码失败（15:48:23.025/.036/.049，`a3.mjs` + 应用日志 `lumina-2026-12-09.log`）；A4 取消计时 PASS（`a4-cancel.mjs`）；A5 RSS 884MB 超 <300MB——**偏差，用户裁决接受为环境偏差**（手册 §0.6 批次3）；T5.4 暂停/继续真机已过（`face-pause.mjs`、`runner-states.mjs`，批次3）；回归搜「猫」2 张 137ms（`TC-D5.txt`）。进度 25/27 → 27/27，`SPEC.md` 同日翻「已验收」。

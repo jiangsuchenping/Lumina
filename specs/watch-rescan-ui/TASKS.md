@@ -40,6 +40,8 @@
 
 ## 完成记录
 
+（2026-12-09）真机 U 组收口：**TC-U3 过**（暂停监听放新照片点 ▶ →「扫描完成：新增 1」进库，证据 `C:\t\evidence\u3-phase.mjs`/`u3-rescan.mjs`）、**TC-U4a 过**（失效根点 ▶ →「扫描失败: 目录不存在」不静默，证据 `C:\t\evidence\u4a-scan.mjs`）；连同 2026-12-07 批次 2 已过的 TC-U2/TC-U4b，真机四条全过（手册进度表 L69 有记录）。`SPEC.md` 状态翻「已验收（2026-12-09：…）」。TASKS 11/11 不变。
+
 （2026-12-08）真机反馈批次：Y4.1 完成，TASKS 11/11。同批次另修两处（不属本规范但同批真机反馈）：① 「人脸补漏 · 手动」点击无反应——根因是结果只写顶部 `message` 条，而该条被 `v-if="message && !faceMode"` 门控，改侧栏按钮下方 `faceBackfillMsg` 就地提示 + `faceBackfillBusy` 忙碌态；② 「删除照片后仍显示、点定位报文件不存在」——`photo_visible_where` / `visible_file_path_select` 补 `is_missing=0`。验证：`cargo test --lib` 285 passed、`cargo check --lib` 0 源码 warning、`npm run build` ✓、`check-specs` 28 目录 0 警告。改动未提交未推送。
 
 （2026-12-07）Y1.1–Y3.4 全部完成，TASKS 10/10。自动化验收全过：`cargo test --lib` 271 passed、`cargo check --lib` 0 源码 warning、`npm run build` 78 modules、`test:watch-rescan` 8 + 14 个 node 组全 OK、`check-specs` 25 目录 0 警告。断链复核：`invoke("watch_rescan", { rootId })` 前端已接入。release 重打包完成。真机 TC-U2～U4 留用户，执行前 SPEC 不翻「已验收」。

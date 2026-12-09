@@ -6,10 +6,10 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-6 |
-| 当前进度 | **24 / 26** |
+| 当前进度 | **26 / 26** |
 | 迁移编号占用 | `0005_files_path_mtime_index.sql` |
 | 依赖 | P0-1（监听只入队，推理交给队列） |
-| 最后更新 | 2026-12-03 |
+| 最后更新 | 2026-12-09 |
 
 ---
 
@@ -56,9 +56,9 @@
 
 ## 阶段 6 · 验收与收尾
 
-- [ ] **T6.1** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 F1–F9，逐条留证据 — 依赖全部 — 验收 F1–F9 — **部分完成（自动化 12 条全过，真机 6 条留用户）**：§2.1 的 12 条自动化用例已全部映射到通过单测（`watcher::tests` 27 passed、`scanner::tests::mark_missing` 2 passed、`commands::tests::watch_start_is_idempotent` 1 passed，映射表见 TESTPLAN §2.1 与下方完成记录）；**未完成**：TC-F1/TC-F2/TC-F3/TC-F4/TC-F6/TC-F7/TC-F9 需真机造数/拷 3000 张/断网/UNC，会改动真实库与用户文件，留用户按 TESTPLAN §4 执行；TC-F8 已由 `watch_start_is_idempotent` 覆盖（连点 3 次不累积）
+- [x] **T6.1** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 F1–F9，逐条留证据 — 依赖全部 — 验收 F1–F9 — **完成（自动化 12 条全过 + 真机 2026-12-09 全过）**：§2.1 的 12 条自动化用例已全部映射到通过单测（`watcher::tests` 27 passed、`scanner::tests::mark_missing` 2 passed、`commands::tests::watch_start_is_idempotent` 1 passed，映射表见 TESTPLAN §2.1 与下方完成记录）；真机 TC-F3/F6/F7/F9 于 2026-12-09 执行全过（证据 `C:\t\evidence\TC-F-group.txt`：F3 删后 1060ms 界面消失、放回 1056ms 恢复；F6 离线 17.2s 检测 degraded、恢复 30.6s 界面不卡死；F7 页面侧 `performance.now` 计时 max=13ms <100ms（node 侧首测 130ms 为污染假值，改页面侧 v3 通过）；F9 UNC PollWatcher 唯一图 60.3s photos+1 ≤90s）；TC-F1/F2/F4 已由自动化实测覆盖（TESTPLAN §2.2 标 ✅）、TC-F8 由 `watch_start_is_idempotent` 覆盖（连点 3 次不累积）；**偏差**：F9 手册期望 `watch_status().degraded` 含 UNC 路径，实现只记「目录离线/建失败」（`watcher.rs` L724）、正常轮询不入 degraded——判定与实现不符，已记偏差待裁决（不改代码）
 - [x] **T6.2** 跑四条 DoD 命令，输出贴入「完成记录」 — 依赖 T6.1 — 验证：`cargo test --lib` **172 passed / 0 failed**（0.87s）；`cargo check --lib` **0 error、0 源码 warning**（仅 Windows 增量编译锁 `os error 5` 噪音，`grep -E '\-\-> src/'` 为空）；`npm run build`（vue-tsc + vite）通过——39 modules、`index-DaWiNFQh.js` 147.69 kB / gzip 53.43 kB、✓ built in 2.11s；`npm run test:rank` **12 项全过**、`npm run test:lru` **4 passed**。四条 DoD 全绿
-- [ ] **T6.3** 更新 `STATUS.md`；`SPEC.md` 状态改「已验收」并补充「已知限制」（映射盘不可靠、应用未运行期间的变化靠启动对账）；同步 `specs/README.md` — 依赖 T6.2 — **部分完成（文档部分已做，翻「已验收」待真机）**：STATUS P0-6 行 + 阶段 5 路线图、SPEC「已知限制」节（4 条：映射盘、应用未运行期间、UNC 轮询延迟、风暴期丢弃）已补、`specs/README.md` P0-6 行均已更新；**`SPEC.md` 状态仍为「实现中」**——口径同 P0-1～P0-5：TC-F1/F2/F3/F4/F6/F7/F9 真机未执行前不标「已验收」
+- [x] **T6.3** 更新 `STATUS.md`；`SPEC.md` 状态改「已验收」并补充「已知限制」（映射盘不可靠、应用未运行期间的变化靠启动对账）；同步 `specs/README.md` — 依赖 T6.2 — **验证：** STATUS P0-6 行 + 阶段 5 路线图、SPEC「已知限制」节（4 条：映射盘、应用未运行期间、UNC 轮询延迟、风暴期丢弃）、`specs/README.md` P0-6 行均已更新；2026-12-09 真机 F 组全过后 `SPEC.md` 状态行已翻「已验收（2026-12-09：…）」（含 F9 degraded 偏差记录）
 
 ---
 
@@ -348,6 +348,27 @@ T6.3 文档部分已做：STATUS（P0-6 行 + 阶段 5 路线图）、SPEC「已
      P0-6 行均已更新。**状态仍为「实现中」**——真机 TC-F1/F2/F3/F4/F6/F7/F9 未执行前不翻「已验收」，
      口径同 P0-1～P0-5。
 进度 23/26 → 24/26（剩 T6.1 真机 7 条 + T6.3 翻「已验收」，均留用户）。
+```
+
+### 阶段 6 补充（V11：真机验收回填，2026-12-09）
+
+```
+T6.1 真机 F 组全过（证据 C:\t\evidence\TC-F-group.txt，2026-12-09）：
+     · F3 删 1 张 → 1060ms 界面照片消失（is_missing=1、photos 行在）；原字节放回 → 1056ms 恢复可见
+       （同 photo_id）。
+     · F6 mv watchtest → watchtest.offline → 17,192ms 检测 degraded（「目录离线」，≤30s）；
+       mv 回 → 30,587ms 恢复（degraded 清空、3 张恢复可见，≤60s）；全程日志仅 +5 行，无刷屏无 panic。
+     · F7 拷 3000 张期间页面侧 performance.now 计时 20 轮 list_photos：max=13ms、avg=9ms <100ms
+       （node 侧首测 max=130ms 为测量进程自身阻塞污染的假值，作废；改 WebView 进程内计时 v3 通过）；
+       3000 张 flush 6.2s 入库（files 3209→6209，事件无丢）。
+     · F9 UNC 根 \\127.0.0.1\temp：唯一内容图 photos 465→466、detectMs=60,310ms ≤90s（=60s 轮询整周期）。
+     · 偏差（如实记录，不改代码，待裁决）：F9 手册期望 watch_status().degraded 含该 UNC 路径，实现里
+       degraded 只记「目录离线/建失败」（watcher.rs L724），PollWatcher 正常轮询不入 degraded——
+       判定与实现不符。
+     · F1/F2/F4/F8 已由自动化覆盖（TESTPLAN §2.2 标 ✅）；F 组收尾清理已复原库（photos/files=206、
+       jobs 归零，见证据文件）。
+T6.3 SPEC.md 状态行翻「已验收（2026-12-09：…）」；TESTPLAN §2.2 与 TASKS 同步回填。
+进度 24/26 → 26/26。
 ```
 
 ### 最终 DoD

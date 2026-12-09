@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P2-2 |
-| 状态 | 实现中（2026-12-08 开工：插件接入 + 面板 + 发版脚本；**同日按用户要求加「每 30 分钟自动检查一次版本」，只提示不自动安装**；**同日再加「发现新版本时自动下载安装」可选开关（默认关）**；真机端到端待发布下一版后验证） |
+| 状态 | 已验收（2026-12-09：真机 UP1/UP2/UP3 全过——UP1 提示「已是最新版本 v0.1.3」、UP2 下载进度→passive 安装→重启后版本 0.1.3→0.1.4、UP3 篡改 `latest.json` 明文签名行后真报「更新包签名校验失败…已中止安装」且安装器不运行；证据 `C:\t\evidence\TC-UP1-3.txt` + 脚本 `up1.mjs`/`up2.mjs`/`up3.mjs`/`pre-up3.mjs`/`up3-json.mjs`，同日完成 v0.1.4 完整发版链。行为偏差如实记录：① UP2 下载进度未单独截全屏，由 UP3 的 stages 佐证同一渲染路径；②「点重启」实测为安装器自动重启应用（非手动点按钮）；③ 测试中发现 `autoDownload=on` 会致自动检查抢跑下载安装，已改回默认 off（`localStorage lumina.update.autoDownload=off`）。此前 2026-12-08 实现：插件接入 + 面板 + 发版脚本 + **每 30 分钟自动检查一次版本（只提示不装）** + **「发现新版本时自动下载安装」可选开关（默认关）**） |
 | 优先级 | P2（分发能力，不改照片/索引主链路） |
 | 依赖 | 无（复用现有 GitHub Releases 分发） |
 | 影响模块 | `src-tauri/Cargo.toml`、`src-tauri/src/lib.rs`、`src-tauri/capabilities/default.json`、`src-tauri/tauri.conf.json`、`src/updateLogic.ts`（新增）、`src/updateService.ts`（新增）、`src/components/UpdatePanel.vue`（新增）、`src/App.vue`、`tests/updateLogic.test.mjs`（新增）、`scripts/gen-latest-json.mjs`（新增）、`package.json`、`scripts/test-all.sh` |

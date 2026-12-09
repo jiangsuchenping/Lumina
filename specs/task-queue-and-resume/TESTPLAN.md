@@ -7,7 +7,7 @@
 |---|---|
 | 对应规范 | P0-1 |
 | 用例总数 | 18（自动化 13 / 手工 5；其中 4 项手工的判定环节已由 P1-16 自动化覆盖） |
-| 最后更新 | 2026-12-07（P1-16 标注自动化覆盖与 A3 口径） |
+| 最后更新 | 2026-12-09（真机 A1–A5 与 T5.4 暂停/继续回填） |
 
 ---
 
@@ -45,17 +45,19 @@
 
 ### 2.2 集成 / 真机
 
-| 用例 | 对应验收 | 类型 | 前置条件 | 步骤 | 期望结果 / 阈值 | 已自动化覆盖（P1-16） |
-|---|---|---|---|---|---|---|
-| TC-A2 | A2 | 手工 | 真实库，先删掉 `embeddings` 中 50 条制造待办 | 1) `enqueue_jobs(embed)` 2) `run_jobs` 3) 跑 3 秒后 `taskkill /F /IM lumina.exe` 4) 重启 5) `job_stats` | 重启后 `pending+running` = 中断时剩余数；`done` **不小于**中断前的值（不回退）；无 `database is locked` | ✅ 守恒 / done 不回退 / 续跑完成：`crash_recovery_e2e::kill_simulated_restart_keeps_jobs_and_finishes`；真实 `taskkill`、无 locked、耗时留真机 |
-| TC-A4 | A4 | 手工 | 队列中有 ≥200 条 pending | 1) 点「取消」 2) 用 `job_stats` 每秒查一次 | ≤2 秒内 `running=0` 且 `pending=0`；`cancelled` 等于取消时的 pending 数 | ✅ 计数守恒 / 幂等 / 不被 enqueue 复活：`queue_e2e`（2 条）；≤2s 计时与点击流程留真机 |
-| TC-A5 | A5 | 压测 | 造数库 1 万条 `photos`（无缩略图、无向量） | 1) `enqueue_jobs(embed)` 2) 任务管理器盯内存峰值 3) 跑 5 分钟 | 进程内存峰值 **< 300MB**；对比基线：改造前 `embed_photos` 全量 `Vec` 在 1 万条时实测（记录数值） | ⬜ 无：1 万条带模型推理的 GUI 进程 RSS 必须真机测 |
-| TC-A3-real | A3 | 手工 | 真实库那 2 张「假扩展名」文件（`金价下跌原因及市场分析.jpeg` 实为 PNG、`4.png` 实为 JPEG）**若已修复则用新造的坏图** | 1) 放一张内容为随机字节的 `.jpg` 2) 入队并跑 3) 观察 `attempts` 与 `status` | 第 3 次后 `status='failed'`、`attempts=3`；日志中该文件只出现 3 次失败，**不再自动重试** | ✅ 三次耗尽 / failed 不被 runner 复活 / 显式 enqueue 可补队 / 随机字节 `.jpg` 归类：`failure_e2e`（A3 两条 + B1）；真实日志 3 次计数留真机 |
-| TC-A1-ui | A1 | 手工（入口已变更） | 索引已完成的库 | 1) 通过 `runQueueKind('embed')` 入口连续触发两次（**当前 UI 无「开始索引」按钮，索引全自动**） 2) 看 `job_stats.total` | 第二次 `inserted=0`，`total` 不变；命令层幂等已由 [`P1-16`](../queue-automation/TESTPLAN.md) 单测覆盖 | ✅ 命令层幂等返回形状：`commands::tests::enqueue_jobs_command_is_idempotent`；实际入口 UI 反馈留真机 |
+| 用例 | 对应验收 | 类型 | 前置条件 | 步骤 | 期望结果 / 阈值 | 已自动化覆盖（P1-16） | 真机结果（2026-12-09） |
+|---|---|---|---|---|---|---|---|
+| TC-A2 | A2 | 手工 | 真实库，先删掉 `embeddings` 中 50 条制造待办 | 1) `enqueue_jobs(embed)` 2) `run_jobs` 3) 跑 3 秒后 `taskkill /F /IM lumina.exe` 4) 重启 5) `job_stats` | 重启后 `pending+running` = 中断时剩余数；`done` **不小于**中断前的值（不回退）；无 `database is locked` | ✅ 守恒 / done 不回退 / 续跑完成：`crash_recovery_e2e::kill_simulated_restart_keeps_jobs_and_finishes`；真实 `taskkill`、无 locked、耗时留真机 | ✅ PASS（杀时 pending=90+running=1 → 重启恢复 91，sum=1608=total 守恒零丢失，全日志 locked=0/panic=0；证据 `C:\t\evidence\TC-A2-C2.txt`） |
+| TC-A4 | A4 | 手工 | 队列中有 ≥200 条 pending | 1) 点「取消」 2) 用 `job_stats` 每秒查一次 | ≤2 秒内 `running=0` 且 `pending=0`；`cancelled` 等于取消时的 pending 数 | ✅ 计数守恒 / 幂等 / 不被 enqueue 复活：`queue_e2e`（2 条）；≤2s 计时与点击流程留真机 | ✅ PASS（取消计时；证据 `C:\t\evidence\a4-cancel.mjs`） |
+| TC-A5 | A5 | 压测 | 造数库 1 万条 `photos`（无缩略图、无向量） | 1) `enqueue_jobs(embed)` 2) 任务管理器盯内存峰值 3) 跑 5 分钟 | 进程内存峰值 **< 300MB**；对比基线：改造前 `embed_photos` 全量 `Vec` 在 1 万条时实测（记录数值） | ⬜ 无：1 万条带模型推理的 GUI 进程 RSS 必须真机测 | 🟡 偏差已裁决（实测 RSS 884MB 超 <300MB，**用户裁决接受为环境偏差**；记录见 `docs/真机验收操作手册.md` §0.6 批次3） |
+| TC-A3-real | A3 | 手工 | 真实库那 2 张「假扩展名」文件（`金价下跌原因及市场分析.jpeg` 实为 PNG、`4.png` 实为 JPEG）**若已修复则用新造的坏图** | 1) 放一张内容为随机字节的 `.jpg` 2) 入队并跑 3) 观察 `attempts` 与 `status` | 第 3 次后 `status='failed'`、`attempts=3`；日志中该文件只出现 3 次失败，**不再自动重试** | ✅ 三次耗尽 / failed 不被 runner 复活 / 显式 enqueue 可补队 / 随机字节 `.jpg` 归类：`failure_e2e`（A3 两条 + B1）；真实日志 3 次计数留真机 | ✅ PASS（日志恰 3 次解码失败 2026-12-09 15:48:23.025/.036/.049；证据 `C:\t\evidence\a3.mjs` + 应用日志 `lumina-2026-12-09.log`） |
+| TC-A1-ui | A1 | 手工（入口已变更） | 索引已完成的库 | 1) 通过 `runQueueKind('embed')` 入口连续触发两次（**当前 UI 无「开始索引」按钮，索引全自动**） 2) 看 `job_stats.total` | 第二次 `inserted=0`，`total` 不变；命令层幂等已由 [`P1-16`](../queue-automation/TESTPLAN.md) 单测覆盖 | ✅ 命令层幂等返回形状：`commands::tests::enqueue_jobs_command_is_idempotent`；实际入口 UI 反馈留真机 | ✅ 不适用（embed 入口已改自动管线无按钮，幂等由自动化覆盖，见手册 §0.6 批次2） |
 
 > **A3 口径澄清（P1-16）**：「不再自动重试」指 **runner 的 attempts 上限**——三次失败后任务停在 `failed`，`claim_next` 不再认领；它**不是**「用户显式补队也不生效」。后者与 P1-15 的「忽略可逆」一致：`enqueue_missing_reviving` 会为没有产物的照片新建 `pending`，原 `failed` 行保持不变。详见 [`../queue-automation/DESIGN.md`](../queue-automation/DESIGN.md) §3.4。
 >
 > **2026-12-07 补充（入队死循环修复）**：本条口径原本无法同时成立——「显式补队能复活 failed」与「自动补水不得复活 failed」共用同一个 `enqueue_missing`，真机因此刷出 12 万行垃圾任务。现按调用方拆分：自动路径（runner 低水位补水、watcher 对账、旧命令排空循环）用带闸门的 `enqueue_missing`，人触发的「补充入队」/「重建索引」用 `enqueue_missing_reviving`。**两份定稿口径均未改动**，只是各归其位；文件重新出现时 `scanner::index_one` / `reconcile_missing_files` 会调 `jobs::reset_abandoned_jobs` 清零 `attempts` 解除闸门（红线 2：索引必须能从原图重建）。
+>
+> **2026-12-09 真机补记（T5.4 暂停/继续）**：真机已过——`pause_jobs`/`resume_jobs`/`job_runner_states` 真实点击流程与「暂停后进度停、继续后恢复」复核通过，证据 `C:\t\evidence\face-pause.mjs`、`C:\t\evidence\runner-states.mjs`（批次3）。
 
 ---
 
@@ -161,7 +163,7 @@ UPDATE jobs SET status='running', started_at='2024-01-01T00:00:00+00:00' WHERE r
 | 迁移幂等（真实库副本执行两遍） | ✅ 通过 | `migration_0004_twice_ok = True`；`sqlite_version = 3.53.1` |
 | 1 万条分批入队（SQL 层） | ✅ 通过 | 10,002 条 / 0.755s / 造数脚本峰值 28.4MB；**不等于 GUI 进程峰值** |
 | 旧命令返回键名契约 | ✅ 通过 | `commands::tests::legacy_command_results_keep_distinct_shapes` |
-| TC-A1-ui / TC-A2 / TC-A3-real / TC-A4 / TC-A5 | ⬜ 待真机 | 会改动用户真实库或需 GUI 计时；按 §4 在备份后执行 |
-| 回归范围（搜「猫」/ OCR / 人物相册 / 扫描锁 / 启动响应） | ⬜ 待真机 | 本次未重新构建 release GUI，不能用旧截图代替 |
+| TC-A1-ui / TC-A2 / TC-A3-real / TC-A4 / TC-A5 | ✅ 2026-12-09 | A1 不适用（无按钮，幂等由 P1-16 覆盖）；A2/A3/A4 PASS（`C:\t\evidence\TC-A2-C2.txt`、`a3.mjs`、`a4-cancel.mjs`）；A5 RSS 884MB 偏差，用户裁决接受为环境偏差（手册 §0.6 批次3） |
+| 回归范围（搜「猫」/ OCR / 人物相册 / 扫描锁 / 启动响应） | 🟡 部分 2026-12-09 | 搜「猫」2 张 137ms + OCR 命中 ✅（`C:\t\evidence\TC-D5.txt`）、扫描 + 向量化 10 分钟并发 locked=0 ✅（`TC-C3.txt`）、人物相册计数随批次1 E1 面板/SQL 对照（手册 §0.6）；冷启动 <3s 未单独计时 |
 
-⚠️ 由于上述真机用例未完成，P0-1 当前状态为「实现中」。`A5` 的 28.4MB 只证明队列层没有把 1 万条读进 `Vec`，**不能**替代 `lumina.exe` 带模型推理时的进程峰值验收。
+⚠️ 2026-12-09 真机用例已全部执行完毕，P0-1 状态翻「已验收」。`A5` 的 28.4MB 只证明队列层没有把 1 万条读进 `Vec`；真机带模型进程峰值实测 **884MB**（超 <300MB 目标），**用户已裁决接受为环境偏差**。

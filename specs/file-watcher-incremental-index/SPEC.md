@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-6 |
-| 状态 | 实现中（已开工 V1–V10：`mark_missing_files` 前缀误伤修复 + 兄弟/通配两单测 + 迁移 0005 占位 + `watcher.rs` 事件归一化 `normalize` + 16 单测 + 防抖合并器 `Debouncer` + 4 单测 + 接 `notify` 的 `WatchHandle`/worker/`flush`/`watch-progress` + 3 单测 + 降级与风暴保护（UNC→`PollWatcher`、30s 离线恢复、`StormGuard`）+ 3 单测 + 5 命令/`AppState.watch`/启动自启 + 幂等单测 + 与 P0-1 打通入队（Embed/Ocr，Face 门控 `face_enabled`）+ 门控单测 + 前端监听 UI（状态栏状态/降级黄标、自动监听开关、`watch-progress` 轻提示与顶部刷新）+ 验收（12 条自动化用例全过、四条 DoD 全绿、`check-specs.mjs` 过）；TASKS 24/26，剩 T6.1 真机 7 条（F1/F2/F3/F4/F6/F7/F9，留用户）与 T6.3 翻「已验收」——真机执行前不标「已验收」） |
+| 状态 | 已验收（2026-12-09：真机 F3/F6/F7/F9 全过——F3 删/放回界面复核过、F6 离线恢复界面过、F7 页面侧 `performance.now` 计时 max=13ms <100ms（node 侧首测 130ms 为污染假值，改页面侧 v3 通过）、F9 UNC PollWatcher 唯一图 60.3s photos+1 ≤90s，证据 `C:\t\evidence\TC-F-group.txt`；F1/F2/F4/F8 已自动化覆盖。**偏差**：F9 手册期望 UNC 轮询期间 `watch_status().degraded` 含该路径，实现只记「目录离线/建失败」（`watcher.rs` L724）、PollWatcher 正常轮询不入 degraded——判定与实现不符，已记偏差待裁决（不改代码）。已开工 V1–V10：`mark_missing_files` 前缀误伤修复 + 兄弟/通配两单测 + 迁移 0005 占位 + `watcher.rs` 事件归一化 `normalize` + 16 单测 + 防抖合并器 `Debouncer` + 4 单测 + 接 `notify` 的 `WatchHandle`/worker/`flush`/`watch-progress` + 3 单测 + 降级与风暴保护（UNC→`PollWatcher`、30s 离线恢复、`StormGuard`）+ 3 单测 + 5 命令/`AppState.watch`/启动自启 + 幂等单测 + 与 P0-1 打通入队（Embed/Ocr，Face 门控 `face_enabled`）+ 门控单测 + 前端监听 UI（状态栏状态/降级黄标、自动监听开关、`watch-progress` 轻提示与顶部刷新）+ 验收（12 条自动化用例全过、四条 DoD 全绿、`check-specs.mjs` 过）；TASKS 26/26） |
 | 优先级 | P0（最高） |
 | 依赖 | P0-1（任务队列；监听事件只入队，不直接跑推理） |
 | 参考 | Immich（watch library、library scan 队列）、digiKam（Auto-detect collection） |

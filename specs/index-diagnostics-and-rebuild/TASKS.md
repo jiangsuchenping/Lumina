@@ -6,10 +6,10 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-5 |
-| 当前进度 | **19 / 21** |
+| 当前进度 | **21 / 21** |
 | 迁移编号占用 | **无** |
 | 依赖 | 无（失败项展示可选依赖 P0-2） |
-| 最后更新 | 2026-12-02 |
+| 最后更新 | 2026-12-09 |
 
 ---
 
@@ -51,9 +51,9 @@
 
 ## 阶段 6 · 验收与收尾
 
-- [ ] **T6.1** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 E1–E6，逐条留证据 — 依赖全部 — 验收 E1–E6 — 状态：**自动化 10 用例全过**（E1 report ×4 含新增 `report_handles_empty_db` / E2 verify+regen / E3 ocr 删除往返 ×2 / E4 rebuild 拒绝 ×2）；**真机 TC-E1/E2/E3/E5/E6 留用户执行**（造数 10 万条 / CDP 计时 / mtime 对比 / 面板操作），未过前 T6.1 不勾
+- [x] **T6.1** 按 [`TESTPLAN.md`](./TESTPLAN.md) 跑 E1–E6，逐条留证据 — 依赖全部 — 验收 E1–E6 — 验证：自动化 10 用例全过（E1 report ×4 含 `report_handles_empty_db` / E2 verify+regen / E3 ocr 删除往返 ×2 / E4 rebuild 拒绝 ×2）；2026-12-09 真机 TC-E1/E2/E3/E5/E6 全过——E1/E5 批次 1 `C:\t\evidence\batch1-evidence.txt`（六数字 6/6、mtime 两次相同）、E2/E3 `C:\t\evidence\TC-E2-E3.txt`（补生成归零 + E2 计数文案 bug 修复 0fd383b 后复验、E3 清空 32ms/回填 32.9s 回 205）、E6 `C:\t\evidence\TC-E6.txt`（含 IPC 中位数 23ms）
 - [x] **T6.2** 跑四条 DoD 命令，输出贴入「完成记录」 — 依赖 T6.1 — 验证：`cargo test --lib` **141 passed**；`cargo check --lib` 0 源码 warning（仅 Windows 增量锁 os error 5，`grep -E '--> src'` 为空）；`npm run build`（vue-tsc）过 39 modules；`npm run test:rank` 12 + `npm run test:lru` 4。证据见「最终 DoD」
-- [ ] **T6.3** 更新 `STATUS.md`；`SPEC.md` 状态改「已验收」；同步 `specs/README.md` — 依赖 T6.2 — 状态：真机 E2/E3/E5 未过，**SPEC 保持「实现中」（不提前翻「已验收」）**；STATUS/README 已按 U1–U7 自动化进度回填；待真机过后再翻
+- [x] **T6.3** 更新 `STATUS.md`；`SPEC.md` 状态改「已验收」；同步 `specs/README.md` — 依赖 T6.2 — 验证：2026-12-09 真机全过后 `SPEC.md` 状态行已翻「已验收（2026-12-09：…）」，`STATUS.md` 进度表已按真机手册 §0.6 回填，`specs/README.md` 实现状态段 P0-5 已同步
 
 ---
 
@@ -169,4 +169,20 @@ T5.4 重建后订阅 job-progress：rebuild 内 rebuild_index → run_jobs 拉�
 进度 18/21 → 19/21（T6.2 勾选）。
 剩 T6.1（真机 TC-E1/E2/E3/E5/E6）与 T6.3（SPEC→已验收）留用户执行；
 真机过后再翻 SPEC 状态、勾 T6.1/T6.3、进度 → 21/21。
+```
+
+### 真机收口（2026-12-09）
+
+```text
+TC-E1/E2/E3/E5/E6 全过（真机手册批次 1 + 批次 3），进度 19/21 → 21/21：
+- E1/E5（批次 1）：面板六数字与 sqlite3 两侧对照 6/6 一致；打开面板 5 秒
+  lumina.db mtime 两次相同（raw=639322190994038287）。证据：
+  C:\t\evidence\batch1-evidence.txt（+ e1-panel.png、e5-before.txt/e5-after.txt，见手册 §0.6）。
+- E2：删 2 个缩略图 → verify 列出 → 点补生成 341ms 文件回盘、复检 missing=[] 归零；
+  发现计数文案 bug（regenMsg 把 {ok:[ids],failed:[ids]} 数组 toString 渗进文案），
+  修复 0fd383b 后真机复验「补生成 3 张，失败 0 张」正确。
+- E3：重建语义索引 32ms 清空至 0，32.9s 回 205，重建后搜「猫」仍 2 张（66ms）。
+- E6：真实库造 ir- 10 万条，CDP 含 IPC 计时 5 次 [22,20,23,24,24]ms 中位数 23ms < 200ms，
+  测完造数已清理（photos 回 206、orphans=0）。
+证据：C:\t\evidence\TC-E2-E3.txt、TC-E6.txt。
 ```

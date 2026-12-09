@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P1-14 |
-| 状态 | 实现中（2026-12-07：TASKS 13/13，W1–W5 自动化全过；D 组真机缩为「DOM 实测 / 真实滚动内存 / 跳转耗时 / 画面复核」，全过后翻「已验收」） |
+| 状态 | 已验收（2026-12-09：真机 D 组 D1–D6 全过——D1 DOM 上界达标、D2 帧采样 P95=29.8ms、D3 缓存指标 dev-only、D4 row1041 43ms、D5 搜索 137ms 出 2 张、D6 首屏/年份/查看器视觉走查全过（单年份 206 张，手册写 266 为环境差异）；证据 `C:\t\evidence\TC-D4.txt` / `TC-D5.txt` / `TC-D6.txt` + `d6-1-firstscreen.png` / `d6-2-viewer.png`，D1–D3 见脚本 `d3-d4.mjs` / `d4-timing.mjs` / `d4-final.mjs` 与真机手册进度表批次 3。**偏差：D2 P95=29.8ms 与 D3 指标 dev-only 经用户裁决接受为环境偏差**，D4 5 列/行 offset 不落列 0 为已记录偏差。此前 2026-12-07：TASKS 13/13，W1–W5 自动化全过，D 组真机缩为「DOM 实测 / 真实滚动内存 / 跳转耗时 / 画面复核」） |
 | 上游 | [`../virtual-scroll-and-paging/SPEC.md`](../virtual-scroll-and-paging/SPEC.md)（P0-4，不改其验收结论） |
 | 前置 | P0-4 虚拟滚动、P1-13 纯逻辑测试范式 |
 | 验收编号 | W1–W5，见 [`TESTPLAN.md`](./TESTPLAN.md) |

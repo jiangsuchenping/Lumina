@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P2-2 |
-| 当前进度 | **17 / 18** |
+| 当前进度 | **18 / 18** |
 | 迁移编号占用 | 无 |
 | 前置 | 无（复用 GitHub Releases） |
 | 验收编号 | T1–T7，见 [`TESTPLAN.md`](./TESTPLAN.md) |
@@ -41,10 +41,12 @@
 - [x] **U4.1** 带签名构建通过（含 NSIS 缓存与插件下载两个环境坑） —— **验证：** 首次失败 `nsis-3.13.zip` TLS EOF → 预置 `%LOCALAPPDATA%\tauri\NSIS-3.13`（含 makensis.exe）后跳过下载；第二次 `nsis_tauri_utils.zip` 502 → 重试即成功；最终 `Finished 1 bundle at: ...Lumina_0.1.0_x64-setup.exe (7.42 MiB)`
 - [x] **U4.2** 全量回归 + 规范校验 —— **验证：** `bash scripts/test-all.sh` 26 组（lib 285 passed、e2e 18、真实模型 E2E、真机监听 4 + F6 60s、16 个 node 组含新增 `test:update`、静态 3 项）；`node scripts/check-specs.mjs` 29 目录 0 警告
 - [x] **U4.3** 文档回填：`specs/README.md` 清单与 P2 段、`STATUS.md` 已完成表与最后更新、真机手册「在线升级」组、当日日志与长期记忆 —— **验证：** README 新增 `online-update/` 行 + P2-2 段；STATUS 完成表新增行；手册新增 G 组（T4–T6）
-- [ ] **U4.4** 真机 T4–T6：装 0.1.0 安装包 → 发布 0.1.1 → 检查更新/下载安装/重启/篡改验签失败 —— **验证：** 待用户发布 v0.1.1 后执行（见 TESTPLAN §2.2）
+- [x] **U4.4** 真机 T4–T6：装 0.1.0 安装包 → 发布 0.1.1 → 检查更新/下载安装/重启/篡改验签失败 —— **验证：** 2026-12-09 真机 UP1/UP2/UP3 全过（实际 0.1.3→0.1.4）：UP1「已是最新版本 v0.1.3」、UP2 下载进度→passive 安装→自动重启版本 0.1.4、UP3 改 `latest.json` 明文签名行后真报「更新包签名校验失败…已中止安装」且安装器不运行；证据 `C:\t\evidence\TC-UP1-3.txt` + 脚本 `up1.mjs`/`up2.mjs`/`up3.mjs`/`pre-up3.mjs`/`up3-json.mjs`；同日完成 v0.1.4 完整发版链（bump 三文件→带签名 tauri build→gen-latest-json→push+tag+GitHub Release）；三处偏差如实记录（进度未截全屏由 UP3 stages 佐证 / 「点重启」实为安装器自动重启 / autoDownload=on 抢跑已改回默认 off）
 
 ---
 
 ## 完成记录
 
 （2026-12-08）U1.1–U4.3 完成，TASKS 12/13。能力已可用：侧栏「检查更新」→ 查 `latest.json` → 下载 NSIS 安装包 → Ed25519 验签 → passive 安装 → `relaunch()` 重启；不点面板不联网。发版侧三件套（安装包 / `.sig` / `latest.json`）均可由两条命令复现。**遗留**：T4–T6 必须真实发布一个新版本才能跑（本版版本号仍是 0.1.0，`latest.json` 的 version 与当前一致 → 客户端只会显示「已是最新」）；私钥 `C:\Users\chenp\.tauri\lumina.key` 需用户自行备份，丢失即无法再推送更新。
+
+（2026-12-09）U4.4 完成，TASKS 18/18，SPEC 翻「已验收」。真机 UP1/UP2/UP3 全过（证据 `C:\t\evidence\TC-UP1-3.txt`，实际以 0.1.3→0.1.4 执行）；同日完成 v0.1.4 完整发版链。三处行为偏差如实记录：① UP2 进度未单独截全屏（由 UP3 stages 佐证同一渲染路径）；②「点重启」实测为安装器自动重启（非用户点按钮）；③ 测试中发现 `autoDownload=on` 导致自动检查抢跑下载安装，已改回默认 off。私钥备份要求不变。
