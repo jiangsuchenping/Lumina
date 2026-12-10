@@ -1,11 +1,11 @@
 {
-  "version": "0.1.4",
-  "notes": "修复：同路径覆盖产生孤儿照片、任务重试错误泄漏到失败面板、缩略图补生成提示文案；真机验收批次 3 完成。",
-  "pub_date": "2026-12-09T07:20:49Z",
+  "version": "0.1.5",
+  "notes": "修复：删除照片后仍被入队导致「失败 N」红色提示的根因——入队 SQL 现在跳过文件已全部删除的照片；同时清理了真机测试遗留的失败任务",
+  "pub_date": "2026-12-10T03:33:07Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTzJmNmlCRW9nM29TZEtFOHlnNDk5YkNUdXJMLytqZTNza1Y2Qld5bGFibDV3VGtFZ1dwRlJaRzJWUDI4QloyaXc1ZDhaUGhrK0JBSkRjV2RlSml5TkZTWmxaT2VYc0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODAwODMxCWZpbGU6THVtaW5hXzAuMS40X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuNApTWWoxSHBPTjFPVHFJczJLcmhpNExCU0hlUjBNYUhoVEVhUXEyLzE2RXFsZlpJVEx3aUN4dUdSWmYzMCtYaDVNQnJPdzNlY3M1K0s5YnI0WXgvSlRBQT09Cg==",
-      "url": "https://github.com/jiangsuchenping/Lumina/releases/download/v0.1.4/Lumina_0.1.4_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUTzJmNmlCRW9nM29WaFEwM0dDTXh5UEo4SlpDS1ByK1NMbWFXYjMwaktXRUNZQTlGWW1pcUhLclE5Rng4Rk0rc3g0Q0RaTGNhR1VML2ZTUC8xUC9tWm5xZFgwdWo3Qnd3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODczNTYwCWZpbGU6THVtaW5hXzAuMS41X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuNQp2QWNMZ25jVmVQbXRhSW1COFpkRVdRWmNjcFBVMkhoeFgzVEdiaHEvSVcxT3NRRkdJeTNodzZpWFVIRHdUMGtJVFpNVExlN0lmY2VvTSt3cUU2WllDZz09Cg==",
+      "url": "https://github.com/jiangsuchenping/Lumina/releases/download/v0.1.5/Lumina_0.1.5_x64-setup.exe"
     }
   }
 }
