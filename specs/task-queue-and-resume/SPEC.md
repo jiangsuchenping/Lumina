@@ -3,7 +3,7 @@
 | 项 | 值 |
 |---|---|
 | 规范 ID | P0-1 |
-| 状态 | 已验收（2026-12-09：真机 A1–A5 与 T5.4 暂停/继续全过——A2 强杀续跑守恒零丢失、A3 日志恰 3 次解码失败、A4 取消计时；A5 RSS 884MB 用户裁决接受为环境偏差，A1-ui 不适用（幂等由 P1-16 自动化覆盖）；TASKS 27/27；证据 C:\t\evidence\TC-A2-C2.txt、a3.mjs、a4-cancel.mjs、face-pause.mjs、runner-states.mjs） |
+| 状态 | 已验收（2026-12-09：真机 A1–A5 与 T5.4 暂停/继续全过——A2 强杀续跑守恒零丢失、A3 日志恰 3 次解码失败、A4 取消计时；A5 RSS 884MB 用户裁决接受为环境偏差，A1-ui 不适用（幂等由 P1-16 自动化覆盖）；TASKS 27/27；证据 C:\t\evidence\TC-A2-C2.txt、a3.mjs、a4-cancel.mjs、face-pause.mjs、runner-states.mjs。**2026-12-10 追加 T7.1**：入队 SQL 跳过「有 files 行但全部文件已删除（is_missing=1）」的照片，修界面「失败 N」+「索引状态 N 项异常」红色提示的根因；TASKS 28/28） |
 | 优先级 | P0（最高） |
 | 依赖 | 无；是 P0-2 / P0-3 / P0-6 的前置 |
 | 参考 | Immich（Job Queue、夜间作业、Missing 模式）、digiKam（批处理队列） |

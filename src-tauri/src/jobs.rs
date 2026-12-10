@@ -249,6 +249,8 @@ fn enqueue_embed_batch(conn: &Connection, revive_failed: bool) -> Result<usize, 
              FROM photos p
              LEFT JOIN embeddings e ON e.photo_id = p.id AND e.model_version = ?2
              WHERE e.photo_id IS NULL
+               AND (NOT EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id)
+                    OR EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id AND f.is_missing = 0))
                AND NOT EXISTS (SELECT 1 FROM jobs j
                                WHERE j.kind='embed' AND j.photo_id=p.id
                                  AND j.status IN ('pending','running'))
@@ -270,6 +272,8 @@ fn enqueue_ocr_batch(conn: &Connection, revive_failed: bool) -> Result<usize, St
              FROM photos p
              LEFT JOIN ocr_docs d ON d.photo_id = p.id AND d.engine_version = ?2
              WHERE d.photo_id IS NULL
+               AND (NOT EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id)
+                    OR EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id AND f.is_missing = 0))
                AND NOT EXISTS (SELECT 1 FROM jobs j
                                WHERE j.kind='ocr' AND j.photo_id=p.id
                                  AND j.status IN ('pending','running'))
@@ -292,7 +296,9 @@ fn enqueue_face_batch(conn: &Connection) -> Result<usize, String> {
             "INSERT INTO jobs (id, kind, photo_id, priority, status, attempts, created_at)
              SELECT lower(hex(randomblob(16))), 'face', p.id, 5, 'pending', 0, ?1
              FROM photos p
-             WHERE NOT EXISTS (SELECT 1 FROM jobs j
+             WHERE (NOT EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id)
+                    OR EXISTS (SELECT 1 FROM files f WHERE f.photo_id = p.id AND f.is_missing = 0))
+               AND NOT EXISTS (SELECT 1 FROM jobs j
                                WHERE j.kind='face' AND j.photo_id=p.id)
              LIMIT ?2",
             params![now, BATCH_SIZE as i64],
@@ -730,6 +736,40 @@ mod tests {
                     "{kind} 已达重试上限的照片不得再自动入队"
                 );
             }
+        }
+    }
+
+    /// 回归（2026-12-10）：文件已删除（is_missing=1）的照片不得入队。
+    /// 真机曾因此刷出 51 条失败 job（测试图被清理删掉、照片行还在）→
+    /// 界面「失败 N」徽标 + 「索引状态 · N 项异常」两处红色提示。
+    /// 口径与 dedupe 可见性一致：有 files 行但无任何 is_missing=0 副本 → 跳过；
+    /// 多副本照片只要还有一份存在 → 仍入队（不能因一份缺失就漏索引）。
+    #[test]
+    fn enqueue_skips_photos_with_all_files_missing() {
+        for kind in ["embed", "ocr", "face"] {
+            let conn = setup_db();
+            add_photos(&conn, 3);
+            // p0: 单副本已删（跳过）  p1: 双副本一存一删（保留）  p2: 无 files 行（历史桩，保留）
+            for (id, path, missing) in [("f0", "p0.jpg", 1), ("f1", "p1.jpg", 1), ("f2", "p1b.jpg", 0)] {
+                conn.execute(
+                    "INSERT INTO files (id, photo_id, path, size_bytes, mtime, file_type, is_missing)
+                     VALUES (?1, ?2, ?3, 1, 't', 'jpg', ?4)",
+                    params![id, match id { "f0" => "p0", _ => "p1" }, path, missing],
+                )
+                .unwrap();
+            }
+            let got = enqueue_missing(&conn, JobKind::parse(kind).unwrap()).unwrap();
+            let queued: Vec<String> = conn
+                .prepare("SELECT photo_id FROM jobs ORDER BY photo_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(got, 2, "{kind}: 只给有存活副本/无 files 行的照片入队");
+            assert!(!queued.iter().any(|p| p == "p0"), "{kind}: 全部副本已删的照片不得入队");
+            assert!(queued.iter().any(|p| p == "p1"), "{kind}: 双副本仍有一份存在必须入队");
+            assert!(queued.iter().any(|p| p == "p2"), "{kind}: 无 files 行的历史照片保持兼容");
         }
     }
 

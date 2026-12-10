@@ -6,9 +6,9 @@
 | 项 | 值 |
 |---|---|
 | 对应规范 | P0-1 |
-| 当前进度 | **27 / 27** |
+| 当前进度 | **28 / 28** |
 | 迁移编号占用 | `0004_jobs_active_index.sql` |
-| 最后更新 | 2026-12-09 |
+| 最后更新 | 2026-12-10 |
 
 > ✅ 原「未完成 2 项」（T2.3 旧命令真机计数回归、T6.4 强杀续跑 / 坏图重试 / 取消计时 / 进程内存峰值）
 > 已于 2026-12-09 真机批次执行完毕（见「完成记录」2026-12-09 段）；T5.4（暂停/继续）真机同日复核通过。
@@ -213,3 +213,8 @@ $ npm run test:lru
 ### 2026-12-09 · 真机 A2/A3/A4/A5 + T5.4 复核（全过）
 
 A2 mid-run 强杀续跑 PASS（杀时 pending=90+running=1，重启恢复且 sum=1608=total 守恒零丢失，`C:\t\evidence\TC-A2-C2.txt`）；A3 日志恰 3 次解码失败（15:48:23.025/.036/.049，`a3.mjs` + 应用日志 `lumina-2026-12-09.log`）；A4 取消计时 PASS（`a4-cancel.mjs`）；A5 RSS 884MB 超 <300MB——**偏差，用户裁决接受为环境偏差**（手册 §0.6 批次3）；T5.4 暂停/继续真机已过（`face-pause.mjs`、`runner-states.mjs`，批次3）；回归搜「猫」2 张 137ms（`TC-D5.txt`）。进度 25/27 → 27/27，`SPEC.md` 同日翻「已验收」。
+
+### 2026-12-10 · T7.1 入队闸门：跳过文件已删除的照片
+
+- [x] **T7.1** 三个入队 SQL（embed/ocr/face）加「有 files 行但无任何 `is_missing=0` 副本 → 跳过」闸门；无 files 行的历史照片保持兼容；新增回归单测 `enqueue_skips_photos_with_all_files_missing`（三种 kind × 单副本全删/双副本一存一删/无 files 行）—— **验证：** `cargo test --lib jobs::tests::enqueue_skips_photos_with_all_files_missing` 1 passed；**反向验证**：临时去掉 embed 闸门后测试立刻 FAILED（`left: 3 right: 2`），恢复后重新 passed；全量 `cargo test --lib` 288 passed / 0 failed、`cargo check --lib` 0 源码 warning、`npm run build` 86 modules、`check-specs` 29 目录 0 警告。
+  - 背景：12-09 真机测试遗留 51 条失败 job（测试图 a-test-*.jpg 被删、`is_missing=1`，但照片行还在 → 照样入队 → 打开失败 ×3 转 failed），界面出现「失败 51」徽标 +「索引状态 · 49 项异常」两处红色提示。本轮已清理脏数据（备份 `lumina.db.bak-20261210-preclean`）并修根因，防复发。
