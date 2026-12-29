@@ -69,6 +69,8 @@ pub fn acquire_lock(data_dir: &Path) -> std::io::Result<std::fs::File> {
         std::fs::OpenOptions::new()
             .create(true)
             .write(true)
+            // 只持有锁句柄，从不读写内容；显式声明不截断，避免打开语义歧义。
+            .truncate(false)
             .share_mode(0)
             .open(path)
     }
