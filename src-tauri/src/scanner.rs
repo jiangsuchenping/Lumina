@@ -821,6 +821,24 @@ mod tests {
         d
     }
 
+    /// teardown 专用：Windows 实时杀软/索引器会瞬时占用刚写入的缩略图，
+    /// `remove_dir_all` 删到一半报 ERROR_DIR_NOT_EMPTY(145)。
+    /// 对 145 做有限重试（最多 10 次 × 100ms）；其他错误与耗尽后的失败
+    /// 照常 panic，不掩盖真实问题。
+    fn cleanup_dir(dir: &Path) {
+        let mut retries = 0;
+        loop {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(e) if retries < 10 && e.raw_os_error() == Some(145) => {
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => panic!("清理测试目录失败: {e}"),
+            }
+        }
+    }
+
     /// 回归：`index_one` 必须自带扩展名白名单。`scan_root` 的 walk 循环虽然挡过一道，
     /// 但 watcher 的 Upsert 分支是直接调本函数（notify 事件不带目录遍历）——真机因此把
     /// 浏览器下载中的 `未确认 NNN.crdownload` 建成照片，文件消失后又刷出 11.8 万条失败任务。
@@ -847,7 +865,7 @@ mod tests {
         assert_eq!(photos, 1, "只应入库那张 PNG");
         let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(files, 1);
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     /// 同路径被覆盖成不同内容：files.photo_id 必须重指到新内容的照片行，旧行无剩余
@@ -914,7 +932,7 @@ mod tests {
             !thumb_dir.join(format!("{}.jpg", old_id)).exists(),
             "旧照片的磁盘缩略图应随之清理"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     /// 文件重新出现（下载完成 / 网盘回同步）→ 解除入队闸门，否则这张照片从此不再被索引。
@@ -958,7 +976,7 @@ mod tests {
             1,
             "文件回来后要能重新入队"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     #[test]
@@ -996,7 +1014,7 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert!(list[0].get("id").is_some());
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     /// P1-19 回归保护：扫描结束后，只把本次未见到的文件标缺失，
@@ -1040,7 +1058,7 @@ mod tests {
         assert_eq!(raw, 3, "标缺失不应删 photos 行");
         assert_eq!(stats(&conn)["photos"], 2, "缺失照片应从可见统计中排除");
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     /// P1-19 边界：排除目录与 mark_missing 的交互。
@@ -1079,7 +1097,7 @@ mod tests {
         assert_eq!(raw, 2, "排除只标缺失，不删 photos 行");
         assert_eq!(stats(&conn)["photos"], 1, "被排除照片应从可见统计中排除");
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     #[test]
@@ -1114,7 +1132,7 @@ mod tests {
         assert_eq!(errors, 0);
         assert_eq!(added, 2, "排除目录里的照片不应入库");
         assert_eq!(stats(&conn)["photos"], 2);
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     #[test]
@@ -1150,7 +1168,7 @@ mod tests {
 
         assert_eq!(stats(&conn)["photos"], 1, "相同内容应复用同一 photo");
         assert_eq!(stats(&conn)["files"], 2, "但保留两个文件路径");
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     /// 造一条 photos 记录（最小必填列：id/content_hash/created_at/updated_at）
@@ -1219,7 +1237,7 @@ mod tests {
         // 幂等：再跑一次不应有变化
         let (cleared2, still2) = reconcile_missing_files(&conn);
         assert_eq!((cleared2, still2), (0, 1));
-        std::fs::remove_dir_all(&dir).unwrap();
+        cleanup_dir(&dir);
     }
 
     /// T0.2 / F5：兄弟目录不被误标缺失。
