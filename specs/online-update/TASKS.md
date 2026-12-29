@@ -17,7 +17,7 @@
 
 - [x] **U1.1** `src-tauri/Cargo.toml` 加 `tauri-plugin-updater = "2"` / `tauri-plugin-process = "2"`，`package.json` 加 `@tauri-apps/plugin-updater` / `@tauri-apps/plugin-process`，`lib.rs` 注册两个插件 —— **验证：** `npm install` added 2 packages（updater ^2.14.1 / process ^2.4.0）；`lib.rs` 加 `.plugin(tauri_plugin_updater::Builder::new().build())` 与 `.plugin(tauri_plugin_process::init())`；`cargo check --lib` → `Finished dev profile in 0.99s`
 - [x] **U1.2** `capabilities/default.json` 授予 `updater:default` 与重启权限 —— **验证：** 首次写 `process:allow-relaunch` 被 tauri-build 拒绝（`Permission process:allow-relaunch not found`，合法集只有 `process:default/allow-exit/allow-restart`），改 `process:allow-restart` 后编译通过（踩坑已写进 DESIGN §2）
-- [x] **U1.3** 生成 Ed25519 签名密钥对并把公钥写进配置 —— **验证：** `tauri signer generate -w C:/Users/chenp/.tauri/lumina.key -p ""` 生成私钥 348 B / 公钥 152 B；`plugins.updater.pubkey` 与 `.pub` 内容逐字比对 `True`（首版手抄错 1 字符，脚本比对发现后修正）
+- [x] **U1.3** 生成 Ed25519 签名密钥对并把公钥写进配置 —— **验证：** `tauri signer generate -w C:/Users/<你>/.tauri/lumina.key -p ""` 生成私钥 348 B / 公钥 152 B；`plugins.updater.pubkey` 与 `.pub` 内容逐字比对 `True`（首版手抄错 1 字符，脚本比对发现后修正）
 - [x] **U1.4** `tauri.conf.json`：`bundle.active=true` / `targets=["nsis"]` / `createUpdaterArtifacts=true` / `endpoints` 指向 `releases/latest/download/latest.json` / `windows.installMode="passive"` —— **验证：** 带 `TAURI_SIGNING_PRIVATE_KEY` 构建产出 `bundle/nsis/Lumina_0.1.0_x64-setup.exe`（7.42 MiB）+ 同名 `.sig`（436 B），日志含 `Finished 1 updater signature at: ...sig`
 
 ## 阶段 2 · 前端入口与纯逻辑
@@ -47,6 +47,6 @@
 
 ## 完成记录
 
-（2026-12-08）U1.1–U4.3 完成，TASKS 12/13。能力已可用：侧栏「检查更新」→ 查 `latest.json` → 下载 NSIS 安装包 → Ed25519 验签 → passive 安装 → `relaunch()` 重启；不点面板不联网。发版侧三件套（安装包 / `.sig` / `latest.json`）均可由两条命令复现。**遗留**：T4–T6 必须真实发布一个新版本才能跑（本版版本号仍是 0.1.0，`latest.json` 的 version 与当前一致 → 客户端只会显示「已是最新」）；私钥 `C:\Users\chenp\.tauri\lumina.key` 需用户自行备份，丢失即无法再推送更新。
+（2026-12-08）U1.1–U4.3 完成，TASKS 12/13。能力已可用：侧栏「检查更新」→ 查 `latest.json` → 下载 NSIS 安装包 → Ed25519 验签 → passive 安装 → `relaunch()` 重启；不点面板不联网。发版侧三件套（安装包 / `.sig` / `latest.json`）均可由两条命令复现。**遗留**：T4–T6 必须真实发布一个新版本才能跑（本版版本号仍是 0.1.0，`latest.json` 的 version 与当前一致 → 客户端只会显示「已是最新」）；私钥 `C:\Users\<你>\.tauri\lumina.key` 需用户自行备份，丢失即无法再推送更新。
 
 （2026-12-09）U4.4 完成，TASKS 18/18，SPEC 翻「已验收」。真机 UP1/UP2/UP3 全过（证据 `C:\t\evidence\TC-UP1-3.txt`，实际以 0.1.3→0.1.4 执行）；同日完成 v0.1.4 完整发版链。三处行为偏差如实记录：① UP2 进度未单独截全屏（由 UP3 stages 佐证同一渲染路径）；②「点重启」实测为安装器自动重启（非用户点按钮）；③ 测试中发现 `autoDownload=on` 导致自动检查抢跑下载安装，已改回默认 off。私钥备份要求不变。

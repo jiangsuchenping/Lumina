@@ -75,4 +75,4 @@
 - **T3.1**：`cargo check --lib` → exit 0 无警告。
 - **T4.1**：`archiveLogic — 6 passed, 0 failed`。
 - **T4.3**：`cargo test --test hardening` → `16 passed`；`contract.test.mjs` → `# pass 2 / # fail 0`（PAIRS 新增 6 行）。
-- **T5.1**：`scripts/test-all.sh` → `通过 15 组，失败 0 组 / ✅ 全功能自动化测试通过`（日志：`C:\Users\chenp\AppData\Local\Temp\lumina-p21-testall.log`）。
+- **T5.1**：`scripts/test-all.sh` → `通过 15 组，失败 0 组 / ✅ 全功能自动化测试通过`（日志：`C:\Users\<你>\AppData\Local\Temp\lumina-p21-testall.log`）。

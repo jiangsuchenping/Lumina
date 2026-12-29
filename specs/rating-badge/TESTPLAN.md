@@ -30,7 +30,7 @@
 
 ```bash
 # 后端（含 S1、S2）
-cd src-tauri && export PATH="/c/Users/chenp/.cargo/bin:$PATH" && cargo test --lib rating_present && cargo test --test hardening
+cd src-tauri && export PATH="/c/Users/<你>/.cargo/bin:$PATH" && cargo test --lib rating_present && cargo test --test hardening
 
 # 前端纯逻辑（S3）
 npm run test:rating
