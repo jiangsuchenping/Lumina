@@ -175,7 +175,9 @@ impl ClipModel {
             } else if name.contains("token_type") {
                 token_type_ids.view().to_owned()
             } else {
-                token_type_ids.view().to_owned() // 未知输入用 0 填充
+                // 未知输入必须显式报错：静默喂 token_type_ids（碰巧全 0）
+                // 会让推理输出错误却不留痕迹，排查成本极高。
+                return Err(format!("文本模型含未识别输入: {}", name));
             };
             tensors.push(
                 ort::value::Tensor::from_array(arr)
